@@ -1011,11 +1011,18 @@ handle_cmd() {
             esac
             ;;
         skip)
+            local now_ts; now_ts=$(date +%s)
+            if [ -n "${LAST_SKIP_TS:-}" ] && [ $((now_ts - LAST_SKIP_TS)) -lt 3 ]; then
+                note "skip: 切歌进行中, 忽略重复请求"
+                return 0
+            fi
+            LAST_SKIP_TS="$now_ts"
             case "$SRC_NAME" in
                 folder|netease|soundcloud|bilibili|youtube|bandcamp)
-                    # 杀当前曲目, 主循环检测到退出后前进下一首; SKIP_PENDING 使其不计连败
+                    # 立即置位静音垫, 避免杀进程到主循环检测之间的空窗断流
+                    touch "$GAP_FLAG" 2>/dev/null
                     SKIP_PENDING=1
-                    kill "$SRC_PID" 2>/dev/null
+                    term_kill "$SRC_PID"
                     note "skip: 已发送跳曲信号 (下一首由主循环衔接)"
                     ;;
                 file)

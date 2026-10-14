@@ -887,9 +887,16 @@ function failWebRTC(e) {
     if (WEBRTC_FIRST) {
       startHLS("WebRTC 不通");            // 旧版行为: HLS 兜底
     } else if (hlsDegraded) {
-      // HLS 本会话已证明不稳 (waiting 风暴降级过), 不回切; 慢循环重试 WebRTC, 刷新页面可重来
-      setState("网络不佳, 10 秒后重试…", true);
-      setTimeout(startWebRTC, 10000);
+      if (webrtcFails >= 4) {
+        // WebRTC 多次失败 (常见于境外 UDP 受阻)，解除 HLS 封锁回退 HLS 兜底
+        hlsDegraded = false;
+        waitTimes = [];
+        setState("回退 HLS 稳定播放…", true);
+        setTimeout(startHLS, 2000);
+      } else {
+        setState("网络不佳, 5 秒后重试…", true);
+        setTimeout(startWebRTC, 5000);
+      }
     } else {
       // 两路启动都不通: 10s 慢循环回 HLS (防两路乒乓)
       setState("网络不佳, 10 秒后重试…", true);
@@ -920,8 +927,8 @@ function startHLS(reason) {
     audio.addEventListener("error", onHlsErr, { once: true });
   } else if (window.Hls && Hls.isSupported()) {
     if (hls) { try { hls.destroy(); } catch {} hls = null; }
-    // 稳定优先: 关 LL 边缘追逐 (贴边是卡顿主因), 落后 3 段 (1s 段长) ≈ 3-4.5s 延迟
-    hls = new Hls({ lowLatencyMode: false, liveSyncDurationCount: 3, backBufferLength: 30 });
+    // 稳定优先: 关 LL 边缘追逐，落后 5 段 (1s 段长) ≈ 5s 安全缓冲，切歌与网络抗抖动极强
+    hls = new Hls({ lowLatencyMode: false, liveSyncDurationCount: 5, backBufferLength: 30, maxBufferLength: 20 });
     hls.attachMedia(audio);
     hls.loadSource("/hls/live/index.m3u8");
     hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) failHLS(); });
@@ -994,6 +1001,7 @@ btnStart.addEventListener("click", () => {
 const btnSkip = document.getElementById("btnSkip");
 let skipCooldownTimer = null;
 let skipCooldownSec = 0;
+let lastSkipTime = 0;               // 记录切歌时间戳，用于切歌保护期
 
 function setSkipCooldown(seconds) {
   skipCooldownSec = seconds;
@@ -1018,9 +1026,13 @@ function setSkipCooldown(seconds) {
 if (btnSkip) {
   btnSkip.addEventListener("click", async () => {
     if (btnSkip.disabled) return;
+    // 立即禁用，防止网络往返期间重复连击
+    btnSkip.disabled = true;
     clickSound(520, 0.05, 0.25);
     btnSkip.classList.add("flash", "pressed");
     setTimeout(() => btnSkip.classList.remove("pressed"), 100);
+
+    lastSkipTime = Date.now();
 
     // 换歌转盘轻微抖动包络 + 荧光屏瞬时提示
     bump = 0.8;
@@ -1033,22 +1045,25 @@ if (btnSkip) {
           trackText = origTrack;
           renderVfd();
         }
-      }, 2000);
+      }, 3000);
     });
 
     try {
       const r = await fetch("/np/skip", { method: "POST" });
       const data = await r.json().catch(() => ({}));
       if (r.ok) {
-        setSkipCooldown(8);
+        setSkipCooldown(15);
         setTimeout(refreshNP, 1500);
+        setTimeout(refreshNP, 4000);
       } else if (r.status === 429) {
         const retryAfter = Math.ceil(data.retry_after || 5);
         setSkipCooldown(retryAfter);
       } else {
+        setSkipCooldown(5);
         setTimeout(() => btnSkip.classList.remove("flash"), 400);
       }
     } catch (e) {
+      setSkipCooldown(5);
       setTimeout(() => btnSkip.classList.remove("flash"), 400);
     }
   });
@@ -1068,29 +1083,37 @@ audio.addEventListener("waiting", () => {
   if (manualPause || !mode) return;
   waiting = true;
   const now = Date.now();
+  const isSkipGrace = (now - lastSkipTime < 8000);
   if (mode === "hls") {
-    // HLS 主路: 单次卡顿 hls.js 自愈 (20 段窗口), 不切; 60s 内 ≥4 次风暴才换 WebRTC。
-    // ?src=webrtc 旧序下 HLS 是终态兜底 (WebRTC 已败过两次), 不回切防乒乓
+    // HLS 主路: 切歌 8 秒保护期内不计入故障风暴，避免切歌微缓冲误判为网络故障
     if (!WEBRTC_FIRST) {
-      waitTimes = waitTimes.filter((t) => now - t < 60000);
-      waitTimes.push(now);
-      if (waitTimes.length >= 4) {
-        waitTimes = [];
-        waiting = false;
-        hlsDegraded = true;
-        startWebRTC("HLS 连接不稳");
-      } else setState("缓冲中…");
+      if (!isSkipGrace) {
+        waitTimes = waitTimes.filter((t) => now - t < 60000);
+        waitTimes.push(now);
+        if (waitTimes.length >= 4) {
+          waitTimes = [];
+          waiting = false;
+          hlsDegraded = true;
+          startWebRTC("HLS 连接不稳");
+          return;
+        }
+      }
+      setState(isSkipGrace ? "切歌缓冲中…" : "缓冲中…");
     } else setState("缓冲中…");
   } else {
     // WebRTC: 旧序主路 30s ≥3 次 → 切 HLS; 新序备路为终态 (hlsDegraded 已封回切), 只提示
     if (WEBRTC_FIRST) {
-      waitTimes = waitTimes.filter((t) => now - t < 30000);
-      waitTimes.push(now);
-      if (waitTimes.length >= 3) {
-        waitTimes = [];
-        waiting = false;
-        startHLS("WebRTC 劣化");
-      } else setState("缓冲中…");
+      if (!isSkipGrace) {
+        waitTimes = waitTimes.filter((t) => now - t < 30000);
+        waitTimes.push(now);
+        if (waitTimes.length >= 3) {
+          waitTimes = [];
+          waiting = false;
+          startHLS("WebRTC 劣化");
+          return;
+        }
+      }
+      setState(isSkipGrace ? "切歌缓冲中…" : "缓冲中…");
     } else setState("网络波动…");
   }
 });

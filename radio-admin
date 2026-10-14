@@ -61,7 +61,7 @@ PUBLIC_PRESETS = [
     ("fm",      "私人FM", "switch-to-netease fm"),
     ("library", "媒体库", f"switch-to-folder {MEDIA_DIR} shuffle"),
 ]
-NP_CMD_COOLDOWN = 8.0        # 秒; 全体听众共享
+NP_CMD_COOLDOWN = 15.0       # 秒; 全体听众共享 (确保切歌换源、静音垫过渡与新曲拉流稳定)
 _np_cmd_ts = 0.0
 _np_cmd_lock = threading.Lock()
 
