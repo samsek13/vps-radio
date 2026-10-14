@@ -927,28 +927,56 @@ function startHLS(reason) {
     audio.addEventListener("error", onHlsErr, { once: true });
   } else if (window.Hls && Hls.isSupported()) {
     if (hls) { try { hls.destroy(); } catch {} hls = null; }
-    // 稳定优先: 关 LL 边缘追逐，落后 5 段 (1s 段长) ≈ 5s 安全缓冲，切歌与网络抗抖动极强
-    hls = new Hls({ lowLatencyMode: false, liveSyncDurationCount: 5, backBufferLength: 30, maxBufferLength: 20 });
+    // 稳定优先: 关 LL 边缘追逐，落后 6 段 ≈ 6s 安全缓冲，切歌与跨国网络抗抖动极强
+    hls = new Hls({
+      lowLatencyMode: false,
+      liveSyncDurationCount: 6,
+      liveMaxLatencyDurationCount: 14,
+      maxBufferLength: 30,
+      maxMaxBufferLength: 60,
+      backBufferLength: 30,
+      enableWorker: true,
+      manifestLoadingTimeOut: 15000,
+      fragLoadingTimeOut: 15000
+    });
     hls.attachMedia(audio);
     hls.loadSource("/hls/live/index.m3u8");
-    hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) failHLS(); });
+    hls.on(Hls.Events.ERROR, (_, d) => {
+      if (d.fatal) {
+        switch (d.type) {
+          case Hls.ErrorTypes.NETWORK_ERROR:
+            // 网络短暂抖动/超时: 原生自愈重试拉流
+            console.warn("HLS 网络错误，尝试自愈重试...", d);
+            hls.startLoad();
+            break;
+          case Hls.ErrorTypes.MEDIA_ERROR:
+            // 媒体帧解析异常: 调用恢复接口无缝接续
+            console.warn("HLS 媒体解析错误，尝试恢复...", d);
+            hls.recoverMediaError();
+            break;
+          default:
+            console.error("HLS 致命错误，准备重载:", d);
+            failHLS();
+            break;
+        }
+      }
+    });
   } else {
     mode = null;
     startWebRTC("浏览器无 HLS 支持");      // 极老浏览器: 直接走 WebRTC
     return;
   }
   audio.srcObject = null;
-  // 一次性 canplay: hls.js 数据到达后自动补播 (启动期 audio.play() 常因数据未就绪
-  // 被拒, 之前只靠用户再点一次救回 → "按 3 次才响" 的第二层根因)
+  // 一次性 canplay: hls.js 数据到达后自动补播
   audio.addEventListener(
     "canplay",
     () => { if (mode === "hls" && !manualPause) audio.play().catch(() => {}); },
     { once: true }
   );
   audio.play().catch(() => {});   // 尽力先试: Safari 原生分支通常直接成; hls.js 分支由 canplay 兜底
-  // 启动超时: 8s 内没 playing 判失败 (正常 1-2s 即响); 手动暂停期间不计数
+  // 启动超时: 放宽至 20s 给跨国多切片缓冲充分时间，避免误杀弱网听众
   clearTimeout(hlsPlayTimer);
-  hlsPlayTimer = setTimeout(() => { if (mode === "hls" && !manualPause) failHLS(); }, 8000);
+  hlsPlayTimer = setTimeout(() => { if (mode === "hls" && !manualPause) failHLS(); }, 20000);
 }
 
 function failHLS() {
@@ -956,17 +984,17 @@ function failHLS() {
   if (hls) { try { hls.destroy(); } catch {} hls = null; }
   if (audio.src) { audio.removeAttribute("src"); audio.load(); }
   mode = null;
-  if (hlsFails >= 2) {
+  if (hlsFails >= 3) {
     if (WEBRTC_FIRST) {
       // 旧版顺序下两路都不通: 慢循环
       setState("网络不佳, 10 秒后重试…", true);
       setTimeout(startWebRTC, 10000);
     } else {
-      startWebRTC("HLS 不通");
+      startWebRTC("HLS 暂不可用，尝试备路");
     }
   } else {
     setState("HLS 重试…", true);
-    setTimeout(startHLS, 1500);
+    setTimeout(startHLS, 2000);
   }
 }
 
@@ -1085,43 +1113,35 @@ audio.addEventListener("waiting", () => {
   const now = Date.now();
   const isSkipGrace = (now - lastSkipTime < 8000);
   if (mode === "hls") {
-    // HLS 主路: 切歌 8 秒保护期内不计入故障风暴，避免切歌微缓冲误判为网络故障
-    if (!WEBRTC_FIRST) {
-      if (!isSkipGrace) {
-        waitTimes = waitTimes.filter((t) => now - t < 60000);
-        waitTimes.push(now);
-        if (waitTimes.length >= 4) {
-          waitTimes = [];
-          waiting = false;
-          hlsDegraded = true;
-          startWebRTC("HLS 连接不稳");
-          return;
-        }
-      }
-      setState(isSkipGrace ? "切歌缓冲中…" : "缓冲中…");
-    } else setState("缓冲中…");
+    // 稳定为主: HLS 依赖 TCP 自动重传与深度缓冲，等待分片即可自愈，
+    // 绝不因短时缓冲误切到国内很可能阻断 UDP 的 WebRTC！
+    setState(isSkipGrace ? "切歌缓冲中…" : "缓冲中…");
   } else {
-    // WebRTC: 旧序主路 30s ≥3 次 → 切 HLS; 新序备路为终态 (hlsDegraded 已封回切), 只提示
-    if (WEBRTC_FIRST) {
-      if (!isSkipGrace) {
-        waitTimes = waitTimes.filter((t) => now - t < 30000);
-        waitTimes.push(now);
-        if (waitTimes.length >= 3) {
-          waitTimes = [];
-          waiting = false;
-          startHLS("WebRTC 劣化");
-          return;
-        }
+    // WebRTC 模式 (用户通过 ?src=webrtc 或备路进入):
+    // 若在 WebRTC 下频繁卡顿 (30s 内 ≥3 次)，说明 UDP 丢包严重，自动降级到 HLS 稳定播放！
+    if (!isSkipGrace) {
+      waitTimes = waitTimes.filter((t) => now - t < 30000);
+      waitTimes.push(now);
+      if (waitTimes.length >= 3) {
+        waitTimes = [];
+        waiting = false;
+        startHLS("WebRTC 弱网，已切至 HLS 稳定播放");
+        return;
       }
-      setState(isSkipGrace ? "切歌缓冲中…" : "缓冲中…");
-    } else setState("网络波动…");
+    }
+    setState(isSkipGrace ? "切歌缓冲中…" : "网络波动…");
   }
 });
 audio.addEventListener("playing", () => { waiting = false; renderVfd(); });
 
 // 页面重新可见时恢复播放
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !manualPause && mode) audio.play().catch(() => {});
+  if (!document.hidden && !manualPause && mode) {
+    if (mode === "hls" && hls) {
+      try { hls.startLoad(); } catch {}
+    }
+    audio.play().catch(() => {});
+  }
 });
 
 /* ================= 听众座位灯 ================= */
