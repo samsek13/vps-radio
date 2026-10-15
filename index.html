@@ -556,10 +556,14 @@
 "use strict";
 const audio = document.getElementById("hlsAudio");
 
-// 主备顺序 (2026-09-14 反转): HLS 主路 (TCP, 丢包自动重传, 不缺块), WebRTC 备路 (低延迟但怕丢包)。
-// 起因: 跨境 UDP 丢包 → 浏览器 NetEQ 时域拉伸追帧 → 听感忽快忽慢/变调; 稳定优先于延迟。
-// ?src=webrtc → 恢复旧版顺序 (WebRTC 主路, HLS 兜底), 排障对比/想听低延迟时用
+// 主备顺序:
+// 1. Apple 设备 (iOS Safari / iPad / Mac Safari) 或不支持 MP4 Opus MSE 的环境: 强制走 WebRTC (WHEP) 原生低延时直通，
+//    因为 Apple 体系原生 HLS (AVPlayer) 不支持 fMP4 内封装的 Opus 音频流，走 HLS 会直接报错无声。
+// 2. PC Chrome / Edge 等现代浏览器: 支持 MSE Opus fMP4，默认走 HLS (TCP 丢包自动重传，大缓冲抗抖动)；WebRTC 作为秒级容灾备路。
+// 3. ?src=webrtc 显式参数: 强制任何浏览器优先走 WebRTC。
 const WEBRTC_FIRST = new URLSearchParams(location.search).get("src") === "webrtc";
+const supportsOpusHls = !!(window.MediaSource && MediaSource.isTypeSupported('audio/mp4; codecs="opus"'));
+const PREFER_WEBRTC = WEBRTC_FIRST || !supportsOpusHls;
 const REDUCED = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /* 机械声反馈: 按键咔哒 / 落针闷响 (AudioContext 首次手势时才建) */
@@ -804,12 +808,12 @@ function setState(text, isErr) {
 }
 function setPlaying(on) { /* 灯态由 motorOn/按钮负责, 保留接口 */ }
 function modeText() {
-  if (mode === "hls") return WEBRTC_FIRST ? "HLS 直播" : "HLS · 稳定直播";
-  if (mode === "webrtc") return WEBRTC_FIRST ? "WebRTC · 低延迟直播" : "WebRTC · 低延迟备路";
+  if (mode === "hls") return "HLS · 稳定直播";
+  if (mode === "webrtc") return PREFER_WEBRTC ? "WebRTC · 实时直播" : "WebRTC · 备路";
   return "连接中…";
 }
 function startPrimary() {
-  if (WEBRTC_FIRST) startWebRTC(); else startHLS();
+  if (PREFER_WEBRTC) startWebRTC(); else startHLS();
 }
 
 // ---------- WebRTC / WHEP (备路; ?src=webrtc 时为主路) ----------
@@ -838,7 +842,7 @@ async function whepStart() {
     if (pc.connectionState === "failed" && mode === "webrtc" && !manualPause) {
       try { pc.close(); } catch {}
       if (whepReader === pc) whepReader = null;
-      if (!WEBRTC_FIRST) {
+      if (supportsOpusHls && !WEBRTC_FIRST) {
         setState("切回 HLS 稳定播放…", true);
         startHLS();
       } else {
@@ -922,23 +926,12 @@ function failWebRTC(e) {
   if (whepReader) { try { whepReader.close(); } catch {} whepReader = null; }
   mode = null;
   if (webrtcFails >= 2) {
-    if (WEBRTC_FIRST) {
-      startHLS("WebRTC 不通");            // 旧版行为: HLS 兜底
-    } else if (hlsDegraded) {
-      if (webrtcFails >= 4) {
-        // WebRTC 多次失败 (常见于境外 UDP 受阻)，解除 HLS 封锁回退 HLS 兜底
-        hlsDegraded = false;
-        waitTimes = [];
-        setState("回退 HLS 稳定播放…", true);
-        setTimeout(startHLS, 2000);
-      } else {
-        setState("网络不佳, 5 秒后重试…", true);
-        setTimeout(startWebRTC, 5000);
-      }
+    if (supportsOpusHls && !WEBRTC_FIRST) {
+      startHLS("WebRTC 不通，尝试 HLS");
     } else {
-      // 两路启动都不通: 10s 慢循环回 HLS (防两路乒乓)
-      setState("网络不佳, 10 秒后重试…", true);
-      setTimeout(startHLS, 10000);
+      // 平台不支持 Opus HLS 或指定优先 WebRTC: 5s 慢重试
+      setState("网络不佳, 5 秒后重试…", true);
+      setTimeout(startWebRTC, 5000);
     }
   } else {
     setState("WebRTC 重试…", true);
@@ -951,19 +944,19 @@ function onHlsErr() { if (mode === "hls") failHLS(); }
 
 function startHLS(reason) {
   if (manualPause) return;              // 停机后到期的重试不复活
+  if (!supportsOpusHls) {
+    // 明确不支持 Opus HLS 的环境（如 Safari/iOS 原生 HLS 不认 Opus），严禁硬撞 HLS 导致抛错
+    startWebRTC(reason || "切至 WebRTC 播放");
+    return;
+  }
   if (mode === "hls") { audio.play().catch(() => {}); return; }
   // 双向清理: 从 WebRTC 切来时拆掉 pc
   if (whepReader) { try { whepReader.close(); } catch {} whepReader = null; }
   mode = "hls";
   waitTimes = [];
   setState("连接中…"); setPlaying(true);    // 即时反馈
-  if (audio.canPlayType("application/vnd.apple.mpegurl")) {
-    // Safari/iOS 原生 HLS
-    audio.srcObject = null;
-    audio.src = "/hls/live/index.m3u8";
-    audio.removeEventListener("error", onHlsErr);
-    audio.addEventListener("error", onHlsErr, { once: true });
-  } else if (window.Hls && Hls.isSupported()) {
+
+  if (window.Hls && Hls.isSupported()) {
     if (hls) { try { hls.destroy(); } catch {} hls = null; }
     // 稳定优先: 关 LL 边缘追逐，落后 6 段 ≈ 6s 安全缓冲，切歌与跨国网络抗抖动极强
     hls = new Hls({
@@ -975,7 +968,10 @@ function startHLS(reason) {
       backBufferLength: 30,
       enableWorker: true,
       manifestLoadingTimeOut: 20000,
-      fragLoadingTimeOut: 20000
+      fragLoadingTimeOut: 20000,
+      xhrSetup: (xhr) => {
+        xhr.withCredentials = true;
+      }
     });
     hls.attachMedia(audio);
     hls.loadSource("/hls/live/index.m3u8");
@@ -993,15 +989,21 @@ function startHLS(reason) {
             hls.recoverMediaError();
             break;
           default:
-            console.error("HLS 致命错误，准备重载:", d);
+            console.error("HLS 致命错误，准备降级:", d);
             failHLS();
             break;
         }
       }
     });
+  } else if (audio.canPlayType("application/vnd.apple.mpegurl")) {
+    // 兜底原生 HLS（若平台声明支持）
+    audio.srcObject = null;
+    audio.src = "/hls/live/index.m3u8";
+    audio.removeEventListener("error", onHlsErr);
+    audio.addEventListener("error", onHlsErr, { once: true });
   } else {
     mode = null;
-    startWebRTC("浏览器无 HLS 支持");      // 极老浏览器: 直接走 WebRTC
+    startWebRTC("浏览器无 HLS 支持");
     return;
   }
   audio.srcObject = null;
@@ -1011,10 +1013,10 @@ function startHLS(reason) {
     () => { if (mode === "hls" && !manualPause) audio.play().catch(() => {}); },
     { once: true }
   );
-  audio.play().catch(() => {});   // 尽力先试: Safari 原生分支通常直接成; hls.js 分支由 canplay 兜底
-  // 启动超时: 放宽至 25s 给跨国多切片缓冲充分时间，避免误杀弱网听众
+  audio.play().catch(() => {});
+  // 启动超时: 放宽至 20s 给跨国多切片缓冲充分时间
   clearTimeout(hlsPlayTimer);
-  hlsPlayTimer = setTimeout(() => { if (mode === "hls" && !manualPause) failHLS(); }, 25000);
+  hlsPlayTimer = setTimeout(() => { if (mode === "hls" && !manualPause) failHLS(); }, 20000);
 }
 
 function failHLS() {
@@ -1022,29 +1024,14 @@ function failHLS() {
   if (hls) { try { hls.destroy(); } catch {} hls = null; }
   if (audio.src) { audio.removeAttribute("src"); audio.load(); }
   mode = null;
-  if (WEBRTC_FIRST) {
-    if (hlsFails >= 3) {
-      // 显式调试模式下两路都不通: 慢循环
-      setState("网络不佳, 10 秒后重试…", true);
-      setTimeout(startWebRTC, 10000);
-    } else {
-      setState("HLS 重试…", true);
-      setTimeout(startHLS, 2000);
-    }
+  if (hlsFails >= 2) {
+    // HLS 失败 2 次，立刻回退 WebRTC 备路兜底出声
+    startWebRTC("HLS 暂不可用，切至备路");
   } else {
-    // 默认高保真主路: 绝不降级到容易丢包抖动的跨国 WebRTC (UDP)！
-    const delay = Math.min(2000 * Math.min(hlsFails, 4), 6000);
-    setState(hlsFails > 1 ? "HLS 缓冲重试…" : "缓冲中…", true);
-    setTimeout(startHLS, delay);
+    setState("HLS 重试…", true);
+    setTimeout(startHLS, 1500);
   }
 }
-
-// 若由于异常处于 WebRTC 备路且非用户显式指定 (?src=webrtc)，定时自动无缝切回极稳的 HLS 主路
-setInterval(() => {
-  if (mode === "webrtc" && !WEBRTC_FIRST && !manualPause) {
-    startHLS("已切回 HLS 稳定播放");
-  }
-}, 15000);
 
 /* ================= START / STOP 键 ================= */
 btnStart.addEventListener("click", () => {
@@ -1251,10 +1238,12 @@ audio.addEventListener("waiting", () => {
       waitTimes = waitTimes.filter((t) => now - t < 30000);
       waitTimes.push(now);
       if (waitTimes.length >= 3) {
-        waitTimes = [];
-        waiting = false;
-        startHLS("WebRTC 弱网，已切至 HLS 稳定播放");
-        return;
+        if (supportsOpusHls) {
+          waitTimes = [];
+          waiting = false;
+          startHLS("WebRTC 弱网，已切至 HLS 稳定播放");
+          return;
+        }
       }
     }
     setState(isSkipGrace ? graceMsg : "网络波动…");
