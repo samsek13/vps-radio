@@ -334,16 +334,16 @@
   .pitch-thumb::after { content: ""; position: absolute; left: 4px; right: 4px; top: 6px; height: 2px; background: rgba(0,0,0,.45); }
   .pitch-label { left: 694px; top: 462px; }
 
-  /* ================= START / STOP 与 SKIP 实体键 ================= */
-  .ssplate {  /* 按键沉板: 紧凑容纳 START/STOP 与 SKIP，右界 X=142px，完全避开唱盘井弧线 */
-    position: absolute; left: 26px; top: 457px; width: 116px; height: 68px; border-radius: 8px;
+  /* ================= START / STOP, +30S 与 SKIP 实体键 ================= */
+  .ssplate {  /* 按键沉板: 容纳 START/STOP、+30S 快进与 SKIP，右界 X=148px，完全避开唱盘井弧线 */
+    position: absolute; left: 22px; top: 457px; width: 128px; height: 68px; border-radius: 8px;
     background: linear-gradient(180deg, #1d1e22, #222327);
     box-shadow: inset 0 2px 7px rgba(0,0,0,.75), 0 1px 0 rgba(255,255,255,.05);
   }
   .startstop {
-    position: absolute; left: 32px; top: 463px; width: 60px; height: 56px;
+    position: absolute; left: 27px; top: 463px; width: 46px; height: 56px;
     border: 0; border-radius: 5px; cursor: pointer;
-    font: 700 9.5px/1.4 "Courier New", monospace; letter-spacing: .16em; color: #9a9ea6;
+    font: 700 8.5px/1.35 "Courier New", monospace; letter-spacing: .12em; color: #9a9ea6;
     background: linear-gradient(180deg, #3a3b41, #26272b 60%, #1f2023);
     box-shadow:
       0 5px 0 #101113, 0 8px 14px rgba(0,0,0,.55),
@@ -358,7 +358,7 @@
       inset 0 1px 0 rgba(255,255,255,.1), inset 0 2px 8px rgba(0,0,0,.55), inset 0 0 0 1px rgba(0,0,0,.55);
   }
   .sslamp {
-    width: 22px; height: 4px; border-radius: 2px;
+    width: 20px; height: 4px; border-radius: 2px;
     background: #3a2a1a; transition: background .3s, box-shadow .3s;
   }
   .startstop.on .sslamp {
@@ -366,11 +366,42 @@
     box-shadow: 0 0 8px rgba(255,170,70,.8), inset 0 0 2px rgba(255,255,255,.4);
   }
 
-  /* SKIP 切歌键 (沉板右侧, X=98~136px, 距唱盘边缘留白 >25px) */
-  .skipbtn {
-    position: absolute; left: 98px; top: 463px; width: 38px; height: 56px;
+  /* +30S 快进键 (沉板中位, X=76~109px) */
+  .fwdbtn {
+    position: absolute; left: 76px; top: 463px; width: 33px; height: 56px;
     border: 0; border-radius: 5px; cursor: pointer;
-    font: 700 8.5px/1.35 "Courier New", monospace; letter-spacing: .12em; color: #9a9ea6;
+    font: 700 8px/1.3 "Courier New", monospace; letter-spacing: .08em; color: #9a9ea6;
+    background: linear-gradient(180deg, #3a3b41, #26272b 60%, #1f2023);
+    box-shadow:
+      0 5px 0 #101113, 0 8px 14px rgba(0,0,0,.55),
+      inset 0 1px 0 rgba(255,255,255,.14), inset 0 0 0 1px rgba(0,0,0,.55);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    transition: transform .05s, box-shadow .05s, opacity .2s;
+  }
+  .fwdbtn:active, .fwdbtn.pressed {
+    transform: translateY(4px);
+    box-shadow:
+      0 1px 0 #101113, 0 3px 6px rgba(0,0,0,.5),
+      inset 0 1px 0 rgba(255,255,255,.1), inset 0 2px 8px rgba(0,0,0,.55), inset 0 0 0 1px rgba(0,0,0,.55);
+  }
+  .fwdbtn:disabled {
+    cursor: not-allowed; opacity: .6; transform: none;
+    box-shadow: 0 2px 0 #101113, inset 0 0 0 1px rgba(0,0,0,.4);
+  }
+  .fwdlamp {
+    width: 14px; height: 4px; border-radius: 2px;
+    background: #192734; transition: background .3s, box-shadow .3s;
+  }
+  .fwdbtn.flash .fwdlamp {
+    background: #38bdf8;
+    box-shadow: 0 0 8px rgba(56,189,248,.9), inset 0 0 2px rgba(255,255,255,.6);
+  }
+
+  /* SKIP 切歌键 (沉板右侧, X=112~146px, 距唱盘边缘留白 >15px) */
+  .skipbtn {
+    position: absolute; left: 112px; top: 463px; width: 34px; height: 56px;
+    border: 0; border-radius: 5px; cursor: pointer;
+    font: 700 8px/1.3 "Courier New", monospace; letter-spacing: .08em; color: #9a9ea6;
     background: linear-gradient(180deg, #3a3b41, #26272b 60%, #1f2023);
     box-shadow:
       0 5px 0 #101113, 0 8px 14px rgba(0,0,0,.55),
@@ -389,7 +420,7 @@
     box-shadow: 0 2px 0 #101113, inset 0 0 0 1px rgba(0,0,0,.4);
   }
   .skiplamp {
-    width: 16px; height: 4px; border-radius: 2px;
+    width: 14px; height: 4px; border-radius: 2px;
     background: #23302b; transition: background .3s, box-shadow .3s;
   }
   .skipbtn.flash .skiplamp {
@@ -444,9 +475,10 @@
   .deck.portrait .armrest { left: 346px; top: 400px; }
   .deck.portrait .pitch { left: 372px; top: 450px; }
   .deck.portrait .pitch-label { left: auto; right: 16px; top: 578px; }
-  .deck.portrait .ssplate { left: 14px; top: 530px; width: 140px; }
-  .deck.portrait .startstop { left: 20px; top: 538px; width: 72px; }
-  .deck.portrait .skipbtn { left: 96px; top: 538px; width: 50px; }
+  .deck.portrait .ssplate { left: 14px; top: 530px; width: 148px; }
+  .deck.portrait .startstop { left: 19px; top: 538px; width: 52px; }
+  .deck.portrait .fwdbtn { left: 74px; top: 538px; width: 38px; }
+  .deck.portrait .skipbtn { left: 115px; top: 538px; width: 42px; }
   .deck.portrait .seats-wrap { left: 168px; top: 594px; }
   .deck.portrait .seats i { width: 6px; }
   .deck.portrait .seats { gap: 3px; }
@@ -509,6 +541,7 @@
 
   <div class="ssplate"></div>
   <button class="startstop" id="btnStart" title="播放 / 暂停"><span class="sslamp"></span><span>START<br>STOP</span></button>
+  <button class="fwdbtn" id="btnForward" title="快进 30 秒 (+30S)"><span class="fwdlamp"></span><span>+30S<br>▶▶</span></button>
   <button class="skipbtn" id="btnSkip" title="切到下一首 (SKIP)"><span class="skiplamp"></span><span>SKIP<br>▶▶|</span></button>
 
   <div class="seats-wrap"><div class="seats" id="seats"></div></div>
@@ -1025,7 +1058,77 @@ btnStart.addEventListener("click", () => {
   setState("已暂停");
 });
 
-/* ================= SKIP 切歌实体键交互 ================= */
+/* ================= +30S 快进与 SKIP 切歌实体键交互 ================= */
+const btnForward = document.getElementById("btnForward");
+let fwdCooldownTimer = null;
+let fwdCooldownSec = 0;
+let lastFwdTime = 0;
+
+function setFwdCooldown(seconds) {
+  fwdCooldownSec = seconds;
+  if (!btnForward) return;
+  btnForward.disabled = true;
+  btnForward.classList.remove("flash");
+  clearInterval(fwdCooldownTimer);
+  const origHtml = "+30S<br>▶▶";
+  const labelEl = btnForward.querySelector("span:last-child");
+  if (labelEl) labelEl.innerHTML = `${fwdCooldownSec}S`;
+  fwdCooldownTimer = setInterval(() => {
+    fwdCooldownSec--;
+    if (fwdCooldownSec <= 0) {
+      clearInterval(fwdCooldownTimer);
+      btnForward.disabled = false;
+      if (labelEl) labelEl.innerHTML = origHtml;
+    } else {
+      if (labelEl) labelEl.innerHTML = `${fwdCooldownSec}S`;
+    }
+  }, 1000);
+}
+
+if (btnForward) {
+  btnForward.addEventListener("click", async () => {
+    if (btnForward.disabled) return;
+    btnForward.disabled = true;
+    clickSound(580, 0.04, 0.2);
+    btnForward.classList.add("flash", "pressed");
+    setTimeout(() => btnForward.classList.remove("pressed"), 100);
+
+    lastFwdTime = Date.now();
+
+    bump = 0.5;
+    vfdFlicker(() => {
+      const origTrack = trackText;
+      trackText = "快进 +30S...";
+      renderVfd();
+      setTimeout(() => {
+        if (trackText === "快进 +30S...") {
+          trackText = origTrack;
+          renderVfd();
+        }
+      }, 2500);
+    });
+
+    try {
+      const r = await fetch("/np/forward", { method: "POST" });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok) {
+        setFwdCooldown(5);
+        setTimeout(refreshNP, 1500);
+        setTimeout(refreshNP, 3500);
+      } else if (r.status === 429) {
+        const retryAfter = Math.ceil(data.retry_after || 5);
+        setFwdCooldown(retryAfter);
+      } else {
+        setFwdCooldown(3);
+        setTimeout(() => btnForward.classList.remove("flash"), 400);
+      }
+    } catch (e) {
+      setFwdCooldown(3);
+      setTimeout(() => btnForward.classList.remove("flash"), 400);
+    }
+  });
+}
+
 const btnSkip = document.getElementById("btnSkip");
 let skipCooldownTimer = null;
 let skipCooldownSec = 0;
@@ -1111,11 +1214,12 @@ audio.addEventListener("waiting", () => {
   if (manualPause || !mode) return;
   waiting = true;
   const now = Date.now();
-  const isSkipGrace = (now - lastSkipTime < 8000);
+  const isSkipGrace = (now - lastSkipTime < 8000 || now - lastFwdTime < 8000);
+  const graceMsg = (now - lastFwdTime < 8000) ? "快进缓冲中…" : "切歌缓冲中…";
   if (mode === "hls") {
     // 稳定为主: HLS 依赖 TCP 自动重传与深度缓冲，等待分片即可自愈，
     // 绝不因短时缓冲误切到国内很可能阻断 UDP 的 WebRTC！
-    setState(isSkipGrace ? "切歌缓冲中…" : "缓冲中…");
+    setState(isSkipGrace ? graceMsg : "缓冲中…");
   } else {
     // WebRTC 模式 (用户通过 ?src=webrtc 或备路进入):
     // 若在 WebRTC 下频繁卡顿 (30s 内 ≥3 次)，说明 UDP 丢包严重，自动降级到 HLS 稳定播放！
@@ -1129,7 +1233,7 @@ audio.addEventListener("waiting", () => {
         return;
       }
     }
-    setState(isSkipGrace ? "切歌缓冲中…" : "网络波动…");
+    setState(isSkipGrace ? graceMsg : "网络波动…");
   }
 });
 audio.addEventListener("playing", () => { waiting = false; renderVfd(); });

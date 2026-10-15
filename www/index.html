@@ -334,16 +334,16 @@
   .pitch-thumb::after { content: ""; position: absolute; left: 4px; right: 4px; top: 6px; height: 2px; background: rgba(0,0,0,.45); }
   .pitch-label { left: 694px; top: 462px; }
 
-  /* ================= START / STOP 实体键 ================= */
-  .ssplate {  /* 按键沉板 */
-    position: absolute; left: 34px; top: 454px; width: 108px; height: 72px; border-radius: 8px;
+  /* ================= START / STOP, +30S 与 SKIP 实体键 ================= */
+  .ssplate {  /* 按键沉板: 容纳 START/STOP、+30S 快进与 SKIP，右界 X=148px，完全避开唱盘井弧线 */
+    position: absolute; left: 22px; top: 457px; width: 128px; height: 68px; border-radius: 8px;
     background: linear-gradient(180deg, #1d1e22, #222327);
     box-shadow: inset 0 2px 7px rgba(0,0,0,.75), 0 1px 0 rgba(255,255,255,.05);
   }
   .startstop {
-    position: absolute; left: 42px; top: 462px; width: 92px; height: 56px;
+    position: absolute; left: 27px; top: 463px; width: 46px; height: 56px;
     border: 0; border-radius: 5px; cursor: pointer;
-    font: 700 10px/1.5 "Courier New", monospace; letter-spacing: .22em; color: #9a9ea6;
+    font: 700 8.5px/1.35 "Courier New", monospace; letter-spacing: .12em; color: #9a9ea6;
     background: linear-gradient(180deg, #3a3b41, #26272b 60%, #1f2023);
     box-shadow:
       0 5px 0 #101113, 0 8px 14px rgba(0,0,0,.55),
@@ -358,13 +358,76 @@
       inset 0 1px 0 rgba(255,255,255,.1), inset 0 2px 8px rgba(0,0,0,.55), inset 0 0 0 1px rgba(0,0,0,.55);
   }
   .sslamp {
-    width: 26px; height: 5px; border-radius: 2px;
+    width: 20px; height: 4px; border-radius: 2px;
     background: #3a2a1a; transition: background .3s, box-shadow .3s;
   }
   .startstop.on .sslamp {
     background: #ffb54d;
     box-shadow: 0 0 8px rgba(255,170,70,.8), inset 0 0 2px rgba(255,255,255,.4);
   }
+
+  /* +30S 快进键 (沉板中位, X=76~109px) */
+  .fwdbtn {
+    position: absolute; left: 76px; top: 463px; width: 33px; height: 56px;
+    border: 0; border-radius: 5px; cursor: pointer;
+    font: 700 8px/1.3 "Courier New", monospace; letter-spacing: .08em; color: #9a9ea6;
+    background: linear-gradient(180deg, #3a3b41, #26272b 60%, #1f2023);
+    box-shadow:
+      0 5px 0 #101113, 0 8px 14px rgba(0,0,0,.55),
+      inset 0 1px 0 rgba(255,255,255,.14), inset 0 0 0 1px rgba(0,0,0,.55);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    transition: transform .05s, box-shadow .05s, opacity .2s;
+  }
+  .fwdbtn:active, .fwdbtn.pressed {
+    transform: translateY(4px);
+    box-shadow:
+      0 1px 0 #101113, 0 3px 6px rgba(0,0,0,.5),
+      inset 0 1px 0 rgba(255,255,255,.1), inset 0 2px 8px rgba(0,0,0,.55), inset 0 0 0 1px rgba(0,0,0,.55);
+  }
+  .fwdbtn:disabled {
+    cursor: not-allowed; opacity: .6; transform: none;
+    box-shadow: 0 2px 0 #101113, inset 0 0 0 1px rgba(0,0,0,.4);
+  }
+  .fwdlamp {
+    width: 14px; height: 4px; border-radius: 2px;
+    background: #192734; transition: background .3s, box-shadow .3s;
+  }
+  .fwdbtn.flash .fwdlamp {
+    background: #38bdf8;
+    box-shadow: 0 0 8px rgba(56,189,248,.9), inset 0 0 2px rgba(255,255,255,.6);
+  }
+
+  /* SKIP 切歌键 (沉板右侧, X=112~146px, 距唱盘边缘留白 >15px) */
+  .skipbtn {
+    position: absolute; left: 112px; top: 463px; width: 34px; height: 56px;
+    border: 0; border-radius: 5px; cursor: pointer;
+    font: 700 8px/1.3 "Courier New", monospace; letter-spacing: .08em; color: #9a9ea6;
+    background: linear-gradient(180deg, #3a3b41, #26272b 60%, #1f2023);
+    box-shadow:
+      0 5px 0 #101113, 0 8px 14px rgba(0,0,0,.55),
+      inset 0 1px 0 rgba(255,255,255,.14), inset 0 0 0 1px rgba(0,0,0,.55);
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    transition: transform .05s, box-shadow .05s, opacity .2s;
+  }
+  .skipbtn:active, .skipbtn.pressed {
+    transform: translateY(4px);
+    box-shadow:
+      0 1px 0 #101113, 0 3px 6px rgba(0,0,0,.5),
+      inset 0 1px 0 rgba(255,255,255,.1), inset 0 2px 8px rgba(0,0,0,.55), inset 0 0 0 1px rgba(0,0,0,.55);
+  }
+  .skipbtn:disabled {
+    cursor: not-allowed; opacity: .6; transform: none;
+    box-shadow: 0 2px 0 #101113, inset 0 0 0 1px rgba(0,0,0,.4);
+  }
+  .skiplamp {
+    width: 14px; height: 4px; border-radius: 2px;
+    background: #23302b; transition: background .3s, box-shadow .3s;
+  }
+  .skipbtn.flash .skiplamp {
+    background: #57f0c8;
+    box-shadow: 0 0 8px rgba(87,240,200,.9), inset 0 0 2px rgba(255,255,255,.6);
+  }
+
   /* ================= 听众座位灯 (调音台电平表式, 表头窗) ================= */
   .seats-wrap {
     position: absolute; left: 168px; top: 502px; padding: 5px 9px; border-radius: 4px;
@@ -412,9 +475,11 @@
   .deck.portrait .armrest { left: 346px; top: 400px; }
   .deck.portrait .pitch { left: 372px; top: 450px; }
   .deck.portrait .pitch-label { left: auto; right: 16px; top: 578px; }
-  .deck.portrait .ssplate { left: 16px; top: 530px; }
-  .deck.portrait .startstop { left: 24px; top: 538px; }
-  .deck.portrait .seats-wrap { left: 140px; top: 594px; }
+  .deck.portrait .ssplate { left: 14px; top: 530px; width: 148px; }
+  .deck.portrait .startstop { left: 19px; top: 538px; width: 52px; }
+  .deck.portrait .fwdbtn { left: 74px; top: 538px; width: 38px; }
+  .deck.portrait .skipbtn { left: 115px; top: 538px; width: 42px; }
+  .deck.portrait .seats-wrap { left: 168px; top: 594px; }
   .deck.portrait .seats i { width: 6px; }
   .deck.portrait .seats { gap: 3px; }
   .deck.portrait .seats-label { display: none; }
@@ -475,7 +540,9 @@
   <div class="silk pitch-label">PITCH ±8%</div>
 
   <div class="ssplate"></div>
-  <button class="startstop" id="btnStart"><span class="sslamp"></span><span>START<br>STOP</span></button>
+  <button class="startstop" id="btnStart" title="播放 / 暂停"><span class="sslamp"></span><span>START<br>STOP</span></button>
+  <button class="fwdbtn" id="btnForward" title="快进 30 秒 (+30S)"><span class="fwdlamp"></span><span>+30S<br>▶▶</span></button>
+  <button class="skipbtn" id="btnSkip" title="切到下一首 (SKIP)"><span class="skiplamp"></span><span>SKIP<br>▶▶|</span></button>
 
   <div class="seats-wrap"><div class="seats" id="seats"></div></div>
   <div class="silk seats-label">AUDIENCE</div>
@@ -853,9 +920,16 @@ function failWebRTC(e) {
     if (WEBRTC_FIRST) {
       startHLS("WebRTC 不通");            // 旧版行为: HLS 兜底
     } else if (hlsDegraded) {
-      // HLS 本会话已证明不稳 (waiting 风暴降级过), 不回切; 慢循环重试 WebRTC, 刷新页面可重来
-      setState("网络不佳, 10 秒后重试…", true);
-      setTimeout(startWebRTC, 10000);
+      if (webrtcFails >= 4) {
+        // WebRTC 多次失败 (常见于境外 UDP 受阻)，解除 HLS 封锁回退 HLS 兜底
+        hlsDegraded = false;
+        waitTimes = [];
+        setState("回退 HLS 稳定播放…", true);
+        setTimeout(startHLS, 2000);
+      } else {
+        setState("网络不佳, 5 秒后重试…", true);
+        setTimeout(startWebRTC, 5000);
+      }
     } else {
       // 两路启动都不通: 10s 慢循环回 HLS (防两路乒乓)
       setState("网络不佳, 10 秒后重试…", true);
@@ -886,28 +960,56 @@ function startHLS(reason) {
     audio.addEventListener("error", onHlsErr, { once: true });
   } else if (window.Hls && Hls.isSupported()) {
     if (hls) { try { hls.destroy(); } catch {} hls = null; }
-    // 稳定优先: 关 LL 边缘追逐 (贴边是卡顿主因), 落后 3 段 (1s 段长) ≈ 3-4.5s 延迟
-    hls = new Hls({ lowLatencyMode: false, liveSyncDurationCount: 3, backBufferLength: 30 });
+    // 稳定优先: 关 LL 边缘追逐，落后 6 段 ≈ 6s 安全缓冲，切歌与跨国网络抗抖动极强
+    hls = new Hls({
+      lowLatencyMode: false,
+      liveSyncDurationCount: 6,
+      liveMaxLatencyDurationCount: 14,
+      maxBufferLength: 30,
+      maxMaxBufferLength: 60,
+      backBufferLength: 30,
+      enableWorker: true,
+      manifestLoadingTimeOut: 15000,
+      fragLoadingTimeOut: 15000
+    });
     hls.attachMedia(audio);
     hls.loadSource("/hls/live/index.m3u8");
-    hls.on(Hls.Events.ERROR, (_, d) => { if (d.fatal) failHLS(); });
+    hls.on(Hls.Events.ERROR, (_, d) => {
+      if (d.fatal) {
+        switch (d.type) {
+          case Hls.ErrorTypes.NETWORK_ERROR:
+            // 网络短暂抖动/超时: 原生自愈重试拉流
+            console.warn("HLS 网络错误，尝试自愈重试...", d);
+            hls.startLoad();
+            break;
+          case Hls.ErrorTypes.MEDIA_ERROR:
+            // 媒体帧解析异常: 调用恢复接口无缝接续
+            console.warn("HLS 媒体解析错误，尝试恢复...", d);
+            hls.recoverMediaError();
+            break;
+          default:
+            console.error("HLS 致命错误，准备重载:", d);
+            failHLS();
+            break;
+        }
+      }
+    });
   } else {
     mode = null;
     startWebRTC("浏览器无 HLS 支持");      // 极老浏览器: 直接走 WebRTC
     return;
   }
   audio.srcObject = null;
-  // 一次性 canplay: hls.js 数据到达后自动补播 (启动期 audio.play() 常因数据未就绪
-  // 被拒, 之前只靠用户再点一次救回 → "按 3 次才响" 的第二层根因)
+  // 一次性 canplay: hls.js 数据到达后自动补播
   audio.addEventListener(
     "canplay",
     () => { if (mode === "hls" && !manualPause) audio.play().catch(() => {}); },
     { once: true }
   );
   audio.play().catch(() => {});   // 尽力先试: Safari 原生分支通常直接成; hls.js 分支由 canplay 兜底
-  // 启动超时: 8s 内没 playing 判失败 (正常 1-2s 即响); 手动暂停期间不计数
+  // 启动超时: 放宽至 20s 给跨国多切片缓冲充分时间，避免误杀弱网听众
   clearTimeout(hlsPlayTimer);
-  hlsPlayTimer = setTimeout(() => { if (mode === "hls" && !manualPause) failHLS(); }, 8000);
+  hlsPlayTimer = setTimeout(() => { if (mode === "hls" && !manualPause) failHLS(); }, 20000);
 }
 
 function failHLS() {
@@ -915,17 +1017,17 @@ function failHLS() {
   if (hls) { try { hls.destroy(); } catch {} hls = null; }
   if (audio.src) { audio.removeAttribute("src"); audio.load(); }
   mode = null;
-  if (hlsFails >= 2) {
+  if (hlsFails >= 3) {
     if (WEBRTC_FIRST) {
       // 旧版顺序下两路都不通: 慢循环
       setState("网络不佳, 10 秒后重试…", true);
       setTimeout(startWebRTC, 10000);
     } else {
-      startWebRTC("HLS 不通");
+      startWebRTC("HLS 暂不可用，尝试备路");
     }
   } else {
     setState("HLS 重试…", true);
-    setTimeout(startHLS, 1500);
+    setTimeout(startHLS, 2000);
   }
 }
 
@@ -956,6 +1058,148 @@ btnStart.addEventListener("click", () => {
   setState("已暂停");
 });
 
+/* ================= +30S 快进与 SKIP 切歌实体键交互 ================= */
+const btnForward = document.getElementById("btnForward");
+let fwdCooldownTimer = null;
+let fwdCooldownSec = 0;
+let lastFwdTime = 0;
+
+function setFwdCooldown(seconds) {
+  fwdCooldownSec = seconds;
+  if (!btnForward) return;
+  btnForward.disabled = true;
+  btnForward.classList.remove("flash");
+  clearInterval(fwdCooldownTimer);
+  const origHtml = "+30S<br>▶▶";
+  const labelEl = btnForward.querySelector("span:last-child");
+  if (labelEl) labelEl.innerHTML = `${fwdCooldownSec}S`;
+  fwdCooldownTimer = setInterval(() => {
+    fwdCooldownSec--;
+    if (fwdCooldownSec <= 0) {
+      clearInterval(fwdCooldownTimer);
+      btnForward.disabled = false;
+      if (labelEl) labelEl.innerHTML = origHtml;
+    } else {
+      if (labelEl) labelEl.innerHTML = `${fwdCooldownSec}S`;
+    }
+  }, 1000);
+}
+
+if (btnForward) {
+  btnForward.addEventListener("click", async () => {
+    if (btnForward.disabled) return;
+    btnForward.disabled = true;
+    clickSound(580, 0.04, 0.2);
+    btnForward.classList.add("flash", "pressed");
+    setTimeout(() => btnForward.classList.remove("pressed"), 100);
+
+    lastFwdTime = Date.now();
+
+    bump = 0.5;
+    vfdFlicker(() => {
+      const origTrack = trackText;
+      trackText = "快进 +30S...";
+      renderVfd();
+      setTimeout(() => {
+        if (trackText === "快进 +30S...") {
+          trackText = origTrack;
+          renderVfd();
+        }
+      }, 2500);
+    });
+
+    try {
+      const r = await fetch("/np/forward", { method: "POST" });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok) {
+        setFwdCooldown(5);
+        setTimeout(refreshNP, 1500);
+        setTimeout(refreshNP, 3500);
+      } else if (r.status === 429) {
+        const retryAfter = Math.ceil(data.retry_after || 5);
+        setFwdCooldown(retryAfter);
+      } else {
+        setFwdCooldown(3);
+        setTimeout(() => btnForward.classList.remove("flash"), 400);
+      }
+    } catch (e) {
+      setFwdCooldown(3);
+      setTimeout(() => btnForward.classList.remove("flash"), 400);
+    }
+  });
+}
+
+const btnSkip = document.getElementById("btnSkip");
+let skipCooldownTimer = null;
+let skipCooldownSec = 0;
+let lastSkipTime = 0;               // 记录切歌时间戳，用于切歌保护期
+
+function setSkipCooldown(seconds) {
+  skipCooldownSec = seconds;
+  btnSkip.disabled = true;
+  btnSkip.classList.remove("flash");
+  clearInterval(skipCooldownTimer);
+  const origHtml = "SKIP<br>▶▶|";
+  const labelEl = btnSkip.querySelector("span:last-child");
+  if (labelEl) labelEl.innerHTML = `${skipCooldownSec}S`;
+  skipCooldownTimer = setInterval(() => {
+    skipCooldownSec--;
+    if (skipCooldownSec <= 0) {
+      clearInterval(skipCooldownTimer);
+      btnSkip.disabled = false;
+      if (labelEl) labelEl.innerHTML = origHtml;
+    } else {
+      if (labelEl) labelEl.innerHTML = `${skipCooldownSec}S`;
+    }
+  }, 1000);
+}
+
+if (btnSkip) {
+  btnSkip.addEventListener("click", async () => {
+    if (btnSkip.disabled) return;
+    // 立即禁用，防止网络往返期间重复连击
+    btnSkip.disabled = true;
+    clickSound(520, 0.05, 0.25);
+    btnSkip.classList.add("flash", "pressed");
+    setTimeout(() => btnSkip.classList.remove("pressed"), 100);
+
+    lastSkipTime = Date.now();
+
+    // 换歌转盘轻微抖动包络 + 荧光屏瞬时提示
+    bump = 0.8;
+    vfdFlicker(() => {
+      const origTrack = trackText;
+      trackText = "切歌中 SKIP...";
+      renderVfd();
+      setTimeout(() => {
+        if (trackText === "切歌中 SKIP...") {
+          trackText = origTrack;
+          renderVfd();
+        }
+      }, 3000);
+    });
+
+    try {
+      const r = await fetch("/np/skip", { method: "POST" });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok) {
+        setSkipCooldown(15);
+        setTimeout(refreshNP, 1500);
+        setTimeout(refreshNP, 4000);
+      } else if (r.status === 429) {
+        const retryAfter = Math.ceil(data.retry_after || 5);
+        setSkipCooldown(retryAfter);
+      } else {
+        setSkipCooldown(5);
+        setTimeout(() => btnSkip.classList.remove("flash"), 400);
+      }
+    } catch (e) {
+      setSkipCooldown(5);
+      setTimeout(() => btnSkip.classList.remove("flash"), 400);
+    }
+  });
+}
+
 audio.volume = 1;   // 无音量轴, 音量交给系统/设备
 
 audio.addEventListener("playing", () => {
@@ -970,37 +1214,38 @@ audio.addEventListener("waiting", () => {
   if (manualPause || !mode) return;
   waiting = true;
   const now = Date.now();
+  const isSkipGrace = (now - lastSkipTime < 8000 || now - lastFwdTime < 8000);
+  const graceMsg = (now - lastFwdTime < 8000) ? "快进缓冲中…" : "切歌缓冲中…";
   if (mode === "hls") {
-    // HLS 主路: 单次卡顿 hls.js 自愈 (20 段窗口), 不切; 60s 内 ≥4 次风暴才换 WebRTC。
-    // ?src=webrtc 旧序下 HLS 是终态兜底 (WebRTC 已败过两次), 不回切防乒乓
-    if (!WEBRTC_FIRST) {
-      waitTimes = waitTimes.filter((t) => now - t < 60000);
-      waitTimes.push(now);
-      if (waitTimes.length >= 4) {
-        waitTimes = [];
-        waiting = false;
-        hlsDegraded = true;
-        startWebRTC("HLS 连接不稳");
-      } else setState("缓冲中…");
-    } else setState("缓冲中…");
+    // 稳定为主: HLS 依赖 TCP 自动重传与深度缓冲，等待分片即可自愈，
+    // 绝不因短时缓冲误切到国内很可能阻断 UDP 的 WebRTC！
+    setState(isSkipGrace ? graceMsg : "缓冲中…");
   } else {
-    // WebRTC: 旧序主路 30s ≥3 次 → 切 HLS; 新序备路为终态 (hlsDegraded 已封回切), 只提示
-    if (WEBRTC_FIRST) {
+    // WebRTC 模式 (用户通过 ?src=webrtc 或备路进入):
+    // 若在 WebRTC 下频繁卡顿 (30s 内 ≥3 次)，说明 UDP 丢包严重，自动降级到 HLS 稳定播放！
+    if (!isSkipGrace) {
       waitTimes = waitTimes.filter((t) => now - t < 30000);
       waitTimes.push(now);
       if (waitTimes.length >= 3) {
         waitTimes = [];
         waiting = false;
-        startHLS("WebRTC 劣化");
-      } else setState("缓冲中…");
-    } else setState("网络波动…");
+        startHLS("WebRTC 弱网，已切至 HLS 稳定播放");
+        return;
+      }
+    }
+    setState(isSkipGrace ? graceMsg : "网络波动…");
   }
 });
 audio.addEventListener("playing", () => { waiting = false; renderVfd(); });
 
 // 页面重新可见时恢复播放
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && !manualPause && mode) audio.play().catch(() => {});
+  if (!document.hidden && !manualPause && mode) {
+    if (mode === "hls" && hls) {
+      try { hls.startLoad(); } catch {}
+    }
+    audio.play().catch(() => {});
+  }
 });
 
 /* ================= 听众座位灯 ================= */
@@ -1021,7 +1266,7 @@ function renderSeats(n) {
 }
 
 /* ================= Now Playing (/np 12s 轮询) ================= */
-// 音源名 + 曲目。spotify 源时服务端拿不到曲目 (librespot 不上报), 显示引导文案
+// 音源名 + 曲目。支持网易云、SC、B站、YouTube、Bandcamp 以及 Spotify Connect (onevent 自动上报) 实时曲目
 const SRC_NAMES = { spotify: "SPOTIFY", file: "本地文件", folder: "媒体库", netease: "网易云", soundcloud: "SOUNDCLOUD", bilibili: "BILIBILI", youtube: "YOUTUBE", bandcamp: "BANDCAMP" };
 const CTX_NAMES = { "playlist:": "歌单", "album:": "专辑", fm: "私人 FM", daily: "每日推荐", search: "搜索点歌", "likes:": "Likes" };
 const SC_CTX_NAMES = { "playlist:": "歌单", search: "搜索点歌" };
@@ -1064,8 +1309,11 @@ async function refreshNP() {
       ? s.source.idx + "/" + s.source.total : "";
     let track = "";
     if (s.source && s.source.file) {
-      if (s.source.name === "netease" || s.source.name === "soundcloud") track = s.source.file.split(" ").slice(1).join(" ") || s.source.file;
-      else track = s.source.file.split("/").pop();
+      if (["netease", "soundcloud", "bilibili", "youtube", "bandcamp", "spotify"].includes(s.source.name)) {
+        track = s.source.file.split(" ").slice(1).join(" ") || s.source.file;
+      } else {
+        track = s.source.file.split("/").pop();
+      }
     } else if (s.source && s.source.name === "spotify") {
       track = "Spotify 同步";
     }

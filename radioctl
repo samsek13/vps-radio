@@ -45,6 +45,7 @@
 #   radioctl bandcamp search <关键词>     # Bandcamp 搜索 (编号列表)
 #   radioctl bandcamp play <序号> [模式]  # 播放上次 Bandcamp 搜索结果的第 n 项
 #   radioctl skip                        # folder/netease/soundcloud/bilibili/youtube/bandcamp=跳到下一首, file=单曲重头播
+#   radioctl forward [秒数]              # 当前曲目快进 (默认 30 秒)
 #   radioctl seek <时点>                 # 从指定时点播放当前曲目 (如 01:30 或 90)
 #   radioctl volume [倍数]               # 查看或设置音量放大倍数 (如 1.5)
 #   radioctl ls                          # 列出媒体库 (/var/lib/radiod/media)
@@ -762,6 +763,56 @@ if m_id: print(m_id.group(1)); sys.exit(0)
         send "mode $m"
         ;;
     skip)       send "skip" ;;
+    forward|ffwd)
+        sec="${2:-30}"
+        sec="${sec//[!0-9-]/}"
+        [ -z "$sec" ] && sec=30
+        if [ -r "$STATE_FILE" ]; then
+            IFS='|' read -r _name _dir _file _idx _total _order _ts < "$STATE_FILE"
+            if [ "$_name" = "spotify" ]; then
+                if [ -x "$SPOTIFY_HELPER" ]; then
+                    "$SPOTIFY_HELPER" forward "$sec"
+                    exit $?
+                else
+                    echo "错误: 未安装 spotify-helper" >&2
+                    exit 1
+                fi
+            elif [ -n "$_name" ] && [ "$_name" != "none" ]; then
+                python3 -c '
+import sys, time, json, pathlib
+sec = int(sys.argv[1])
+state_file = pathlib.Path("/run/radiod/source.state")
+offset_file = pathlib.Path("/run/radiod/seek_offset")
+fifo = pathlib.Path("/run/radiod/cmd.fifo")
+now = time.time()
+parts = state_file.read_text().strip().split("|")
+src_file = parts[2] if len(parts) > 2 else ""
+track_ts = int(parts[6]) if len(parts) > 6 and parts[6].isdigit() else 0
+data = {}
+if offset_file.exists():
+    try: data = json.loads(offset_file.read_text())
+    except: pass
+if data.get("track") == src_file and src_file and (now - data.get("base_ts", 0)) < 1800:
+    cur = data.get("base_sec", 0) + max(0, int(now - data.get("base_ts", now)))
+else:
+    cur = max(0, int(now - track_ts)) if track_ts else 0
+target = max(0, cur + sec)
+hms = f"{target//3600:02d}:{(target%3600)//60:02d}:{target%60:02d}"
+try:
+    offset_file.write_text(json.dumps({"track": src_file, "base_sec": target, "base_ts": int(now)}))
+    try: offset_file.chmod(0o666)
+    except: pass
+except: pass
+with fifo.open("w") as f:
+    f.write(f"seek {hms}\n")
+print(f"已快进 {sec} 秒至 {hms}")
+' "$sec"
+                exit 0
+            fi
+        fi
+        send "forward $sec"
+        echo "已发送快进命令: +${sec}s"
+        ;;
     seek)
         [ $# -ge 2 ] || { echo "用法: radioctl seek <时点> (如 01:30 或 90)" >&2; exit 1; }
         if [ -r "$STATE_FILE" ]; then

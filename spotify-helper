@@ -220,6 +220,23 @@ def cmd_play():
     sys.exit(0)
 
 
+def cmd_forward(seconds: int = 30):
+    player_info = call_spotify_api("GET", "/me/player")
+    if not player_info or not player_info.get("is_playing"):
+        log_err("当前 Spotify 未处于播放状态")
+        sys.exit(22)
+    progress_ms = player_info.get("progress_ms") or 0
+    item = player_info.get("item") or {}
+    duration_ms = item.get("duration_ms") or 0
+    target_ms = progress_ms + int(seconds * 1000)
+    if duration_ms and target_ms >= duration_ms:
+        cmd_next()
+    else:
+        call_spotify_api("PUT", f"/me/player/seek?position_ms={target_ms}")
+        print(f"OK: Spotify 已快进 {seconds} 秒 (至 {target_ms // 1000}s)")
+        sys.exit(0)
+
+
 def cmd_status():
     cfg = load_config()
     res = {
@@ -354,6 +371,7 @@ def print_usage():
 控制命令:
   next | skip               跳到下一首 (POST /v1/me/player/next)
   prev | previous           跳到上一首 (POST /v1/me/player/previous)
+  forward | ffwd [秒数]     快进指定秒数 (默认 30 秒, PUT /v1/me/player/seek)
   pause                     暂停播放 (PUT /v1/me/player/pause)
   play                      恢复播放 (PUT /v1/me/player/play)
   status                    输出当前凭据与播放状态 JSON
@@ -378,6 +396,9 @@ def main():
         cmd_next()
     elif cmd in ("prev", "previous"):
         cmd_prev()
+    elif cmd in ("forward", "ffwd"):
+        sec = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 30
+        cmd_forward(sec)
     elif cmd == "pause":
         cmd_pause()
     elif cmd == "play":

@@ -159,6 +159,35 @@ PLAY_IDX=0                  # 当前下标 (0 基)
 PLAY_DIR=""                 # folder 模式的目录
 PLAY_ORDER="shuffle"        # shuffle | seq
 SKIP_PENDING=0              # skip 命令杀的音源不计入连败
+TRACK_START_SS=0            # 当前曲目启动偏移量 (秒)
+TRACK_START_TS=0            # 当前曲目启动时间戳 (秒)
+
+parse_ss_to_sec() {
+    local raw="${1:-0}"
+    raw="${raw//[[:space:]]/}"
+    [ -z "$raw" ] && { echo 0; return; }
+    local parts
+    IFS=':' read -r -a parts <<< "$raw"
+    local len="${#parts[@]}"
+    local sec=0
+    if [ "$len" -eq 1 ]; then
+        sec="${parts[0]%.*}"
+    elif [ "$len" -eq 2 ]; then
+        sec=$(( 10#${parts[0]} * 60 + 10#${parts[1]%.*} ))
+    elif [ "$len" -eq 3 ]; then
+        sec=$(( 10#${parts[0]} * 3600 + 10#${parts[1]} * 60 + 10#${parts[2]%.*} ))
+    fi
+    echo "${sec:-0}"
+}
+
+format_hms() {
+    local total_sec="${1:-0}"
+    [ "$total_sec" -lt 0 ] 2>/dev/null && total_sec=0
+    local h=$((total_sec / 3600))
+    local m=$(((total_sec % 3600) / 60))
+    local s=$((total_sec % 60))
+    printf "%02d:%02d:%02d" "$h" "$m" "$s"
+}
 
 write_state() {
     printf '%s|%s|%s|%s|%s|%s|%s\n' \
@@ -188,12 +217,14 @@ term_kill() {
 }
 
 stop_source() {
-    [ -n "$SRC_PID" ] || { PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0; NT_CTX=""; SC_CTX=""; return 0; }
+    [ -n "$SRC_PID" ] || { PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0; NT_CTX=""; SC_CTX=""; TRACK_START_SS=0; TRACK_START_TS=0; return 0; }
     touch "$GAP_FLAG" 2>/dev/null   # 静音垫: 换源空窗总线不断粮
     term_kill "$SRC_PID"
     SRC_PID=""; SRC_NAME="none"; SRC_FILE=""
     PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0; NT_CTX=""; SC_CTX=""
+    TRACK_START_SS=0; TRACK_START_TS=0
 }
+
 
 # ---------- 文件夹扫描 ----------
 scan_folder() {
@@ -217,6 +248,7 @@ scan_folder() {
 start_spotify() {
     # Spotify Connect 接收端. pipe 后端输出固定 S16LE/44.1k/立体声, 与总线输入格式一致
     SRC_NAME="spotify"; SRC_FILE=""
+    TRACK_START_SS=0; TRACK_START_TS=$(date +%s)
     local event_args=()
     [ -x "$SPOTIFY_EVENT_HELPER" ] && event_args=(--onevent "$SPOTIFY_EVENT_HELPER")
     librespot \
@@ -236,6 +268,7 @@ start_file() {
     # -y: FIFO 已存在, ffmpeg 对输出文件有"拒绝覆盖"保护, 不加会直接退出
     local f="$1" ss="${2:-}"
     SRC_NAME="file"; SRC_FILE="$f"
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
     local ss_args=()
     [ -n "$ss" ] && ss_args=(-ss "$ss")
     ffmpeg \
@@ -255,6 +288,7 @@ start_track() {
     local ss="${1:-}"
     local f="${PLAYLIST[$PLAY_IDX]}"
     SRC_NAME="folder"; SRC_FILE="$f"
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
     local ss_args=()
     [ -n "$ss" ] && ss_args=(-ss "$ss")
     ffmpeg \
@@ -332,6 +366,7 @@ start_netease_track() {
     local ss="${1:-}"
     local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
     SRC_NAME="netease"; SRC_FILE="$entry"
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
     local helper_cmd=("$NETEASE_HELPER" stream "$id" "$AUDIO_FIFO")
     [ -n "$ss" ] && helper_cmd+=("$ss")
     "${helper_cmd[@]}" &
@@ -437,6 +472,7 @@ start_soundcloud_track() {
     local ss="${1:-}"
     local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
     SRC_NAME="soundcloud"; SRC_FILE="$entry"
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
     local helper_cmd=("$SOUNDCLOUD_HELPER" stream "$id" "$AUDIO_FIFO")
     [ -n "$ss" ] && helper_cmd+=("$ss")
     "${helper_cmd[@]}" &
@@ -535,6 +571,7 @@ start_bilibili_track() {
     local ss="${1:-}"
     local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
     SRC_NAME="bilibili"; SRC_FILE="$entry"
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
     local helper_cmd=("$BILIBILI_HELPER" stream "$id" "$AUDIO_FIFO")
     [ -n "$ss" ] && helper_cmd+=("$ss")
     "${helper_cmd[@]}" &
@@ -628,6 +665,7 @@ start_youtube_track() {
     local ss="${1:-}"
     local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
     SRC_NAME="youtube"; SRC_FILE="$entry"
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
     local helper_cmd=("$YOUTUBE_HELPER" stream "$id" "$AUDIO_FIFO")
     [ -n "$ss" ] && helper_cmd+=("$ss")
     "${helper_cmd[@]}" &
@@ -724,6 +762,7 @@ start_bandcamp_track() {
     local ss="${1:-}"
     local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
     SRC_NAME="bandcamp"; SRC_FILE="$entry"
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
     local helper_cmd=("$BANDCAMP_HELPER" stream "$id" "$AUDIO_FIFO")
     [ -n "$ss" ] && helper_cmd+=("$ss")
     "${helper_cmd[@]}" &
@@ -1126,6 +1165,105 @@ handle_cmd() {
             FAIL_COUNT=0
             LAST_START=$(date +%s)
             ;;
+        forward|ffwd)
+            # 协议: forward [秒数] (默认 30)
+            local step="${rest:-30}"
+            step="${step//[!0-9-]/}"
+            [ -z "$step" ] && step=30
+            if [ "$SRC_NAME" = "spotify" ]; then
+                if [ -x "$SPOTIFY_HELPER" ]; then
+                    if out="$("$SPOTIFY_HELPER" forward "$step" 2>&1)"; then
+                        note "forward: $out"
+                    else
+                        fail "forward: Spotify 快进失败 ($out)"
+                    fi
+                else
+                    fail "forward: 未安装 spotify-helper"
+                fi
+                return
+            fi
+            if [ -z "$SRC_NAME" ] || [ "$SRC_NAME" = "none" ]; then
+                fail "forward: 当前无正在播放的音源"
+                return 1
+            fi
+
+            local now_ts; now_ts=$(date +%s)
+            local elapsed=0
+            if [ "${TRACK_START_TS:-0}" -gt 0 ]; then
+                elapsed=$((now_ts - TRACK_START_TS))
+                [ "$elapsed" -lt 0 ] && elapsed=0
+            fi
+            local cur_pos=$(( ${TRACK_START_SS:-0} + elapsed ))
+            local target_sec=$((cur_pos + step))
+            [ "$target_sec" -lt 0 ] && target_sec=0
+            local ss
+            ss=$(format_hms "$target_sec")
+
+            case "$SRC_NAME" in
+                file)
+                    f="$SRC_FILE"
+                    [ -n "$f" ] && [ -r "$f" ] || { fail "forward: 当前文件不可读"; return 1; }
+                    touch "$GAP_FLAG" 2>/dev/null
+                    term_kill "$SRC_PID"
+                    start_file "$f" "$ss"
+                    note "已快进 $step 秒至 $ss: $(basename "$f")"
+                    ;;
+                folder)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前播放列表为空"; return 1; }
+                    touch "$GAP_FLAG" 2>/dev/null
+                    term_kill "$SRC_PID"
+                    start_track "$ss"
+                    note "已快进 $step 秒至 $ss: $(basename "${PLAYLIST[$PLAY_IDX]}")"
+                    ;;
+                netease)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前网易云列表为空"; return 1; }
+                    local entry="${PLAYLIST[$PLAY_IDX]}"
+                    touch "$GAP_FLAG" 2>/dev/null
+                    term_kill "$SRC_PID"
+                    start_netease_track "$ss"
+                    note "已快进 $step 秒至 $ss: ${entry#* }"
+                    ;;
+                soundcloud)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前 SoundCloud 列表为空"; return 1; }
+                    local entry="${PLAYLIST[$PLAY_IDX]}"
+                    touch "$GAP_FLAG" 2>/dev/null
+                    term_kill "$SRC_PID"
+                    start_soundcloud_track "$ss"
+                    note "已快进 $step 秒至 $ss: ${entry#* }"
+                    ;;
+                bilibili)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前哔哩哔哩列表为空"; return 1; }
+                    local entry="${PLAYLIST[$PLAY_IDX]}"
+                    touch "$GAP_FLAG" 2>/dev/null
+                    term_kill "$SRC_PID"
+                    start_bilibili_track "$ss"
+                    note "已快进 $step 秒至 $ss: ${entry#* }"
+                    ;;
+                youtube)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前 YouTube 列表为空"; return 1; }
+                    local entry="${PLAYLIST[$PLAY_IDX]}"
+                    touch "$GAP_FLAG" 2>/dev/null
+                    term_kill "$SRC_PID"
+                    start_youtube_track "$ss"
+                    note "已快进 $step 秒至 $ss: ${entry#* }"
+                    ;;
+                bandcamp)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前 Bandcamp 列表为空"; return 1; }
+                    local entry="${PLAYLIST[$PLAY_IDX]}"
+                    touch "$GAP_FLAG" 2>/dev/null
+                    term_kill "$SRC_PID"
+                    start_bandcamp_track "$ss"
+                    note "已快进 $step 秒至 $ss: ${entry#* }"
+                    ;;
+                *)
+                    fail "forward: 当前音源 ($SRC_NAME) 不支持快进"
+                    return 1
+                    ;;
+            esac
+            FAIL_COUNT=0
+            LAST_START=$(date +%s)
+            ;;
+
         volume)
             # volume <float>
             local v="$rest"

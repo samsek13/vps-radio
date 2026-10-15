@@ -105,6 +105,7 @@
     <div class="dim" id="stMeta">—</div>
     <div class="dim" id="stLastCmd"></div>
     <div class="row" style="margin-top:10px; align-items:center; flex-wrap:wrap; gap:8px;">
+      <button id="forwardBtn" data-cmd="forward" data-args='[30]' class="primary">⏩ 快进 30 秒</button>
       <button id="skipBtn" data-cmd="skip">⏭ 播放下一首</button>
       <span style="font-size:13px; color:#9a8fb8; margin-left:6px;">播放模式:</span>
       <div id="modeGroup" style="display:inline-flex; gap:6px;">
@@ -478,7 +479,17 @@ async function refreshStatus() {
           else btn.classList.remove("active");
         }
       });
-      // "播放下一首" (支持所有音源，Spotify 模式调用 Web API)
+      // "快进 30 秒" 与 "播放下一首" (支持所有音源，Spotify 模式调用 Web API)
+      const forwardBtn = document.getElementById("forwardBtn");
+      if (forwardBtn) {
+        if (isSpotify && !s.spotify_auth_ready) {
+          forwardBtn.disabled = true;
+          forwardBtn.title = "Spotify 模式: 请先配置 Web API 授权 (radioctl spotify auth)";
+        } else {
+          forwardBtn.disabled = false;
+          forwardBtn.title = isSpotify ? "Spotify 模式: 调用 Web API 快进 30 秒" : "当前曲目快进 30 秒";
+        }
+      }
       const skipBtn = document.getElementById("skipBtn");
       skipBtn.disabled = false;
       if (isSpotify) {
@@ -643,6 +654,9 @@ document.querySelectorAll("button[data-cmd]").forEach((b) => {
       if (!u) return toast("请输入 Bandcamp 链接", true);
       toast("正在智能解析并切换…");
       cmd(c, [u, $("#bcSmartOrder").value]);
+    } else if (c === "forward") {
+      toast("正在快进 30 秒…");
+      cmd(c, b.dataset.args ? JSON.parse(b.dataset.args) : [30]);
     } else if (b.dataset.args) {
       cmd(c, JSON.parse(b.dataset.args));
     } else {

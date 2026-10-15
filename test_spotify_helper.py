@@ -172,6 +172,25 @@ class TestSpotifyHelper(unittest.TestCase):
         self.assertEqual(cfg["refresh_token"], "my_refresh")
         self.assertEqual(cfg["access_token"], "initial_access_token")
 
+    @patch("spotify_helper.call_spotify_api")
+    def test_cmd_forward_success(self, mock_api):
+        mock_api.side_effect = [
+            {"is_playing": True, "progress_ms": 15000, "item": {"duration_ms": 200000}},
+            {}
+        ]
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_forward(30)
+        self.assertEqual(cm.exception.code, 0)
+        mock_api.assert_any_call("PUT", "/me/player/seek?position_ms=45000")
+
+    @patch("spotify_helper.cmd_next")
+    @patch("spotify_helper.call_spotify_api")
+    def test_cmd_forward_past_end(self, mock_api, mock_next):
+        mock_api.return_value = {"is_playing": True, "progress_ms": 180000, "item": {"duration_ms": 200000}}
+        sp.cmd_forward(30)
+        mock_next.assert_called_once()
+
+
 
 if __name__ == "__main__":
     unittest.main()

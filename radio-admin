@@ -28,6 +28,7 @@ LISTEN = ("127.0.0.1", 8811)
 CMD_FIFO = Path("/run/radiod/cmd.fifo")
 STATE_FILE = Path("/run/radiod/source.state")
 CMD_RESULT_FILE = Path("/run/radiod/cmd.result")
+SEEK_OFFSET_FILE = Path("/run/radiod/seek_offset")
 NETEASE_CACHE = Path("/run/radiod/netease_search.cache")
 NETEASE_PODCAST_CACHE = Path("/run/radiod/netease_podcast_search.cache")
 SC_CACHE = Path("/run/radiod/soundcloud_search.cache")
@@ -62,7 +63,9 @@ PUBLIC_PRESETS = [
     ("library", "媒体库", f"switch-to-folder {MEDIA_DIR} shuffle"),
 ]
 NP_CMD_COOLDOWN = 15.0       # 秒; 全体听众共享 (确保切歌换源、静音垫过渡与新曲拉流稳定)
+NP_FORWARD_COOLDOWN = 5.0    # 秒; 快进冷却 (适度响应连续跳段需求)
 _np_cmd_ts = 0.0
+_np_forward_ts = 0.0
 _np_cmd_lock = threading.Lock()
 
 # ---- 曲目封面缓存 ("<src>:<id>" → url | None已查过) ----
@@ -138,6 +141,8 @@ ALLOWED_COMMANDS = {
     "mode": lambda a: f"mode {a[0]}",
     "skip": lambda a: "skip",
     "seek": lambda a: f"seek {a[0]}",
+    "forward": lambda a: f"forward {a[0] if a else '30'}",
+    "ffwd": lambda a: f"forward {a[0] if a else '30'}",
     "volume": lambda a: f"volume {a[0]}",
     "spotify-prev": lambda a: "spotify-prev",
     "spotify-skip": lambda a: "skip",
@@ -526,6 +531,86 @@ def read_token():
         return ""
 
 
+def execute_forward(seconds: int = 30) -> tuple[bool, str]:
+    """执行快进。
+    1. 若为 Spotify，调用 spotify-helper forward <seconds>。
+    2. 若为其它音源，计算当前播放秒数并加上 seconds，输出 seek <target_hms> 写入 cmd.fifo。
+       同时维护 /run/radiod/seek_offset 以支持连续多次快进。
+    返回 (ok: bool, message: str)
+    """
+    st = radio_status()
+    src = st.get("source") or {}
+    src_name = src.get("name") or "none"
+    src_file = src.get("file") or ""
+    track_ts = src.get("ts") or 0
+
+    if not src_name or src_name == "none":
+        return False, "当前无正在播放的音源"
+
+    if src_name == "spotify":
+        try:
+            r = subprocess.run([str(SPOTIFY_HELPER), "forward", str(seconds)], capture_output=True, text=True, timeout=10)
+            if r.returncode == 0:
+                return True, (r.stdout or "Spotify 快进成功").strip()
+            else:
+                return False, (r.stderr or r.stdout or "Spotify 快进失败").strip()
+        except Exception as e:
+            return False, f"Spotify 快进失败: {e}"
+
+    # 非 Spotify 音源: 计算 seek 目标并写入 cmd.fifo
+    now = time.time()
+    offset_data = {}
+    if SEEK_OFFSET_FILE.exists():
+        try:
+            offset_data = json.loads(SEEK_OFFSET_FILE.read_text())
+        except Exception:
+            offset_data = {}
+
+    is_same_track = (
+        offset_data.get("track") == src_file
+        and bool(src_file)
+        and (now - offset_data.get("base_ts", 0)) < 1800
+    )
+
+    if is_same_track:
+        base_sec = offset_data.get("base_sec", 0)
+        base_ts = offset_data.get("base_ts", now)
+        elapsed = max(0, int(now - base_ts))
+        cur_pos = base_sec + elapsed
+    else:
+        elapsed = max(0, int(now - track_ts)) if track_ts > 0 else 0
+        cur_pos = elapsed
+
+    target_pos = max(0, cur_pos + seconds)
+    h = target_pos // 3600
+    m = (target_pos % 3600) // 60
+    s = target_pos % 60
+    target_hms = f"{h:02d}:{m:02d}:{s:02d}"
+
+    try:
+        SEEK_OFFSET_FILE.write_text(json.dumps({
+            "track": src_file,
+            "base_sec": target_pos,
+            "base_ts": int(now),
+        }))
+        try:
+            SEEK_OFFSET_FILE.chmod(0o666)
+        except OSError:
+            pass
+    except Exception:
+        pass
+
+    if not CMD_FIFO.exists():
+        return False, "radiod not running (no cmd.fifo)"
+    try:
+        with CMD_FIFO.open("w") as f:
+            f.write(f"seek {target_hms}\n")
+    except OSError as e:
+        return False, f"fifo write failed: {e}"
+
+    return True, f"已快进 {seconds} 秒至 {target_hms}"
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "radio-admin/1.0"
     protocol_version = "HTTP/1.1"
@@ -628,8 +713,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- POST ----
     def do_POST(self):
-        # /np/preset 与 /np/skip: 公开点播控制 (白名单命令 + 全局冷却, 免 Bearer)
-        if self.path in ("/np/preset", "/np/skip"):
+        # /np/preset, /np/skip 与 /np/forward: 公开点播控制 (白名单命令 + 全局冷却, 免 Bearer)
+        if self.path in ("/np/preset", "/np/skip", "/np/forward"):
             return self.public_switch()
         if not self._authed():
             self._json(401, {"error": "unauthorized"})
@@ -656,9 +741,22 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
 
     def public_switch(self):
-        """公开端点: /np/preset {"id"} 切频道, /np/skip 下一首。
-        白名单命令直接写 cmd.fifo; 全局冷却 NP_CMD_COOLDOWN 秒, 超限 429。"""
-        global _np_cmd_ts
+        """公开端点: /np/preset {"id"} 切频道, /np/skip 下一首, /np/forward 快进 30 秒。
+        白名单命令直接写 cmd.fifo; 全局冷却 NP_CMD_COOLDOWN/NP_FORWARD_COOLDOWN 秒, 超限 429。"""
+        global _np_cmd_ts, _np_forward_ts
+        is_fwd = (self.path == "/np/forward")
+        if is_fwd:
+            with _np_cmd_lock:
+                wait = NP_FORWARD_COOLDOWN - (time.time() - _np_forward_ts)
+                if wait > 0:
+                    return self._json(429, {"error": "cooldown", "retry_after": round(wait, 1)})
+                ok, msg = execute_forward(30)
+                if not ok:
+                    return self._json(500, {"error": msg})
+                _np_forward_ts = time.time()
+            print(f"public forward: {msg}", flush=True)
+            return self._json(200, {"ok": True, "sent": msg})
+
         if self.path == "/np/skip":
             line = "skip"
         else:
@@ -667,8 +765,9 @@ class Handler(BaseHTTPRequestHandler):
             line = next((c for i, _, c in PUBLIC_PRESETS if i == pid), None)
             if not line:
                 return self._json(400, {"error": "unknown preset"})
+        limit = NP_CMD_COOLDOWN
         with _np_cmd_lock:
-            wait = NP_CMD_COOLDOWN - (time.time() - _np_cmd_ts)
+            wait = limit - (time.time() - _np_cmd_ts)
             if wait > 0:
                 return self._json(429, {"error": "cooldown", "retry_after": round(wait, 1)})
             if not CMD_FIFO.exists():
@@ -823,6 +922,21 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(400, {"error": "Spotify 模式不支持指定时点播放 (请在手机 Spotify 客户端中拖动进度条)"})
             except OSError:
                 pass
+
+        elif cmd in ("forward", "ffwd"):
+            if not args or not str(args[0]).strip():
+                sec = 30
+            else:
+                raw_sec = str(args[0]).strip()
+                if not re.fullmatch(r"\d+", raw_sec) or int(raw_sec) <= 0:
+                    return self._json(400, {"error": "快进秒数需为正整数 (如 30)"})
+                sec = int(raw_sec)
+            ok, msg = execute_forward(sec)
+            if not ok:
+                return self._json(500, {"error": msg})
+            print(f"command ok: forward {sec} -> {msg}", flush=True)
+            return self._json(200, {"ok": True, "sent": msg})
+
 
         # 数字 id 校验 (这类命令必须给 args[0])
         if cmd in NUM_ID_CMDS:
