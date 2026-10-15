@@ -27,7 +27,7 @@ REFILL_MS = 20                            # 每块写入后歇多久 (写太快�
 
 capa = fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ)   # 实际容量 (radiod.sh 扩容失败时为 64KB)
 HIGH = max(64 * 1024, capa - 32 * 1024)      # ≥HIGH: 真实源在流动
-LOW = max(32 * 1024, capa // 2)               # <LOW: 该补了 (切歌过渡期维持约 256KB/1.45s 充沛静音垫)
+LOW = min(64 * 1024, max(32 * 1024, capa // 8))  # <LOW: 维持约 64KB (~0.37s) 精简静音垫，避免 1.5s 冗长排队延时
 
 gap_since = None
 while True:

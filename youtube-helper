@@ -17,6 +17,9 @@ import time
 import signal
 import html
 import shutil
+import socket
+import select
+import threading
 import subprocess
 import urllib.parse
 
@@ -36,9 +39,136 @@ WARP_COOLDOWN_FILE = "/run/radiod/warp_rotate.cooldown"
 WARP_COOLDOWN_FALLBACK = "/tmp/radiod_warp_rotate.cooldown"
 
 
+STREAM_CACHE_DIR = "/run/radiod/yt_cache"
+STREAM_CACHE_FALLBACK = "/tmp/radiod_yt_cache"
+
+
 def log(msg: str):
     sys.stderr.write(f"youtube-helper: {msg}\n")
     sys.stderr.flush()
+
+
+def get_stream_cache_path(vid: str) -> str:
+    base = STREAM_CACHE_DIR if os.path.isdir("/run/radiod") else STREAM_CACHE_FALLBACK
+    try:
+        os.makedirs(base, exist_ok=True)
+    except Exception:
+        base = STREAM_CACHE_FALLBACK
+        os.makedirs(base, exist_ok=True)
+    return os.path.join(base, f"{vid}.json")
+
+
+def load_cached_audio_url(vid: str):
+    path = get_stream_cache_path(vid)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        url = data.get("url")
+        expire_at = data.get("expire_at", 0)
+        # expire_at 提前 5 分钟视为失效
+        if url and time.time() < expire_at - 300:
+            return url
+    except Exception:
+        pass
+    return None
+
+
+def save_cached_audio_url(vid: str, url: str, dur_sec: int = 0):
+    expire_at = time.time() + 18000
+    m = re.search(r"[?&]expire=(\d+)", url)
+    if m:
+        try:
+            expire_at = int(m.group(1))
+        except ValueError:
+            pass
+    path = get_stream_cache_path(vid)
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"url": url, "duration": dur_sec, "expire_at": expire_at}, f)
+        try:
+            os.chmod(path, 0o666)
+        except OSError:
+            pass
+    except Exception as e:
+        log(f"保存音频直链缓存失败: {e}")
+
+
+def invalidate_cached_audio_url(vid: str):
+    path = get_stream_cache_path(vid)
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
+def start_socks5_http_bridge(socks_port: int = 40000):
+    """启动本地瞬态 HTTP CONNECT 代理桥接至 SOCKS5，为 FFmpeg 原生 HTTP Range Seek 提供代理通道。"""
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(50)
+    port = srv.getsockname()[1]
+
+    def handle_client(client):
+        try:
+            req = b""
+            while b"\r\n\r\n" not in req:
+                c = client.recv(4096)
+                if not c:
+                    return
+                req += c
+            lines = req.split(b"\r\n")
+            parts = lines[0].decode(errors="replace").split()
+            if len(parts) >= 2 and parts[0] == "CONNECT":
+                host, port_str = parts[1].split(":")
+                remote_port = int(port_str)
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(10)
+                s.connect(("127.0.0.1", socks_port))
+                s.sendall(b"\x05\x01\x00")
+                auth = s.recv(2)
+                if auth != b"\x05\x00":
+                    s.close()
+                    return
+                h_b = host.encode()
+                s.sendall(b"\x05\x01\x00\x03" + bytes([len(h_b)]) + h_b + remote_port.to_bytes(2, "big"))
+                resp = s.recv(10)
+                if len(resp) < 2 or resp[1] != 0:
+                    s.close()
+                    return
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                s.settimeout(None)
+                client.settimeout(None)
+                socks = [client, s]
+                while True:
+                    r, _, _ = select.select(socks, [], [], 30)
+                    if not r:
+                        break
+                    for sk in r:
+                        other = s if sk is client else client
+                        d = sk.recv(65536)
+                        if not d:
+                            return
+                        other.sendall(d)
+        except Exception:
+            pass
+        finally:
+            try: client.close()
+            except Exception: pass
+
+    def bridge_loop():
+        while True:
+            try:
+                c, _ = srv.accept()
+                threading.Thread(target=handle_client, args=(c,), daemon=True).start()
+            except Exception:
+                break
+
+    threading.Thread(target=bridge_loop, daemon=True).start()
+    return srv, port
 
 
 def die(msg: str, code: int = 23):
@@ -96,11 +226,14 @@ def trigger_warp_rotation() -> bool:
 
     log("检测到 YouTube BotGuard 风控，正在自动轮换 Cloudflare WARP 出口 IP...")
     try:
+        warp_env = dict(os.environ)
+        warp_env["XDG_RUNTIME_DIR"] = "/run/cloudflare-warp"
         res = subprocess.run(
             ["warp-cli", "--accept-tos", "tunnel", "rotate-keys"],
             capture_output=True,
             text=True,
             timeout=10,
+            env=warp_env,
         )
         if res.returncode == 0:
             try:
@@ -443,8 +576,9 @@ def get_audio_info(target_url: str) -> tuple[str, int]:
 
 
 def cmd_stream(args: list[str]):
-    """使用 yt-dlp 原生下载器拉取纯音频流并通过管道直推 ffmpeg 转 s16le PCM 进入 FIFO。
-    注: 规避 YouTube 对机房 IP 直接获取直链后由 ffmpeg 单独读取触发的 403 Forbidden / SABR 限制。
+    """拉取纯音频流并通过 ffmpeg 转 s16le PCM 进入 FIFO。
+    优先使用 6 小时直链缓存 + HTTP-to-SOCKS5 原生 Range Seek 实现秒跳与防风控，
+    若直链失效则自动平滑回退至原生 yt-dlp 管道拉流。
     """
     if not args:
         die("用法: youtube-helper stream <video_id_or_url> [target_fifo] [start_time]", 24)
@@ -454,6 +588,67 @@ def cmd_stream(args: list[str]):
 
     kind, val = parse_youtube_input(raw)
     target_url = f"https://www.youtube.com/watch?v={val}" if not val.startswith("http") else val
+
+    def run_direct_ffmpeg(audio_url: str):
+        bridge_srv = None
+        proxy_args = []
+        if is_warp_proxy():
+            try:
+                bridge_srv, b_port = start_socks5_http_bridge(40000)
+                proxy_args = ["-http_proxy", f"http://127.0.0.1:{b_port}"]
+            except Exception as e:
+                log(f"启动 SOCKS5 桥接代理异常: {e}")
+        elif os.path.isfile(PROXY_FILE):
+            try:
+                with open(PROXY_FILE, "r", encoding="utf-8") as f:
+                    p = f.read().strip()
+                if p and not p.startswith("socks"):
+                    proxy_args = ["-http_proxy", p]
+            except Exception:
+                pass
+
+        ffmpeg_cmd = [
+            "ffmpeg",
+            "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
+            "-rw_timeout", "15000000",
+        ]
+        ffmpeg_cmd.extend(proxy_args)
+        if ss:
+            ffmpeg_cmd.extend(["-ss", ss])
+        ffmpeg_cmd.extend([
+            "-i", audio_url,
+            "-vn", "-map", "0:a:0",
+            "-ac", "2", "-ar", "44100", "-f", "s16le",
+            fifo
+        ])
+
+        p_ff = subprocess.Popen(ffmpeg_cmd, stderr=subprocess.PIPE)
+
+        def handle_signal(sig, frame):
+            try:
+                p_ff.terminate()
+            except OSError:
+                pass
+            if bridge_srv:
+                try: bridge_srv.close()
+                except OSError: pass
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, handle_signal)
+        signal.signal(signal.SIGINT, handle_signal)
+
+        ret = p_ff.wait()
+        try:
+            _, err = p_ff.communicate(timeout=3)
+        except Exception:
+            err = b""
+        err_text = err.decode(errors="replace").strip() if err else ""
+
+        if bridge_srv:
+            try: bridge_srv.close()
+            except OSError: pass
+
+        return ret, err_text
 
     def run_pipeline():
         ytdlp_cmd = get_ytdlp_base_cmd() + [
@@ -508,6 +703,28 @@ def cmd_stream(args: list[str]):
         err_text = err.decode(errors="replace").strip() if err else ""
         return ret, err_text
 
+    # 1. 尝试直链 Range Seek (针对快进与长视频秒开，免去每次调用 yt-dlp 避免人机风控)
+    cached_url = load_cached_audio_url(val)
+    if not cached_url:
+        try:
+            url, dur = get_audio_info(target_url)
+            save_cached_audio_url(val, url, dur)
+            cached_url = url
+        except SystemExit:
+            cached_url = None
+        except Exception as e:
+            log(f"解析直链异常: {e}")
+            cached_url = None
+
+    if cached_url:
+        ret, err_text = run_direct_ffmpeg(cached_url)
+        if ret == 0:
+            sys.exit(0)
+        # 直链失效或异常 (如 403 Forbidden / 超时)，清缓存并降级
+        invalidate_cached_audio_url(val)
+        log(f"直链直接推流退出 (rc={ret}): {err_text[:120]}, 回退至原生 yt-dlp 管道...")
+
+    # 2. 兜底回退：原生 yt-dlp 管道拉流
     ret, err_text = run_pipeline()
 
     # 若遇到人机风控拦截且启用 WARP 代理，自动轮换出口 IP 并立即接力重试一次

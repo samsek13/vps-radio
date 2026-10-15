@@ -216,6 +216,24 @@ term_kill() {
     return 0
 }
 
+drain_audio_fifo() {
+    # 非阻塞排空 FIFO 中残留的旧音频与静音块, 让新时点的第一帧音频直达总线 (秒级跳跃核心)
+    python3 -c '
+import fcntl, os
+try:
+    fl = fcntl.fcntl(3, fcntl.F_GETFL)
+    fcntl.fcntl(3, fcntl.F_SETFL, fl | os.O_NONBLOCK)
+    while True:
+        chunk = os.read(3, 65536)
+        if not chunk: break
+except Exception:
+    pass
+finally:
+    try: fcntl.fcntl(3, fcntl.F_SETFL, fl)
+    except Exception: pass
+' 2>/dev/null || true
+}
+
 stop_source() {
     [ -n "$SRC_PID" ] || { PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0; NT_CTX=""; SC_CTX=""; TRACK_START_SS=0; TRACK_START_TS=0; return 0; }
     touch "$GAP_FLAG" 2>/dev/null   # 静音垫: 换源空窗总线不断粮
@@ -1101,59 +1119,50 @@ handle_cmd() {
                 return 1
             fi
 
+            term_kill "$SRC_PID"
+            drain_audio_fifo
+            IN_SEEK=1
+            SEEK_TIME=$(date +%s)
+
             case "$SRC_NAME" in
                 file)
                     f="$SRC_FILE"
                     [ -n "$f" ] && [ -r "$f" ] || { fail "seek: 当前文件不可读"; return 1; }
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_file "$f" "$ss"
                     note "已从 $ss 开始播放当前文件: $(basename "$f")"
                     ;;
                 folder)
                     [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前播放列表为空"; return 1; }
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: $(basename "${PLAYLIST[$PLAY_IDX]}")"
                     ;;
                 netease)
                     [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前网易云列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_netease_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: ${entry#* }"
                     ;;
                 soundcloud)
                     [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前 SoundCloud 列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_soundcloud_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: ${entry#* }"
                     ;;
                 bilibili)
                     [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前哔哩哔哩列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_bilibili_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: ${entry#* }"
                     ;;
                 youtube)
                     [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前 YouTube 列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_youtube_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: ${entry#* }"
                     ;;
                 bandcamp)
                     [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前 Bandcamp 列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_bandcamp_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: ${entry#* }"
                     ;;
@@ -1199,59 +1208,50 @@ handle_cmd() {
             local ss
             ss=$(format_hms "$target_sec")
 
+            term_kill "$SRC_PID"
+            drain_audio_fifo
+            IN_SEEK=1
+            SEEK_TIME=$(date +%s)
+
             case "$SRC_NAME" in
                 file)
                     f="$SRC_FILE"
                     [ -n "$f" ] && [ -r "$f" ] || { fail "forward: 当前文件不可读"; return 1; }
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_file "$f" "$ss"
                     note "已快进 $step 秒至 $ss: $(basename "$f")"
                     ;;
                 folder)
                     [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前播放列表为空"; return 1; }
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_track "$ss"
                     note "已快进 $step 秒至 $ss: $(basename "${PLAYLIST[$PLAY_IDX]}")"
                     ;;
                 netease)
                     [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前网易云列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_netease_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
                 soundcloud)
                     [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前 SoundCloud 列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_soundcloud_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
                 bilibili)
                     [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前哔哩哔哩列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_bilibili_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
                 youtube)
                     [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前 YouTube 列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_youtube_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
                 bandcamp)
                     [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前 Bandcamp 列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
-                    touch "$GAP_FLAG" 2>/dev/null
-                    term_kill "$SRC_PID"
                     start_bandcamp_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
@@ -1393,6 +1393,26 @@ while true; do
         else
             FAIL_COUNT=0
         fi
+
+        # 快进保护: 若是在快进启动 8 秒内退出，说明指定时点拉流遇到异常，优先回退重试当前曲目原进度，严禁跳下一曲！
+        if [ "${IN_SEEK:-0}" = 1 ] && [ $(( $(date +%s) - ${SEEK_TIME:-0} )) -le 8 ]; then
+            IN_SEEK=0
+            log "音源 ($SRC_NAME) 快进启动异常 (<8s 退出), 回退重试当前曲目而非跳曲"
+            FAIL_COUNT=0
+            LAST_START=$(date +%s)
+            case "$SRC_NAME" in
+                file) start_file "$SRC_FILE" ;;
+                folder) start_track ;;
+                netease) start_netease_track ;;
+                soundcloud) start_soundcloud_track ;;
+                bilibili) start_bilibili_track ;;
+                youtube) start_youtube_track ;;
+                bandcamp) start_bandcamp_track ;;
+            esac
+            SKIP_PENDING=0
+            continue
+        fi
+        IN_SEEK=0
 
         if [ "$SRC_NAME" = "folder" ]; then
             if [ "$FAIL_COUNT" -ge 3 ]; then

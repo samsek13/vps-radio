@@ -1128,6 +1128,15 @@ if (btnForward) {
       const data = await r.json().catch(() => ({}));
       if (r.ok) {
         setFwdCooldown(5);
+        if (hls && mode === "hls" && !audio.paused) {
+          setTimeout(() => {
+            try {
+              if (hls.liveSyncPosition && Math.abs(audio.currentTime - hls.liveSyncPosition) > 1.0) {
+                audio.currentTime = hls.liveSyncPosition;
+              }
+            } catch (e) {}
+          }, 600);
+        }
         setTimeout(refreshNP, 1500);
         setTimeout(refreshNP, 3500);
       } else if (r.status === 429) {

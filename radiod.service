@@ -33,7 +33,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/radiod
+ReadWritePaths=/var/lib/radiod /run/cloudflare-warp
 # cleanup 有 TERM→KILL 兜底, 正常 <3s 停完; 此值只是兜底上限
 TimeoutStopSec=15
 
