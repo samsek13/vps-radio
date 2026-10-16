@@ -196,9 +196,9 @@
           <button data-cmd="netease-daily">每日推荐</button>
         </div>
         <hr class="divider">
-        <div class="lab">单曲 / 歌单 / 专辑 / 播客 (支持直接粘贴数字 ID、完整链接或 App 分享文字)</div>
+        <div class="lab">单曲 / 歌单 / 专辑 / 播客 (单曲支持直接输入歌名点歌，亦支持粘贴 ID、链接或分享文字)</div>
         <div class="row">
-          <label class="inline">单曲 <input type="text" id="songId" placeholder="ID / 链接 / 分享文字" style="width:200px"></label>
+          <label class="inline">单曲 <input type="text" id="songId" placeholder="歌名 / ID / 链接 / 分享文字" style="width:200px"></label>
           <select id="songOrder"><option value="repeat">单曲</option><option value="loop">循环</option><option value="seq">顺序</option></select>
           <button data-cmd="netease-song" data-args-from="song">播放</button>
         </div>
@@ -597,7 +597,7 @@ document.querySelectorAll("button[data-cmd]").forEach((b) => {
     const c = b.dataset.cmd;
     if (c === "netease-song") {
       const id = $("#songId").value.trim();
-      if (!id) return toast("请输入网易云单曲 ID、链接或分享文字", true);
+      if (!id) return toast("请输入网易云歌名、单曲 ID、链接或分享文字", true);
       toast("正在解析并切换…");
       cmd(c, [id, $("#songOrder").value]);
     } else if (c === "netease-playlist") {
@@ -764,6 +764,9 @@ $("#nPlay").addEventListener("click", () => {
     cmd("netease-play", [String(+n - 1), $("#nPlayOrder").value]);
   }
 });
+$("#nq").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#nSearch").click(); });
+$("#nIdx").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#nPlay").click(); });
+$("#songId").addEventListener("keydown", (e) => { if (e.key === "Enter") document.querySelector("button[data-cmd='netease-song']").click(); });
 
 // ---------- SoundCloud 搜索 ----------
 $("#scSearch").addEventListener("click", async () => {

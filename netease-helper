@@ -260,7 +260,9 @@ list_album() {
 list_podcast() {
     local raw="${1:-}" id
     # 支持纯数字 ID 或网易云分享链接 (如 https://music.163.com/djradio?id=1214111539 或 /program?id=...)
-    id=$(sed -E 's/.*[?&](id|rid)=([0-9]+).*/\2/; s/.*\/([0-9]+)$/\1/' <<<"$raw")
+    id=$(grep -oE '[?&](id|rid)=[0-9]+' <<<"$raw" | head -n1 | cut -d= -f2)
+    [ -z "$id" ] && id=$(grep -oE '/(djradio|podcast|dj|program)/[0-9]+' <<<"$raw" | head -n1 | grep -oE '[0-9]+')
+    [ -z "$id" ] && id=$(grep -oE '^[0-9]+$' <<<"${raw// /}")
     case "$id" in ''|*[!0-9]*) die "播客 id 需为数字或网易云链接: $raw" 24 ;; esac
 
     # 兼容: 若输入的是节目 (program) ID/链接, 自动定位其所属播客频道 radioId
@@ -299,8 +301,17 @@ list_podcast() {
 
 list_song() {
     local raw="${1:-}" id
-    id=$(sed -E 's/.*[?&](id|rid)=([0-9]+).*/\2/; s/.*\/([0-9]+)$/\1/' <<<"$raw")
-    case "$id" in ''|*[!0-9]*) die "歌曲 id 需为数字或网易云链接: $raw" 24 ;; esac
+    id=$(grep -oE '[?&](id|rid)=[0-9]+' <<<"$raw" | head -n1 | cut -d= -f2)
+    [ -z "$id" ] && id=$(grep -oE '/(song|track)/[0-9]+' <<<"$raw" | head -n1 | grep -oE '[0-9]+')
+    [ -z "$id" ] && id=$(grep -oE '^[0-9]+$' <<<"${raw// /}")
+    if [ -z "$id" ]; then
+        # 尝试作为歌名/关键词搜索解析
+        local q j_s
+        q=$(jq -rn --arg v "$raw" '$v|@uri')
+        j_s=$(napi "/api/search/get/?s=$q&type=1&offset=0&limit=5")
+        id=$(jq -r '.result.songs[0].id // empty' <<<"$j_s" 2>/dev/null)
+    fi
+    case "$id" in ''|*[!0-9]*) die "歌曲 id 需为数字、有效网易云链接或匹配歌名: $raw" 24 ;; esac
     local j lines
     j=$(napi "/api/song/detail/?ids=%5B${id}%5D")
     [ "$(jq -r '.code // -1' <<<"$j" 2>/dev/null)" = 200 ] || die "歌曲 $id 不可用 (id 错或接口异常)"
@@ -311,7 +322,9 @@ list_song() {
 
 list_program() {
     local raw="${1:-}" id
-    id=$(sed -E 's/.*[?&](id|rid)=([0-9]+).*/\2/; s/.*\/([0-9]+)$/\1/' <<<"$raw")
+    id=$(grep -oE '[?&](id|rid)=[0-9]+' <<<"$raw" | head -n1 | cut -d= -f2)
+    [ -z "$id" ] && id=$(grep -oE '/program/[0-9]+' <<<"$raw" | head -n1 | grep -oE '[0-9]+')
+    [ -z "$id" ] && id=$(grep -oE '^[0-9]+$' <<<"${raw// /}")
     case "$id" in ''|*[!0-9]*) die "节目 id 需为数字或网易云链接: $raw" 24 ;; esac
     local pj mtid name
     pj=$(napi "/api/dj/program/detail?id=$id")

@@ -233,19 +233,54 @@ def preset_active(pid: str, src: dict) -> bool:
 
 
 def resolve_netease_input(raw: str) -> tuple[str, str]:
-    """解析网易云输入：支持纯数字 ID、直接链接、短链 (163cn.tv/163.fm) 以及 App 复制的完整分享文本。
+    """解析网易云输入：支持纯数字 ID、直接链接、短链 (163cn.tv/163.fm)、App 分享文本，以及直接输入歌名关键词。
     返回 (numeric_id, inferred_type)。inferred_type 可能为 'playlist'/'album'/'podcast'/'program'/'song' 或 ''。
     """
-    text = raw.strip()
+    text = raw.strip().strip("'\"")
     if re.fullmatch(r"\d+", text):
         return text, ""
 
-    m = re.search(r"https?://[^\s)）]+", text)
+    m = re.search(r"https?://[^\s)）'\"<>]+", text)
     if not m:
-        m_id = re.search(r"(?:id|rid)=(\d+)", text)
+        m_id = re.search(r"[?&](?:id|rid)=(\d+)", text)
         if m_id:
             return m_id.group(1), ""
-        raise ValueError("未找到有效网易云链接或数字 ID")
+        # 纯歌名/关键词智能点歌：调用 NetEase search API 匹配最佳可播单曲
+        try:
+            q = urllib.parse.quote(text)
+            req = urllib.request.Request(
+                f"https://music.163.com/api/search/get/?s={q}&type=1&offset=0&limit=5",
+                headers={"User-Agent": UA, "X-Real-IP": "116.25.137.244"}
+            )
+            with urllib.request.urlopen(req, timeout=8) as r:
+                j = json.loads(r.read())
+            songs = j.get("result", {}).get("songs", [])
+            if songs:
+                # 批量预检前 5 首的可播性 (避免命中下架/无版权灰色歌曲)
+                ids = [str(s["id"]) for s in songs if s.get("id")]
+                if ids:
+                    ids_str = "[" + ",".join(ids) + "]"
+                    req_chk = urllib.request.Request(
+                        f"https://music.163.com/api/song/enhance/player/url?ids={ids_str}&br=999000",
+                        headers={"User-Agent": UA, "X-Real-IP": "116.25.137.244"}
+                    )
+                    try:
+                        with urllib.request.urlopen(req_chk, timeout=8) as r_chk:
+                            j_chk = json.loads(r_chk.read())
+                        playable = {
+                            str(d["id"]) for d in j_chk.get("data", [])
+                            if d.get("url") and not d.get("freeTrialInfo")
+                        }
+                        for s in songs:
+                            sid = str(s["id"])
+                            if sid in playable:
+                                return sid, "song"
+                    except Exception:
+                        pass
+                    return str(songs[0]["id"]), "song"
+        except Exception:
+            pass
+        raise ValueError(f"未找到有效网易云链接或匹配歌曲: {text}")
 
     url = m.group(0)
     inferred_type = ""
@@ -253,7 +288,7 @@ def resolve_netease_input(raw: str) -> tuple[str, str]:
         inferred_type = "playlist"
     elif "分享专辑" in text or "/album" in url:
         inferred_type = "album"
-    elif "分享播客" in text or "分享声音" in text or "/djradio" in url or "/podcast" in url:
+    elif "分享播客" in text or "分享声音" in text or "/djradio" in url or "/podcast" in url or "/dj" in url:
         inferred_type = "podcast"
     elif "分享单曲" in text or "/song" in url:
         inferred_type = "song"
@@ -262,7 +297,7 @@ def resolve_netease_input(raw: str) -> tuple[str, str]:
 
     m_id = re.search(r"[?&](?:id|rid)=(\d+)", url)
     if not m_id:
-        m_id = re.search(r"/(?:playlist|album|program|song)/(\d+)", url)
+        m_id = re.search(r"/(?:playlist|album|program|song|djradio|podcast|dj)/(\d+)", url)
 
     # 遇到短链 (163cn.tv, 163.fm) 或 URL 中尚无明确 ID 时，通过 GET 请求跟踪 302 重定向
     if not m_id or "163cn.tv" in url or "163.fm" in url:
@@ -275,13 +310,13 @@ def resolve_netease_input(raw: str) -> tuple[str, str]:
 
         m_id = re.search(r"[?&](?:id|rid)=(\d+)", final_url)
         if not m_id:
-            m_id = re.search(r"/(?:playlist|album|program|song)/(\d+)", final_url)
+            m_id = re.search(r"/(?:playlist|album|program|song|djradio|podcast|dj)/(\d+)", final_url)
 
         if "/playlist" in final_url:
             inferred_type = "playlist"
         elif "/album" in final_url:
             inferred_type = "album"
-        elif "/djradio" in final_url or "/podcast" in final_url:
+        elif "/djradio" in final_url or "/podcast" in final_url or "/dj" in final_url:
             inferred_type = "podcast"
         elif "/program" in final_url:
             inferred_type = "program"
@@ -799,7 +834,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "args must be list of strings"})
         if len(args) > 2:
             return self._json(400, {"error": "too many args"})
-        # 智能解析: NetEase 分享文本/短链/链接，或 SoundCloud 完整链接/短链/嵌入代码
+        # 智能解析: NetEase 分享文本/短链/链接/纯歌名，或 SoundCloud 完整链接/短链/嵌入代码
         if cmd in ("netease-playlist", "netease-album", "netease-podcast", "netease-program", "netease-song") and args:
             try:
                 resolved_id, inferred_type = resolve_netease_input(args[0])
@@ -810,6 +845,15 @@ class Handler(BaseHTTPRequestHandler):
                         cmd = target_cmd
             except ValueError as e:
                 return self._json(400, {"error": str(e)})
+
+            # 单曲静默预检：若目标单曲不可播 (如无版权或下架)，直接向前端返回友好提示，严禁向 FIFO 派发无效命令导致切台 Spotify
+            if cmd == "netease-song" and args:
+                try:
+                    r_chk = subprocess.run([HELPER, "resolve", args[0]], capture_output=True, text=True, timeout=8)
+                    if r_chk.returncode == 22:
+                        return self._json(400, {"error": f"该歌曲暂不可播 (无版权或已下架): ID #{args[0]}，请尝试搜索点播其它版本"})
+                except Exception:
+                    pass
 
         elif cmd == "netease-podcast-play":
             try:
