@@ -22,6 +22,7 @@ import select
 import threading
 import subprocess
 import urllib.parse
+import urllib.request
 
 # 确保标准输出与标准错误在任意编码环境下不崩溃
 if hasattr(sys.stdout, "reconfigure"):
@@ -113,6 +114,7 @@ def start_socks5_http_bridge(socks_port: int = 40000):
     port = srv.getsockname()[1]
 
     def handle_client(client):
+        s = None
         try:
             req = b""
             while b"\r\n\r\n" not in req:
@@ -131,20 +133,45 @@ def start_socks5_http_bridge(socks_port: int = 40000):
                 s.sendall(b"\x05\x01\x00")
                 auth = s.recv(2)
                 if auth != b"\x05\x00":
-                    s.close()
                     return
                 h_b = host.encode()
                 s.sendall(b"\x05\x01\x00\x03" + bytes([len(h_b)]) + h_b + remote_port.to_bytes(2, "big"))
-                resp = s.recv(10)
-                if len(resp) < 2 or resp[1] != 0:
-                    s.close()
+
+                # 按照 SOCKS5 RFC 1928 严谨读取握手响应 (VER, REP, RSV, ATYP, BND.ADDR, BND.PORT)
+                head = b""
+                while len(head) < 4:
+                    chunk = s.recv(4 - len(head))
+                    if not chunk:
+                        return
+                    head += chunk
+                if head[1] != 0:
                     return
+                atyp = head[3]
+                if atyp == 1:  # IPv4
+                    addr_len = 4 + 2
+                elif atyp == 3:  # 域名
+                    len_b = s.recv(1)
+                    if not len_b:
+                        return
+                    addr_len = len_b[0] + 2
+                elif atyp == 4:  # IPv6
+                    addr_len = 16 + 2
+                else:
+                    addr_len = 6
+                rem = b""
+                while len(rem) < addr_len:
+                    chunk = s.recv(addr_len - len(rem))
+                    if not chunk:
+                        return
+                    rem += chunk
+
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 s.settimeout(None)
                 client.settimeout(None)
                 socks = [client, s]
                 while True:
-                    r, _, _ = select.select(socks, [], [], 30)
+                    # 提高空闲等待至 300s，避免电台流解码缓冲暂停时被桥接代理过早断开
+                    r, _, _ = select.select(socks, [], [], 300)
                     if not r:
                         break
                     for sk in r:
@@ -158,6 +185,9 @@ def start_socks5_http_bridge(socks_port: int = 40000):
         finally:
             try: client.close()
             except Exception: pass
+            if s:
+                try: s.close()
+                except Exception: pass
 
     def bridge_loop():
         while True:
@@ -180,12 +210,27 @@ def is_bot_detection(text: str) -> bool:
     if not text:
         return False
     lower = text.lower()
-    return (
-        "sign in to confirm you’re not a bot" in text
-        or "sign in to confirm you're not a bot" in text
-        or ("bot" in lower and "sign in" in lower)
-        or "403: forbidden" in lower
+    indicators = (
+        "sign in to confirm you’re not a bot",
+        "sign in to confirm you're not a bot",
+        "confirm you’re not a robot",
+        "confirm you're not a robot",
+        "the page needs to be reloaded",
+        "too many requests",
+        "429: too many",
+        "403: forbidden",
+        "http error 403",
+        "http error 429",
+        "unusual activity",
+        "signature deciphering failed",
+        "unable to extract player response",
+        "this content is not available",
     )
+    if any(ind in lower for ind in indicators):
+        return True
+    if "bot" in lower and "sign in" in lower:
+        return True
+    return False
 
 
 def is_warp_proxy() -> bool:
@@ -199,9 +244,45 @@ def is_warp_proxy() -> bool:
     return False
 
 
+def invalidate_bgutil_cache():
+    """通知本地 bgutil POT provider 清理已缓存的旧 IP 绑定 PoToken。"""
+    try:
+        req = urllib.request.Request("http://127.0.0.1:4416/invalidate_caches", data=b"", headers={"User-Agent": "youtube-helper"})
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            pass
+        log("已同步刷新本地 bgutil PoToken 缓存")
+    except Exception as e:
+        log(f"刷新 bgutil 缓存通知略过: {e}")
+
+
+def wait_for_warp_ready(socks_port: int = 40000, timeout: float = 8.0) -> bool:
+    """等待 WARP WireGuard 重新握手就绪并确认 SOCKS5 出口可用。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            s = socket.socket()
+            s.settimeout(1.2)
+            s.connect(("127.0.0.1", socks_port))
+            s.sendall(b"\x05\x01\x00")
+            auth = s.recv(2)
+            if auth == b"\x05\x00":
+                # SOCKS5 CONNECT to 1.1.1.1:443
+                s.sendall(b"\x05\x01\x00\x01\x01\x01\x01\x01\x01\xbb")
+                resp = s.recv(4)
+                s.close()
+                if len(resp) >= 2 and resp[1] == 0:
+                    return True
+            s.close()
+        except Exception:
+            pass
+        time.sleep(0.4)
+    return False
+
+
 def trigger_warp_rotation() -> bool:
-    """若当前配置了 WARP 本地代理，自动调用 warp-cli 轮换隧道密钥获取新出口 IP。
-    包含至少 8 秒的防抖冷却，避免连续高频操作时频繁轮换。
+    """若当前配置了 WARP 本地代理，自动调用 warp-cli 轮换隧道密钥获取新出口 IP，
+    并自动等待代理握手就绪以及刷新本地 POT 缓存。
+    包含至少 6 秒的防抖冷却，避免连续高频操作时频繁轮换。
     """
     if not is_warp_proxy():
         return False
@@ -218,13 +299,15 @@ def trigger_warp_rotation() -> bool:
         if os.path.isfile(cooldown_path):
             with open(cooldown_path, "r", encoding="utf-8") as f:
                 last_time = float(f.read().strip() or "0")
-            if now - last_time < 8.0:
-                log("Cloudflare WARP 刚轮换不久 (冷却中)，跳过本次轮换")
-                return False
+            if now - last_time < 6.0:
+                log("Cloudflare WARP 刚轮换不久 (冷却中)，等待代理可用并跳过本次轮换")
+                wait_for_warp_ready(timeout=4.0)
+                invalidate_bgutil_cache()
+                return True
     except Exception:
         pass
 
-    log("检测到 YouTube BotGuard 风控，正在自动轮换 Cloudflare WARP 出口 IP...")
+    log("检测到 YouTube 风控 / 403 异常，正在自动轮换 Cloudflare WARP 出口 IP...")
     try:
         warp_env = dict(os.environ)
         warp_env["XDG_RUNTIME_DIR"] = "/run/cloudflare-warp"
@@ -241,8 +324,11 @@ def trigger_warp_rotation() -> bool:
                     f.write(str(now))
             except Exception:
                 pass
-            time.sleep(1.5)  # 等待新隧道连接就绪
-            log("Cloudflare WARP 出口 IP 轮换成功")
+            if wait_for_warp_ready(timeout=8.0):
+                log("Cloudflare WARP 出口 IP 轮换成功，代理就绪")
+            else:
+                log("Cloudflare WARP 轮换指令已发，继续尝试")
+            invalidate_bgutil_cache()
             return True
         else:
             log(f"Cloudflare WARP 轮换失败: {res.stderr.strip()[:100]}")
@@ -348,6 +434,11 @@ def get_ytdlp_base_cmd() -> list[str]:
         YT_DLP,
         "--no-warnings",
         "--ignore-errors",
+        "--retries", "3",
+        "--fragment-retries", "5",
+        "--file-access-retries", "3",
+        "--extractor-retries", "3",
+        "--socket-timeout", "20",
     ]
     if os.path.isdir(PLUGIN_DIRS):
         cmd.extend(["--plugin-dirs", PLUGIN_DIRS])
@@ -395,22 +486,25 @@ def cmd_list_video(args: list[str]):
         "--print", "%(id)s %(title)s",
         target
     ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-    except subprocess.TimeoutExpired:
-        die("获取视频信息超时", 23)
-    except Exception as e:
-        die(f"执行 yt-dlp 失败: {e}", 23)
+    proc = None
+    for attempt in range(2):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+        except subprocess.TimeoutExpired:
+            if attempt == 0 and trigger_warp_rotation():
+                continue
+            die("获取视频信息超时", 23)
+        except Exception as e:
+            die(f"执行 yt-dlp 失败: {e}", 23)
 
-    if (proc.returncode != 0 and not proc.stdout.strip()) or is_bot_detection(proc.stderr):
+        if proc.returncode == 0 and proc.stdout.strip():
+            break
         if is_bot_detection(proc.stderr) and trigger_warp_rotation():
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-            except Exception as e:
-                die(f"重试执行 yt-dlp 失败: {e}", 23)
+            continue
 
-    if proc.returncode != 0 and not proc.stdout.strip():
-        die(f"无法解析视频: {proc.stderr.strip()[:200]}", 22)
+    if not proc or (proc.returncode != 0 and not proc.stdout.strip()):
+        err_msg = proc.stderr.strip()[:200] if proc else "未知错误"
+        die(f"无法解析视频: {err_msg}", 22)
 
     lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
     if not lines:
@@ -436,20 +530,23 @@ def cmd_list_playlist(args: list[str]):
         "--print", "%(id)s %(title)s",
         target
     ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-    except subprocess.TimeoutExpired:
-        die("获取歌单信息超时", 23)
-    except Exception as e:
-        die(f"执行 yt-dlp 失败: {e}", 23)
-
-    lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
-    if not lines and is_bot_detection(proc.stderr) and trigger_warp_rotation():
+    proc = None
+    lines = []
+    for attempt in range(2):
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-            lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
-        except Exception:
-            pass
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=35)
+        except subprocess.TimeoutExpired:
+            if attempt == 0 and trigger_warp_rotation():
+                continue
+            die("获取歌单信息超时", 23)
+        except Exception as e:
+            die(f"执行 yt-dlp 失败: {e}", 23)
+
+        lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
+        if lines:
+            break
+        if is_bot_detection(proc.stderr) and trigger_warp_rotation():
+            continue
 
     valid_count = 0
     for line in lines:
@@ -462,7 +559,8 @@ def cmd_list_playlist(args: list[str]):
         valid_count += 1
 
     if valid_count == 0:
-        die(f"歌单为空或不可访问: {proc.stderr.strip()[:200]}", 22)
+        err_msg = proc.stderr.strip()[:200] if proc else "未知错误"
+        die(f"歌单为空或不可访问: {err_msg}", 22)
 
 
 def cmd_search(args: list[str]):
@@ -476,20 +574,23 @@ def cmd_search(args: list[str]):
         "--flat-playlist",
         "--print", "%(id)s\t%(title)s\t%(channel)s\t%(duration_string)s"
     ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
-    except subprocess.TimeoutExpired:
-        die("搜索 YouTube 超时", 23)
-    except Exception as e:
-        die(f"搜索执行失败: {e}", 23)
-
-    lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
-    if not lines and is_bot_detection(proc.stderr) and trigger_warp_rotation():
+    proc = None
+    lines = []
+    for attempt in range(2):
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
-            lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
-        except Exception:
-            pass
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            if attempt == 0 and trigger_warp_rotation():
+                continue
+            die("搜索 YouTube 超时", 23)
+        except Exception as e:
+            die(f"搜索执行失败: {e}", 23)
+
+        lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
+        if lines:
+            break
+        if is_bot_detection(proc.stderr) and trigger_warp_rotation():
+            continue
 
     if not lines:
         die(f"未找到关于 '{query}' 的 YouTube 视频", 22)
@@ -530,7 +631,7 @@ def cmd_list_search_cache():
 
 
 def get_audio_info(target_url: str) -> tuple[str, int]:
-    """提取纯音频流直链与时长 (秒)。"""
+    """提取纯音频流直链与时长 (秒)。支持风控自动重试 (最多 3 次)。"""
     cmd = get_ytdlp_base_cmd() + [
         "--no-playlist",
         "--print", "%(duration)s",
@@ -538,41 +639,41 @@ def get_audio_info(target_url: str) -> tuple[str, int]:
         "-f", "bestaudio/best",
         target_url
     ]
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-    except subprocess.TimeoutExpired:
-        die("解析音频直链超时", 23)
-    except Exception as e:
-        die(f"解析音频直链失败: {e}", 23)
 
-    if proc.returncode != 0:
-        err = proc.stderr.strip()
-        if is_bot_detection(err) and trigger_warp_rotation():
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
-                err = proc.stderr.strip()
-            except Exception:
-                pass
+    last_err = ""
+    for attempt in range(3):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+        except subprocess.TimeoutExpired:
+            log(f"解析音频直链超时 (尝试 {attempt + 1}/3)")
+            if trigger_warp_rotation():
+                continue
+            die("解析音频直链超时", 23)
+        except Exception as e:
+            die(f"解析音频直链失败: {e}", 23)
 
-        if proc.returncode != 0:
-            if is_bot_detection(err):
-                log("检测到 YouTube 机房 IP 访问受限 (Sign in to confirm you're not a bot)！需配置 Cookie 或代理")
-                die("YouTube 触发机房 IP 人机拦截 (未配置 /var/lib/radiod/youtube_cookies.txt 或代理)", 22)
-            die(f"获取音频直链失败: {err[:200]}", 22)
+        if proc.returncode == 0:
+            lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
+            if len(lines) >= 2:
+                dur_str, audio_url = lines[0], lines[1]
+                dur_sec = 0
+                try:
+                    dur_sec = int(float(dur_str))
+                except (ValueError, TypeError):
+                    dur_sec = 0
+                return audio_url, dur_sec
 
-    lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
-    if len(lines) < 2:
-        die("未能解析出有效的音频直链", 22)
+        last_err = proc.stderr.strip()
+        if is_bot_detection(last_err):
+            log(f"检测到 YouTube 风控 (尝试 {attempt + 1}/3): {last_err[:120]}")
+            if trigger_warp_rotation():
+                continue
+        time.sleep(1.0)
 
-    # 第一行为时长，第二行为 URL
-    dur_str, audio_url = lines[0], lines[1]
-    dur_sec = 0
-    try:
-        dur_sec = int(float(dur_str))
-    except (ValueError, TypeError):
-        dur_sec = 0
-
-    return audio_url, dur_sec
+    if is_bot_detection(last_err):
+        log("检测到 YouTube 机房 IP 访问受限！需配置有效 Cookie 或代理")
+        die("YouTube 触发机房 IP 人机拦截 (未配置 /var/lib/radiod/youtube_cookies.txt 或代理)", 22)
+    die(f"获取音频直链失败: {last_err[:200]}", 22)
 
 
 def cmd_stream(args: list[str]):
@@ -610,7 +711,10 @@ def cmd_stream(args: list[str]):
         ffmpeg_cmd = [
             "ffmpeg",
             "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
-            "-rw_timeout", "15000000",
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+            "-rw_timeout", "30000000",
         ]
         ffmpeg_cmd.extend(proxy_args)
         if ss:
@@ -663,7 +767,7 @@ def cmd_stream(args: list[str]):
         ffmpeg_cmd = [
             "ffmpeg",
             "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
-            "-rw_timeout", "15000000",
+            "-rw_timeout", "30000000",
         ]
         if ss:
             ffmpeg_cmd.extend(["-ss", ss])
@@ -723,6 +827,8 @@ def cmd_stream(args: list[str]):
         # 直链失效或异常 (如 403 Forbidden / 超时)，清缓存并降级
         invalidate_cached_audio_url(val)
         log(f"直链直接推流退出 (rc={ret}): {err_text[:120]}, 回退至原生 yt-dlp 管道...")
+        if is_bot_detection(err_text):
+            trigger_warp_rotation()
 
     # 2. 兜底回退：原生 yt-dlp 管道拉流
     ret, err_text = run_pipeline()
@@ -730,7 +836,7 @@ def cmd_stream(args: list[str]):
     # 若遇到人机风控拦截且启用 WARP 代理，自动轮换出口 IP 并立即接力重试一次
     if ret != 0 and is_bot_detection(err_text):
         if trigger_warp_rotation():
-            log("正在以新出口 IP 重试拉流...")
+            log("已轮换 WARP 出口 IP 与刷新 PoToken，正在重试拉流...")
             ret, err_text = run_pipeline()
 
     if ret != 0:
