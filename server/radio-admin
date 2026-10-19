@@ -79,8 +79,10 @@ NCM_HEADERS = {
     "X-Real-IP": "116.25.137.244",
 }
 
-# ---- 音频放大器 (服务端总线增益) ----
+# ---- 音频放大器 (服务端总线增益) & 播放倍速 ----
 VOL_FILE = Path("/var/lib/radiod/bus_volume")
+SPEED_FILE = Path("/var/lib/radiod/play_speed")
+RUN_SPEED_FILE = Path("/run/radiod/play_speed")
 ZMQ_ADDR = "tcp://127.0.0.1:5555"
 
 def get_volume() -> float:
@@ -89,6 +91,28 @@ def get_volume() -> float:
         return round(val, 2)
     except (OSError, ValueError):
         return 1.0
+
+def get_speed() -> float:
+    for p in (SPEED_FILE, RUN_SPEED_FILE):
+        try:
+            if p.exists():
+                val = float(p.read_text().strip())
+                if 0.5 <= val <= 3.0:
+                    return round(val, 2)
+        except (OSError, ValueError):
+            pass
+    return 1.0
+
+def set_speed_files(sp: float):
+    for p in (SPEED_FILE, RUN_SPEED_FILE):
+        try:
+            p.write_text(str(sp))
+            try:
+                p.chmod(0o666)
+            except OSError:
+                pass
+        except OSError:
+            pass
 
 def send_zmq_volume(vol: float) -> tuple[bool, str]:
     try:
@@ -149,6 +173,7 @@ ALLOWED_COMMANDS = {
     "seek": lambda a: f"seek {a[0]}",
     "forward": lambda a: f"forward {a[0] if a else '30'}",
     "ffwd": lambda a: f"forward {a[0] if a else '30'}",
+    "speed": lambda a: f"speed {a[0]}",
     "volume": lambda a: f"volume {a[0]}",
     "spotify-prev": lambda a: "spotify-prev",
     "spotify-skip": lambda a: "skip",
@@ -629,8 +654,8 @@ def read_token():
 def execute_forward(seconds: int = 30) -> tuple[bool, str]:
     """执行快进。
     1. 若为 Spotify，调用 spotify-helper forward <seconds>。
-    2. 若为其它音源，计算当前播放秒数并加上 seconds，输出 seek <target_hms> 写入 cmd.fifo。
-       同时维护 /run/radiod/seek_offset 以支持连续多次快进。
+    2. 若为其它音源，计算当前播放秒数（结合播放倍速）并加上 seconds，输出 seek <target_hms> 写入 cmd.fifo。
+       同时维护 /run/radiod/seek_offset 以支持连续多次快进与倍速切换。
     返回 (ok: bool, message: str)
     """
     st = radio_status()
@@ -654,6 +679,7 @@ def execute_forward(seconds: int = 30) -> tuple[bool, str]:
 
     # 非 Spotify 音源: 计算 seek 目标并写入 cmd.fifo
     now = time.time()
+    cur_speed = get_speed()
     offset_data = {}
     if SEEK_OFFSET_FILE.exists():
         try:
@@ -664,17 +690,18 @@ def execute_forward(seconds: int = 30) -> tuple[bool, str]:
     is_same_track = (
         offset_data.get("track") == src_file
         and bool(src_file)
-        and (now - offset_data.get("base_ts", 0)) < 1800
+        and track_ts <= offset_data.get("base_ts", 0) + 10
     )
 
     if is_same_track:
-        base_sec = offset_data.get("base_sec", 0)
-        base_ts = offset_data.get("base_ts", now)
-        elapsed = max(0, int(now - base_ts))
-        cur_pos = base_sec + elapsed
+        base_sec = float(offset_data.get("base_sec", 0))
+        base_ts = float(offset_data.get("base_ts", now))
+        old_speed = float(offset_data.get("speed") or cur_speed or 1.0)
+        elapsed = max(0.0, now - base_ts) * old_speed
+        cur_pos = int(base_sec + elapsed)
     else:
-        elapsed = max(0, int(now - track_ts)) if track_ts > 0 else 0
-        cur_pos = elapsed
+        elapsed = max(0.0, now - track_ts) * cur_speed if track_ts > 0 else 0.0
+        cur_pos = int(elapsed)
 
     target_pos = max(0, cur_pos + seconds)
     h = target_pos // 3600
@@ -687,6 +714,7 @@ def execute_forward(seconds: int = 30) -> tuple[bool, str]:
             "track": src_file,
             "base_sec": target_pos,
             "base_ts": int(now),
+            "speed": cur_speed,
         }))
         try:
             SEEK_OFFSET_FILE.chmod(0o666)
@@ -704,6 +732,78 @@ def execute_forward(seconds: int = 30) -> tuple[bool, str]:
         return False, f"fifo write failed: {e}"
 
     return True, f"已快进 {seconds} 秒至 {target_hms}"
+
+
+def execute_speed(new_speed: float) -> tuple[bool, str]:
+    """设置播放倍速 (0.5 ~ 3.0) 并无缝续播当前非 Spotify 曲目。"""
+    new_speed = round(float(new_speed), 2)
+    if new_speed < 0.5 or new_speed > 3.0:
+        return False, "播放倍速需在 0.5 ~ 3.0 之间"
+
+    old_speed = get_speed()
+    set_speed_files(new_speed)
+
+    st = radio_status()
+    src = st.get("source") or {}
+    src_name = src.get("name") or "none"
+    src_file = src.get("file") or ""
+    track_ts = src.get("ts") or 0
+
+    if not src_name or src_name in ("none", "spotify"):
+        return True, f"播放倍速已存为 {new_speed}x (对非 Spotify 音源生效)"
+
+    now = time.time()
+    offset_data = {}
+    if SEEK_OFFSET_FILE.exists():
+        try:
+            offset_data = json.loads(SEEK_OFFSET_FILE.read_text())
+        except Exception:
+            offset_data = {}
+
+    is_same_track = (
+        offset_data.get("track") == src_file
+        and bool(src_file)
+        and track_ts <= offset_data.get("base_ts", 0) + 10
+    )
+
+    if is_same_track:
+        base_sec = float(offset_data.get("base_sec", 0))
+        base_ts = float(offset_data.get("base_ts", now))
+        eff_old_speed = float(offset_data.get("speed") or old_speed or 1.0)
+        elapsed = max(0.0, now - base_ts) * eff_old_speed
+        cur_pos = max(0, int(base_sec + elapsed))
+    else:
+        elapsed = max(0.0, now - track_ts) * old_speed if track_ts > 0 else 0.0
+        cur_pos = max(0, int(elapsed))
+
+    h = cur_pos // 3600
+    m = (cur_pos % 3600) // 60
+    s = cur_pos % 60
+    target_hms = f"{h:02d}:{m:02d}:{s:02d}"
+
+    try:
+        SEEK_OFFSET_FILE.write_text(json.dumps({
+            "track": src_file,
+            "base_sec": cur_pos,
+            "base_ts": int(now),
+            "speed": new_speed,
+        }))
+        try:
+            SEEK_OFFSET_FILE.chmod(0o666)
+        except OSError:
+            pass
+    except Exception:
+        pass
+
+    if not CMD_FIFO.exists():
+        return True, f"播放倍速已存为 {new_speed}x"
+    try:
+        with CMD_FIFO.open("w") as f:
+            f.write(f"seek {target_hms}\n")
+    except OSError as e:
+        return False, f"fifo write failed: {e}"
+
+    return True, f"播放倍速已调整为 {new_speed}x (从 {target_hms} 续播)"
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -775,6 +875,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {
                 "source": src,
                 "listeners": count,
+                "speed": st.get("speed", 1.0),
                 "cover": np_cover(src) if src else None,
                 "preset": next((p for p, _, _ in PUBLIC_PRESETS if src and preset_active(p, src)), ""),
                 "presets": [{"id": p, "label": l} for p, l, _ in PUBLIC_PRESETS],
@@ -818,6 +919,8 @@ class Handler(BaseHTTPRequestHandler):
             self.api_command()
         elif self.path == "/api/volume":
             self.api_volume()
+        elif self.path == "/api/speed":
+            self.api_speed()
         elif self.path == "/api/netease-search":
             self.api_netease_search()
         elif self.path == "/api/netease-podcast-search":
@@ -1048,9 +1151,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "时点格式不正确，支持 mm:ss、hh:mm:ss 或纯秒数 (如 01:30、90)"})
             args[0] = norm_time
             try:
-                cur_src = STATE_FILE.read_text().split("|")[0].strip()
+                st_fields = STATE_FILE.read_text().split("|")
+                cur_src = st_fields[0].strip() if st_fields else ""
+                cur_file = st_fields[2].strip() if len(st_fields) > 2 else ""
                 if cur_src == "spotify":
                     return self._json(400, {"error": "Spotify 模式不支持指定时点播放 (请在手机 Spotify 客户端中拖动进度条)"})
+                t_parts = [int(x) for x in norm_time.split(":")]
+                t_sec = t_parts[0] * 3600 + t_parts[1] * 60 + t_parts[2]
+                SEEK_OFFSET_FILE.write_text(json.dumps({
+                    "track": cur_file,
+                    "base_sec": t_sec,
+                    "base_ts": int(time.time()),
+                    "speed": get_speed(),
+                }))
+                try:
+                    SEEK_OFFSET_FILE.chmod(0o666)
+                except OSError:
+                    pass
             except OSError:
                 pass
 
@@ -1067,6 +1184,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(500, {"error": msg})
             print(f"command ok: forward {sec} -> {msg}", flush=True)
             return self._json(200, {"ok": True, "sent": msg})
+
+        elif cmd == "speed":
+            if not args or not re.fullmatch(r"\d+(\.\d+)?", str(args[0]).strip()):
+                return self._json(400, {"error": "播放倍速需为数字 (0.5 ~ 3.0，如 1.25 或 1.5)"})
+            sp = float(args[0])
+            ok, msg = execute_speed(sp)
+            if not ok:
+                return self._json(400, {"error": msg})
+            print(f"command ok: speed {sp} -> {msg}", flush=True)
+            return self._json(200, {"ok": True, "speed": round(sp, 2), "sent": msg})
 
 
         # 数字 id 校验 (这类命令必须给 args[0])
@@ -1170,6 +1297,22 @@ class Handler(BaseHTTPRequestHandler):
         if not ok:
             return self._json(200, {"ok": True, "volume": vol, "warning": f"已存盘，但总线未立即响应: {msg}"})
         self._json(200, {"ok": True, "volume": vol})
+
+    def api_speed(self):
+        req = self._read_json()
+        if not isinstance(req, dict) or "speed" not in req:
+            return self._json(400, {"error": "缺少 speed 参数"})
+        try:
+            sp = float(req["speed"])
+            if sp < 0.5 or sp > 3.0:
+                return self._json(400, {"error": "播放倍速需在 0.5 ~ 3.0 之间 (如 0.75, 1.0, 1.25, 1.5, 2.0)"})
+        except (ValueError, TypeError):
+            return self._json(400, {"error": "播放倍速需为有效数字"})
+        sp = round(sp, 2)
+        ok, msg = execute_speed(sp)
+        if not ok:
+            return self._json(500, {"error": msg})
+        self._json(200, {"ok": True, "speed": sp, "message": msg})
 
 
     def api_netease_search(self):
@@ -1360,6 +1503,7 @@ def radio_status():
         "caddy": service_active("caddy"),
         "ncm-api": service_active("ncm-api"),
         "volume": get_volume(),
+        "speed": get_speed(),
     }
     try:
         fields = STATE_FILE.read_text().strip().split("|")

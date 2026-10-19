@@ -151,10 +151,39 @@ if mkdir -p "$RUN_DIR" 2>/dev/null && { rm -f "$CMD_FIFO"; mkfifo "$CMD_FIFO"; }
     touch "$BC_SEARCH_CACHE" 2>/dev/null && chmod 666 "$BC_SEARCH_CACHE" 2>/dev/null || true
     touch "$XYZ_SEARCH_CACHE" 2>/dev/null && chmod 666 "$XYZ_SEARCH_CACHE" 2>/dev/null || true
     touch "$RUN_DIR/xiaoyuzhou_meta_cache.json" 2>/dev/null && chmod 666 "$RUN_DIR/xiaoyuzhou_meta_cache.json" 2>/dev/null || true
+    touch "$RUN_DIR/play_speed" 2>/dev/null && chmod 666 "$RUN_DIR/play_speed" 2>/dev/null || true
     touch "$CMD_RESULT" 2>/dev/null && chmod 666 "$CMD_RESULT" 2>/dev/null || true
 else
     log "警告: 无法创建 $CMD_FIFO, radioctl 不可用 (音频不受影响)"
 fi
+
+SPEED_FILE="$CACHE_DIR/play_speed"
+RUN_SPEED_FILE="$RUN_DIR/play_speed"
+get_play_speed() {
+    local sp="1.0" f
+    for f in "$SPEED_FILE" "$RUN_SPEED_FILE"; do
+        if [ -r "$f" ]; then
+            sp=$(tr -d '[:space:]' < "$f" 2>/dev/null || echo "1.0")
+            [ -n "$sp" ] && break
+        fi
+    done
+    case "$sp" in
+        0.[5-9]*|1|1.[0-9]*|2|2.[0-9]*|3|3.0|3.00) printf '%s' "$sp" ;;
+        *) printf '1.0' ;;
+    esac
+}
+
+get_speed_af() {
+    local sp
+    sp=$(get_play_speed)
+    case "$sp" in
+        ""|1|1.0|1.00) return 0 ;;
+        0.[5-9]*|1.[0-9]*|2|2.0|2.00) printf 'atempo=%s' "$sp" ;;
+        2.[0-9]*|3|3.0|3.00)
+            awk -v v="$sp" 'BEGIN { if (v>=0.5 && v<=3.0) printf "atempo=2.0,atempo=%.4f", v/2.0 }' 2>/dev/null
+            ;;
+    esac
+}
 
 # ---------- 音源状态 ----------
 SRC_PID=""                  # 当前音源进程
@@ -293,13 +322,16 @@ start_file() {
     local f="$1" ss="${2:-}"
     SRC_NAME="file"; SRC_FILE="$f"
     TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
-    local ss_args=()
+    local ss_args=() af_args=() af_str
     [ -n "$ss" ] && ss_args=(-ss "$ss")
+    af_str=$(get_speed_af)
+    [ -n "$af_str" ] && af_args=(-af "$af_str")
     ffmpeg \
         -hide_banner -loglevel warning -nostdin -y \
         "${ss_args[@]}" \
         -stream_loop -1 -i "$f" \
         -vn -map 0:a:0 \
+        "${af_args[@]}" \
         -ac 2 -ar 44100 -f s16le \
         "$AUDIO_FIFO" &
     SRC_PID=$!
@@ -313,13 +345,16 @@ start_track() {
     local f="${PLAYLIST[$PLAY_IDX]}"
     SRC_NAME="folder"; SRC_FILE="$f"
     TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
-    local ss_args=()
+    local ss_args=() af_args=() af_str
     [ -n "$ss" ] && ss_args=(-ss "$ss")
+    af_str=$(get_speed_af)
+    [ -n "$af_str" ] && af_args=(-af "$af_str")
     ffmpeg \
         -hide_banner -loglevel warning -nostdin -y \
         "${ss_args[@]}" \
         -i "$f" \
         -vn -map 0:a:0 \
+        "${af_args[@]}" \
         -ac 2 -ar 44100 -f s16le \
         "$AUDIO_FIFO" &
     SRC_PID=$!
@@ -1333,7 +1368,10 @@ handle_cmd() {
                 elapsed=$((now_ts - TRACK_START_TS))
                 [ "$elapsed" -lt 0 ] && elapsed=0
             fi
-            local cur_pos=$(( ${TRACK_START_SS:-0} + elapsed ))
+            local cur_sp; cur_sp=$(get_play_speed)
+            local scaled_elapsed
+            scaled_elapsed=$(awk -v e="$elapsed" -v s="$cur_sp" 'BEGIN { printf "%d", int(e * s) }' 2>/dev/null || echo "$elapsed")
+            local cur_pos=$(( ${TRACK_START_SS:-0} + scaled_elapsed ))
             local target_sec=$((cur_pos + step))
             [ "$target_sec" -lt 0 ] && target_sec=0
             local ss
@@ -1397,6 +1435,73 @@ handle_cmd() {
                     return 1
                     ;;
             esac
+            FAIL_COUNT=0
+            LAST_START=$(date +%s)
+            ;;
+
+        speed)
+            # speed <float> (0.5 ~ 3.0)
+            local sp="$rest"
+            if ! awk -v v="$sp" 'BEGIN { exit !(v >= 0.5 && v <= 3.0) }' 2>/dev/null; then
+                fail "speed: 倍速需在 0.5 ~ 3.0 之间 (如 1.25 或 1.5)"
+                return 1
+            fi
+            local old_sp; old_sp=$(get_play_speed)
+            echo "$sp" > "$SPEED_FILE" 2>/dev/null || true
+            echo "$sp" > "$RUN_SPEED_FILE" 2>/dev/null || true
+            chmod 666 "$RUN_SPEED_FILE" 2>/dev/null || true
+
+            if [ -z "$SRC_NAME" ] || [ "$SRC_NAME" = "none" ] || [ "$SRC_NAME" = "spotify" ]; then
+                note "播放倍速已存为 ${sp}x (对非 Spotify 音源生效)"
+                return 0
+            fi
+
+            local now_ts; now_ts=$(date +%s)
+            local elapsed=0
+            if [ "${TRACK_START_TS:-0}" -gt 0 ]; then
+                elapsed=$((now_ts - TRACK_START_TS))
+                [ "$elapsed" -lt 0 ] && elapsed=0
+            fi
+            local scaled_elapsed
+            scaled_elapsed=$(awk -v e="$elapsed" -v s="$old_sp" 'BEGIN { printf "%d", int(e * s) }' 2>/dev/null || echo "$elapsed")
+            local cur_pos=$(( ${TRACK_START_SS:-0} + scaled_elapsed ))
+            [ "$cur_pos" -lt 0 ] && cur_pos=0
+            local ss
+            ss=$(format_hms "$cur_pos")
+
+            term_kill "$SRC_PID"
+            drain_audio_fifo
+            IN_SEEK=1
+            SEEK_TIME=$(date +%s)
+
+            case "$SRC_NAME" in
+                file)
+                    f="$SRC_FILE"
+                    [ -n "$f" ] && [ -r "$f" ] && start_file "$f" "$ss"
+                    ;;
+                folder)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] && start_track "$ss"
+                    ;;
+                netease)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] && start_netease_track "$ss"
+                    ;;
+                soundcloud)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] && start_soundcloud_track "$ss"
+                    ;;
+                bilibili)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] && start_bilibili_track "$ss"
+                    ;;
+                youtube)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] && start_youtube_track "$ss"
+                    ;;
+                bandcamp)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] && start_bandcamp_track "$ss"
+                    ;;
+                xiaoyuzhou)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] && start_xiaoyuzhou_track "$ss"
+                    ;;
+            esac
+            note "播放倍速已调整为 ${sp}x (从 $ss 续播)"
             FAIL_COUNT=0
             LAST_START=$(date +%s)
             ;;

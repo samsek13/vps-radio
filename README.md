@@ -145,9 +145,11 @@ your-domain.com {
 
 ### 状态与基础控制
 ```bash
-radioctl status          # 查看当前正在播放的音源、曲目及进度
+radioctl status          # 查看当前正在播放的音源、曲目、倍速及进度
 radioctl skip            # 切到下一首 (文件模式下为重新开始)
+radioctl forward 30      # 当前曲目快进指定秒数 (默认 30 秒)
 radioctl seek 01:30      # 当前曲目快进/跳转至指定时点 (支持 mm:ss、hh:mm:ss 或纯秒数)
+radioctl speed 1.25      # 动态调整播放倍速 (0.5 ~ 3.0，不变调变速，当前进度无缝接力)
 radioctl volume 1.2      # 动态调整音量倍率 (0.1 ~ 10.0)
 radioctl mode shuffle    # 切换播放循环规则 (repeat|loop|seq|shuffle)
 ```

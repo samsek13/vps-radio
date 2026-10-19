@@ -240,11 +240,30 @@ cmd_resolve() {
     printf '%s\n' "$url"
 }
 
+get_speed_af() {
+    local sp="1.0" f
+    for f in "/var/lib/radiod/play_speed" "/run/radiod/play_speed"; do
+        if [ -r "$f" ]; then
+            sp=$(tr -d '[:space:]' < "$f" 2>/dev/null || echo "1.0")
+            break
+        fi
+    done
+    case "$sp" in
+        ""|1|1.0|1.00) return 0 ;;
+        0.[5-9]*|1.[0-9]*|2|2.0|2.00) printf 'atempo=%s' "$sp" ;;
+        2.[0-9]*|3|3.0|3.00)
+            awk -v v="$sp" 'BEGIN { if (v>=0.5 && v<=3.0) printf "atempo=2.0,atempo=%.4f", v/2.0 }' 2>/dev/null
+            ;;
+    esac
+}
+
 cmd_stream() {  # 解析失败秒退非 0 → radiod 主循环按"音源快速死亡"前进 (SNIP/BLOCK=22 秒退)
     local url; url=$(resolve_url "$1") || exit $?
     local fifo="$2" ss="${3:-}"
-    local ss_args=()
+    local ss_args=() af_args=() af_str
     [ -n "$ss" ] && ss_args=(-ss "$ss")
+    af_str=$(get_speed_af)
+    [ -n "$af_str" ] && af_args=(-af "$af_str")
     # exec: PID 不变 → radiod 的 SRC_PID/term_kill/wait 语义与 file/netease 源完全同构
     # -rw_timeout 15s: CDN 挂起时 ffmpeg 必退非 0, 不留死寂 (同 netease)
     # 同一命令 progressive(mp3) 与 HLS(m3u8) 都吃 (2026-09-14 VPS ffmpeg 6.1.1 实证)
@@ -255,6 +274,7 @@ cmd_stream() {  # 解析失败秒退非 0 → radiod 主循环按"音源快速�
         -user_agent "$UA" \
         -i "$url" \
         -vn -map 0:a:0 \
+        "${af_args[@]}" \
         -ac 2 -ar 44100 -f s16le \
         "$fifo"
 }

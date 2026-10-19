@@ -558,6 +558,22 @@ def cmd_stream(args: list[str]):
         except ValueError:
             start_sec = 0
 
+    # 读取当前播放倍速 (0.5 ~ 3.0)
+    speed_val = 1.0
+    af_filter = ""
+    for sp_path in ("/var/lib/radiod/play_speed", "/run/radiod/play_speed"):
+        try:
+            if os.path.exists(sp_path):
+                with open(sp_path, "r", encoding="utf-8") as f:
+                    v = float(f.read().strip())
+                if 0.5 <= v <= 3.0:
+                    speed_val = v
+                    if abs(v - 1.0) >= 0.01:
+                        af_filter = f"atempo=2.0,atempo={round(v / 2.0, 4)}" if v > 2.0 else f"atempo={v}"
+                break
+        except Exception:
+            pass
+
     # 常规曲目 (<= 7000s ≈ 1.94h): 直接 exec ffmpeg，0 进程监管开销，完美保持 PID
     # 增加 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 保证 HTTP 抖动不断播
     if 0 < total_duration <= 7000 and deadline_sec > 600:
@@ -575,13 +591,17 @@ def cmd_stream(args: list[str]):
         cmd.extend([
             "-i", audio_url,
             "-vn", "-map", "0:a:0",
+        ])
+        if af_filter:
+            cmd.extend(["-af", af_filter])
+        cmd.extend([
             "-ac", "2", "-ar", "44100", "-f", "s16le",
             fifo
         ])
         os.execvp("ffmpeg", cmd)
 
     # 超长音频 (>2h 或未知时长): 启动 Supervisor 监听，断连自动带 -ss 秒级续播
-    log(f"启动超长音频断点接力守护 (duration={total_duration}s, token_valid={deadline_sec}s, start_offset={start_sec}s)")
+    log(f"启动超长音频断点接力守护 (duration={total_duration}s, token_valid={deadline_sec}s, start_offset={start_sec}s, speed={speed_val}x)")
     current_offset = int(start_sec)
 
     while True:
@@ -599,6 +619,10 @@ def cmd_stream(args: list[str]):
         cmd.extend([
             "-i", audio_url,
             "-vn", "-map", "0:a:0",
+        ])
+        if af_filter:
+            cmd.extend(["-af", af_filter])
+        cmd.extend([
             "-ac", "2", "-ar", "44100", "-f", "s16le",
             fifo
         ])
@@ -615,7 +639,7 @@ def cmd_stream(args: list[str]):
 
         ret = proc.wait()
         elapsed = time.time() - start_ts
-        current_offset += int(elapsed)
+        current_offset += int(elapsed * speed_val)
 
         # 正常播放完毕判定: 达到总时长末尾 或 (未知时长且正常退出)
         if (total_duration > 0 and current_offset >= total_duration - 5) or (total_duration == 0 and ret == 0):

@@ -52,6 +52,7 @@
 #   radioctl skip                        # folder/netease/soundcloud/bilibili/youtube/bandcamp/xiaoyuzhou=跳到下一首, file=单曲重头播
 #   radioctl forward [秒数]              # 当前曲目快进 (默认 30 秒)
 #   radioctl seek <时点>                 # 从指定时点播放当前曲目 (如 01:30 或 90)
+#   radioctl speed [倍率]                # 查看或设置播放倍速 (0.5 ~ 3.0, 如 1.25 或 1.5)
 #   radioctl volume [倍数]               # 查看或设置音量放大倍数 (如 1.5)
 #   radioctl ls                          # 列出媒体库 (/var/lib/radiod/media)
 #   radioctl upload-hint                 # 提示 scp 命令行
@@ -77,7 +78,7 @@ XYZ_HELPER="/usr/local/bin/xiaoyuzhou-helper"
 XYZ_SEARCH_CACHE="/run/radiod/xiaoyuzhou_search.cache"
 SPOTIFY_HELPER="/usr/local/bin/spotify-helper"
 
-usage() { sed -n '2,56p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,57p' "$0"; exit "${1:-0}"; }
 
 send() {  # 往命令 FIFO 写一行; 无 FIFO 时给出可操作提示
     if [ ! -p "$CMD_FIFO" ]; then
@@ -189,7 +190,9 @@ case "${1:-status}" in
                     ;;
                 *) echo "当前音源: $name" ;;
             esac
-            echo "状态更新于 ${ago}s 前"
+            _cur_sp="$(cat /var/lib/radiod/play_speed 2>/dev/null || cat /run/radiod/play_speed 2>/dev/null || echo '1.0')"
+            _cur_vol="$(cat /var/lib/radiod/bus_volume 2>/dev/null || echo '1.0')"
+            echo "状态更新于 ${ago}s 前  (播放倍速: ${_cur_sp}x | 音量增益: ${_cur_vol}x)"
             # 最近一次控制命令的处理结果 (radiod 写 /run/radiod/cmd.result: ts|OK/FAIL|文本)
             if [ -r "$CMD_RESULT" ]; then
                 IFS='|' read -r _rts _rstatus _rtext < <(tail -1 "$CMD_RESULT")
@@ -957,6 +960,14 @@ sec = int(sys.argv[1])
 state_file = pathlib.Path("/run/radiod/source.state")
 offset_file = pathlib.Path("/run/radiod/seek_offset")
 fifo = pathlib.Path("/run/radiod/cmd.fifo")
+cur_sp = 1.0
+for sp_p in (pathlib.Path("/var/lib/radiod/play_speed"), pathlib.Path("/run/radiod/play_speed")):
+    if sp_p.exists():
+        try:
+            v = float(sp_p.read_text().strip())
+            if 0.5 <= v <= 3.0: cur_sp = v
+            break
+        except: pass
 now = time.time()
 parts = state_file.read_text().strip().split("|")
 src_file = parts[2] if len(parts) > 2 else ""
@@ -965,14 +976,15 @@ data = {}
 if offset_file.exists():
     try: data = json.loads(offset_file.read_text())
     except: pass
-if data.get("track") == src_file and src_file and (now - data.get("base_ts", 0)) < 1800:
-    cur = data.get("base_sec", 0) + max(0, int(now - data.get("base_ts", now)))
+old_sp = float(data.get("speed") or cur_sp or 1.0)
+if data.get("track") == src_file and src_file and track_ts <= data.get("base_ts", 0) + 10:
+    cur = int(float(data.get("base_sec", 0)) + max(0.0, now - float(data.get("base_ts", now))) * old_sp)
 else:
-    cur = max(0, int(now - track_ts)) if track_ts else 0
+    cur = int(max(0.0, now - track_ts) * cur_sp) if track_ts else 0
 target = max(0, cur + sec)
 hms = f"{target//3600:02d}:{(target%3600)//60:02d}:{target%60:02d}"
 try:
-    offset_file.write_text(json.dumps({"track": src_file, "base_sec": target, "base_ts": int(now)}))
+    offset_file.write_text(json.dumps({"track": src_file, "base_sec": target, "base_ts": int(now), "speed": cur_sp}))
     try: offset_file.chmod(0o666)
     except: pass
 except: pass
@@ -995,8 +1007,100 @@ print(f"已快进 {sec} 秒至 {hms}")
                 exit 1
             fi
         fi
+        python3 -c '
+import sys, time, json, pathlib
+raw = sys.argv[1].strip()
+parts = raw.split(":")
+sec = 0
+try:
+    if len(parts) == 1: sec = int(float(parts[0]))
+    elif len(parts) == 2: sec = int(parts[0])*60 + int(float(parts[1]))
+    elif len(parts) == 3: sec = int(parts[0])*3600 + int(parts[1])*60 + int(float(parts[2]))
+except: pass
+state_file = pathlib.Path("/run/radiod/source.state")
+offset_file = pathlib.Path("/run/radiod/seek_offset")
+cur_sp = 1.0
+for sp_p in (pathlib.Path("/var/lib/radiod/play_speed"), pathlib.Path("/run/radiod/play_speed")):
+    if sp_p.exists():
+        try:
+            v = float(sp_p.read_text().strip())
+            if 0.5 <= v <= 3.0: cur_sp = v
+            break
+        except: pass
+if state_file.exists():
+    sparts = state_file.read_text().strip().split("|")
+    sfile = sparts[2] if len(sparts) > 2 else ""
+    try:
+        offset_file.write_text(json.dumps({"track": sfile, "base_sec": sec, "base_ts": int(time.time()), "speed": cur_sp}))
+        offset_file.chmod(0o666)
+    except: pass
+' "$2" 2>/dev/null || true
         send "seek $2"
         echo "已发送从指定时点播放命令: $2"
+        ;;
+    speed)
+        if [ $# -ge 2 ]; then
+            raw_sp="${2%x}"
+            python3 -c '
+import sys, time, json, pathlib
+try:
+    sp = round(float(sys.argv[1]), 2)
+except ValueError:
+    print("错误: 倍速需为有效数字 (0.5 ~ 3.0，如 1.25 或 1.5)", file=sys.stderr)
+    sys.exit(1)
+if sp < 0.5 or sp > 3.0:
+    print("错误: 倍速需在 0.5 ~ 3.0 之间 (如 0.75, 1.0, 1.25, 1.5, 2.0)", file=sys.stderr)
+    sys.exit(1)
+old_sp = 1.0
+for p in (pathlib.Path("/var/lib/radiod/play_speed"), pathlib.Path("/run/radiod/play_speed")):
+    if p.exists():
+        try:
+            v = float(p.read_text().strip())
+            if 0.5 <= v <= 3.0: old_sp = v
+            break
+        except: pass
+for p in (pathlib.Path("/var/lib/radiod/play_speed"), pathlib.Path("/run/radiod/play_speed")):
+    try:
+        p.write_text(str(sp))
+        p.chmod(0o666)
+    except: pass
+state_file = pathlib.Path("/run/radiod/source.state")
+offset_file = pathlib.Path("/run/radiod/seek_offset")
+fifo = pathlib.Path("/run/radiod/cmd.fifo")
+if not state_file.exists() or not fifo.exists():
+    print(f"播放倍速已设为 {sp}x")
+    sys.exit(0)
+parts = state_file.read_text().strip().split("|")
+src_name = parts[0] if len(parts) > 0 else "none"
+src_file = parts[2] if len(parts) > 2 else ""
+track_ts = int(parts[6]) if len(parts) > 6 and parts[6].isdigit() else 0
+if not src_name or src_name in ("none", "spotify"):
+    print(f"播放倍速已设为 {sp}x (对非 Spotify 音源生效)")
+    sys.exit(0)
+now = time.time()
+data = {}
+if offset_file.exists():
+    try: data = json.loads(offset_file.read_text())
+    except: pass
+eff_old_sp = float(data.get("speed") or old_sp or 1.0)
+if data.get("track") == src_file and src_file and track_ts <= data.get("base_ts", 0) + 10:
+    cur = int(float(data.get("base_sec", 0)) + max(0.0, now - float(data.get("base_ts", now))) * eff_old_sp)
+else:
+    cur = int(max(0.0, now - track_ts) * old_sp) if track_ts else 0
+cur = max(0, cur)
+hms = f"{cur//3600:02d}:{(cur%3600)//60:02d}:{cur%60:02d}"
+try:
+    offset_file.write_text(json.dumps({"track": src_file, "base_sec": cur, "base_ts": int(now), "speed": sp}))
+    offset_file.chmod(0o666)
+except: pass
+with fifo.open("w") as f:
+    f.write(f"seek {hms}\n")
+print(f"播放倍速已调整为 {sp}x (从 {hms} 无缝续播)")
+' "$raw_sp"
+        else
+            cur="$(cat /var/lib/radiod/play_speed 2>/dev/null || cat /run/radiod/play_speed 2>/dev/null || echo '1.0')"
+            echo "当前播放倍速: ${cur}x (设置请运行: radioctl speed <倍率>，支持 0.5 ~ 3.0)"
+        fi
         ;;
     volume)
         if [ $# -ge 2 ]; then

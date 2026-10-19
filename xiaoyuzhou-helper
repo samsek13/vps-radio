@@ -17,11 +17,13 @@ import json
 import time
 import signal
 import gzip
+import hashlib
 import html as html_mod
 import subprocess
 import urllib.parse
 import urllib.request
 import urllib.error
+import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -31,11 +33,11 @@ if hasattr(sys.stderr, "reconfigure"):
 
 AUDIO_FIFO = "/run/radiod/audio.fifo"
 SEARCH_CACHE = "/run/radiod/xiaoyuzhou_search.cache"
-META_CACHE = (
-    "/run/radiod/xiaoyuzhou_meta_cache.json"
-    if os.path.isdir("/run/radiod")
-    else "/tmp/xiaoyuzhou_meta_cache.json"
-)
+META_CACHE_CANDIDATES = [
+    "/var/lib/radiod/xiaoyuzhou_meta_cache.json",
+    "/run/radiod/xiaoyuzhou_meta_cache.json",
+    "/tmp/xiaoyuzhou_meta_cache.json",
+]
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -84,15 +86,17 @@ def http_get(url: str, headers: dict | None = None, timeout: int = HTTP_TIMEOUT)
 
 
 def load_meta_cache() -> dict:
-    try:
-        if os.path.isfile(META_CACHE):
-            with open(META_CACHE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    return data
-    except Exception:
-        pass
-    return {}
+    merged = {}
+    for path in reversed(META_CACHE_CANDIDATES):
+        try:
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        merged.update(data)
+        except Exception:
+            pass
+    return merged
 
 
 def save_meta_cache(entries: dict):
@@ -102,20 +106,37 @@ def save_meta_cache(entries: dict):
     try:
         cache = load_meta_cache()
         now = int(time.time())
-        # 清理超过 12 小时的旧条目，控制体积
-        cache = {
-            k: v for k, v in cache.items()
-            if isinstance(v, dict) and now - v.get("ts", 0) < 43200
-        }
+        # 保留 7 天内的缓存条目，最多保留最近 3000 条（兼容千集规模长播客全量缓存）
+        valid_items = [
+            (k, v) for k, v in cache.items()
+            if isinstance(v, dict) and now - v.get("ts", 0) < 604800
+        ]
+        if len(valid_items) > 3000:
+            valid_items.sort(key=lambda kv: kv[1].get("ts", 0), reverse=True)
+            valid_items = valid_items[:3000]
+        cache = dict(valid_items)
         for k, v in entries.items():
-            v["ts"] = now
-            cache[k] = v
-        with open(META_CACHE, "w", encoding="utf-8") as f:
-            json.dump(cache, f, ensure_ascii=False)
-        try:
-            os.chmod(META_CACHE, 0o666)
-        except OSError:
-            pass
+            v_copy = dict(v)
+            v_copy["ts"] = now
+            cache[k] = v_copy
+
+        written = False
+        for path in META_CACHE_CANDIDATES:
+            parent = os.path.dirname(path)
+            if parent and os.path.isdir(parent):
+                try:
+                    with open(path, "w", encoding="utf-8") as f:
+                        json.dump(cache, f, ensure_ascii=False)
+                    try:
+                        os.chmod(path, 0o666)
+                    except OSError:
+                        pass
+                    written = True
+                except Exception:
+                    pass
+        if not written:
+            with open("/tmp/xiaoyuzhou_meta_cache.json", "w", encoding="utf-8") as f:
+                json.dump(cache, f, ensure_ascii=False)
     except Exception:
         pass
 
@@ -163,6 +184,10 @@ def parse_xiaoyuzhou_input(raw: str, prefer_kind: str = "") -> tuple[str, str]:
         hex_id = m_hex.group(1).lower()
         if prefer_kind in ("episode", "podcast"):
             return prefer_kind, hex_id
+        # 若已在单集缓存中命中，直接确认为 episode
+        cache = load_meta_cache()
+        if hex_id in cache:
+            return "episode", hex_id
         # 自动探测该 24 位 ID 是单集还是播客
         try:
             body, _ = http_get(f"https://www.xiaoyuzhoufm.com/episode/{hex_id}", timeout=8)
@@ -262,10 +287,16 @@ def fetch_episode_info(eid: str) -> dict:
     try:
         html_text, _ = http_get(url)
     except urllib.error.HTTPError as e:
+        cache = load_meta_cache()
+        if eid in cache and cache[eid].get("url"):
+            return cache[eid]
         if e.code == 404:
             die(f"小宇宙单集不存在 (404): {eid}", 22)
         die(f"请求单集页面失败 ({e.code}): {eid}", 23)
     except Exception as e:
+        cache = load_meta_cache()
+        if eid in cache and cache[eid].get("url"):
+            return cache[eid]
         die(f"网络请求失败: {e}", 23)
 
     data = extract_next_data(html_text)
@@ -279,6 +310,9 @@ def fetch_episode_info(eid: str) -> dict:
             info = {"eid": eid, "url": m_audio.group(1).strip(), "title": t, "duration": 0, "cover": ""}
             save_meta_cache({eid: info})
             return info
+        cache = load_meta_cache()
+        if eid in cache and cache[eid].get("url"):
+            return cache[eid]
         die(f"无法解析单集页面数据 (可能已下架): {eid}", 22)
 
     info = parse_episode_obj(ep)
@@ -290,8 +324,121 @@ def fetch_episode_info(eid: str) -> dict:
     return info
 
 
+def _norm_name(s: str) -> str:
+    return re.sub(r"[\s\-_—:：·|／/（）()【】\[\]《》<>\"'']+", "", (s or "").lower())
+
+
+def fetch_rss_episodes(pod_title: str, pod_author: str, pid: str, fallback_cover: str) -> list[dict]:
+    """
+    突破小宇宙网页端 SSR 仅返回最新 15 期单集的限制：
+    通过 Apple Podcasts / iTunes Search API 检索该播客的公开 RSS Feed (如 feed.xyzfm.space 等)，
+    解析全量历史单集列表（包含真实 eid、CDN 音频直链、时长与单集封面）。
+    """
+    norm_title = _norm_name(pod_title)
+    norm_author = _norm_name(pod_author)
+    if not norm_title:
+        return []
+
+    feed_url = ""
+    for country in ("CN", "US"):
+        api_url = (
+            f"https://itunes.apple.com/search?term={urllib.parse.quote(pod_title)}"
+            f"&media=podcast&entity=podcast&country={country}&limit=10"
+        )
+        try:
+            body, _ = http_get(api_url, timeout=10)
+            results = json.loads(body).get("results") or []
+        except Exception:
+            continue
+
+        best_score = 0
+        for r in results:
+            f_url = (r.get("feedUrl") or "").strip()
+            if not f_url:
+                continue
+            c_name = _norm_name(r.get("collectionName") or "")
+            a_name = _norm_name(r.get("artistName") or "")
+            score = 0
+            if c_name == norm_title:
+                score = 100
+            elif norm_author and a_name == norm_author and (norm_title in c_name or c_name in norm_title):
+                score = 85
+            elif len(norm_title) >= 4 and (norm_title in c_name or c_name in norm_title):
+                score = 60
+            if score > 0:
+                if norm_author and a_name == norm_author:
+                    score += 15
+                if "xyzfm.space" in f_url or "xiaoyuzhou" in f_url:
+                    score += 10
+                if score > best_score:
+                    best_score = score
+                    feed_url = f_url
+        if feed_url and best_score >= 85:
+            break
+
+    if not feed_url:
+        return []
+
+    try:
+        xml_text, _ = http_get(feed_url, timeout=15)
+        root = ET.fromstring(xml_text.strip())
+    except Exception as e:
+        log(f"拉取或解析 RSS Feed 失败 ({feed_url}): {e}")
+        return []
+
+    rss_eps = []
+    items = root.findall("./channel/item") or root.findall(".//item")
+    for item in items:
+        enc = item.find("enclosure")
+        audio_url = (enc.attrib.get("url") or "").strip() if enc is not None else ""
+        if not audio_url or PAID_PLACEHOLDER_HASH in audio_url:
+            continue
+
+        # 若包含 dts-api 统计追踪前缀且内嵌 media.xyzcdn.net，还原为直接 CDN 链接
+        m_xyz_cdn = re.search(r"https?://media\.xyzcdn\.net/[^\s\"'<>]+", audio_url)
+        if m_xyz_cdn:
+            audio_url = m_xyz_cdn.group(0)
+
+        link_txt = (item.findtext("link") or "").strip()
+        guid_txt = (item.findtext("guid") or "").strip()
+        eid = ""
+        for cand in (link_txt, guid_txt):
+            m_e = re.search(r"xiaoyuzhoufm\.com/episode/([0-9a-fA-F]{24})", cand)
+            if m_e:
+                eid = m_e.group(1).lower()
+                break
+            if re.fullmatch(r"[0-9a-fA-F]{24}", cand):
+                eid = cand.lower()
+                break
+        if not eid:
+            eid = hashlib.md5(audio_url.encode("utf-8")).hexdigest()[:24].lower()
+
+        raw_title = item.findtext("title") or "未知单集"
+        ep_title = clean_title(raw_title, default="未知单集")
+        display_title = f"{pod_title} - {ep_title}" if pod_title and pod_title not in ep_title else ep_title
+
+        dur_txt = ""
+        ep_cover = ""
+        for child in item:
+            if child.tag.endswith("duration") and child.text:
+                dur_txt = child.text.strip()
+            elif child.tag.endswith("image") and child.attrib.get("href"):
+                ep_cover = child.attrib["href"].strip()
+
+        duration = parse_ss_seconds(dur_txt)
+        rss_eps.append({
+            "eid": eid,
+            "url": audio_url,
+            "title": display_title,
+            "duration": duration,
+            "cover": ep_cover or fallback_cover,
+        })
+
+    return rss_eps
+
+
 def fetch_podcast_episodes(pid: str) -> tuple[str, list[dict]]:
-    """拉取播客主页并提取可播放单集列表 (默认按网页最新列表返回)。"""
+    """拉取播客主页并提取可播放单集列表 (若总期数超过网页 SSR 的 15 期，自动通过 RSS 补全全量期数)。"""
     url = f"https://www.xiaoyuzhoufm.com/podcast/{pid}"
     try:
         html_text, _ = http_get(url)
@@ -308,6 +455,11 @@ def fetch_podcast_episodes(pid: str) -> tuple[str, list[dict]]:
         die(f"无法解析播客主页数据: {pid}", 22)
 
     pod_title = clean_title(pod.get("title"), default="小宇宙播客")
+    pod_author = clean_title(pod.get("author"), default="")
+    try:
+        episode_count = int(pod.get("episodeCount") or 0)
+    except (ValueError, TypeError):
+        episode_count = 0
     pod_img = (pod.get("image") or {}).get("picUrl") if isinstance(pod.get("image"), dict) else ""
     raw_eps = pod.get("episodes") or []
     if not raw_eps:
@@ -315,6 +467,8 @@ def fetch_podcast_episodes(pid: str) -> tuple[str, list[dict]]:
 
     valid_eps = []
     cache_batch = {}
+    seen_eids = set()
+    seen_urls = set()
     for ep in raw_eps:
         info = parse_episode_obj(ep, fallback_podcast_title=pod_title)
         if info:
@@ -322,6 +476,24 @@ def fetch_podcast_episodes(pid: str) -> tuple[str, list[dict]]:
                 info["cover"] = pod_img
             valid_eps.append(info)
             cache_batch[info["eid"]] = info
+            seen_eids.add(info["eid"])
+            seen_urls.add(info["url"])
+
+    # 小宇宙网页 SSR 仅内嵌最新 15 期；若播客总期数 > 当前已解析期数，自动通过 RSS 补全全量单集
+    if episode_count > len(valid_eps) or len(raw_eps) >= 15:
+        rss_eps = fetch_rss_episodes(pod_title, pod_author, pid, pod_img)
+        if rss_eps:
+            added = 0
+            for rep in rss_eps:
+                if rep["eid"] not in seen_eids and rep["url"] not in seen_urls:
+                    valid_eps.append(rep)
+                    seen_eids.add(rep["eid"])
+                    seen_urls.add(rep["url"])
+                    added += 1
+                if rep["eid"] not in cache_batch:
+                    cache_batch[rep["eid"]] = rep
+            if added > 0:
+                log(f"已通过 RSS Feed 补全播客 '{pod_title}' 历史节目: 共 {len(valid_eps)} 期 (新增 {added} 期)")
 
     if not valid_eps:
         die(f"播客 '{pod_title}' 中未找到免费可播单集 (可能为全付费播客)", 22)
@@ -663,7 +835,23 @@ def cmd_stream(args: list[str]):
     stream_url = info["url"]
     total_duration = int(info.get("duration") or 0)
     track_desc = info.get("title") or eid
-    log(f"开始拉流: {track_desc} (eid={eid}, duration={total_duration}s)")
+
+    speed_val = 1.0
+    af_filter = ""
+    for sp_path in ("/var/lib/radiod/play_speed", "/run/radiod/play_speed"):
+        try:
+            if os.path.exists(sp_path):
+                with open(sp_path, "r", encoding="utf-8") as f:
+                    v = float(f.read().strip())
+                if 0.5 <= v <= 3.0:
+                    speed_val = v
+                    if abs(v - 1.0) >= 0.01:
+                        af_filter = f"atempo=2.0,atempo={round(v / 2.0, 4)}" if v > 2.0 else f"atempo={v}"
+                break
+        except Exception:
+            pass
+
+    log(f"开始拉流: {track_desc} (eid={eid}, duration={total_duration}s, speed={speed_val}x)")
 
     start_sec = parse_ss_seconds(ss)
 
@@ -687,6 +875,10 @@ def cmd_stream(args: list[str]):
             "-i", stream_url,
             "-vn",
             "-map", "0:a:0",
+        ])
+        if af_filter:
+            ffmpeg_cmd.extend(["-af", af_filter])
+        ffmpeg_cmd.extend([
             "-ac", "2",
             "-ar", "44100",
             "-f", "s16le",
@@ -729,6 +921,10 @@ def cmd_stream(args: list[str]):
             "-i", stream_url,
             "-vn",
             "-map", "0:a:0",
+        ])
+        if af_filter:
+            ffmpeg_cmd.extend(["-af", af_filter])
+        ffmpeg_cmd.extend([
             "-ac", "2",
             "-ar", "44100",
             "-f", "s16le",
@@ -750,7 +946,7 @@ def cmd_stream(args: list[str]):
 
         ret = p_ff.wait()
         elapsed = time.time() - start_ts
-        current_offset += int(elapsed)
+        current_offset += int(elapsed * speed_val)
 
         if (total_duration > 0 and current_offset >= total_duration - 5) or (total_duration == 0 and ret == 0):
             sys.exit(0)

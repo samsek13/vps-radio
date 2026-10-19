@@ -690,6 +690,18 @@ def cmd_stream(args: list[str]):
     kind, val = parse_youtube_input(raw)
     target_url = f"https://www.youtube.com/watch?v={val}" if not val.startswith("http") else val
 
+    af_filter = ""
+    for sp_path in ("/var/lib/radiod/play_speed", "/run/radiod/play_speed"):
+        try:
+            if os.path.exists(sp_path):
+                with open(sp_path, "r", encoding="utf-8") as f:
+                    v = float(f.read().strip())
+                if 0.5 <= v <= 3.0 and abs(v - 1.0) >= 0.01:
+                    af_filter = f"atempo=2.0,atempo={round(v / 2.0, 4)}" if v > 2.0 else f"atempo={v}"
+                break
+        except Exception:
+            pass
+
     def run_direct_ffmpeg(audio_url: str):
         bridge_srv = None
         proxy_args = []
@@ -722,6 +734,10 @@ def cmd_stream(args: list[str]):
         ffmpeg_cmd.extend([
             "-i", audio_url,
             "-vn", "-map", "0:a:0",
+        ])
+        if af_filter:
+            ffmpeg_cmd.extend(["-af", af_filter])
+        ffmpeg_cmd.extend([
             "-ac", "2", "-ar", "44100", "-f", "s16le",
             fifo
         ])
@@ -774,6 +790,10 @@ def cmd_stream(args: list[str]):
         ffmpeg_cmd.extend([
             "-i", "pipe:0",
             "-vn", "-map", "0:a:0",
+        ])
+        if af_filter:
+            ffmpeg_cmd.extend(["-af", af_filter])
+        ffmpeg_cmd.extend([
             "-ac", "2", "-ar", "44100", "-f", "s16le",
             fifo
         ])

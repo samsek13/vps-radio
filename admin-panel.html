@@ -125,6 +125,22 @@
       <button type="button" id="seekBtn" class="primary" style="padding:6px 14px; font-size:13px;">▶ 从指定时点开始播放</button>
       <span class="dim" style="font-size:12px;">支持分秒 (如 01:30) 或纯秒数 (如 90)</span>
     </div>
+    <div class="row" style="margin-top:10px; align-items:center; flex-wrap:wrap; gap:8px;">
+      <span style="font-size:13px; color:#9a8fb8;">播放倍速:</span>
+      <div id="speedGroup" style="display:inline-flex; gap:6px; flex-wrap:wrap;">
+        <button type="button" class="speed-btn mode-btn" data-speed="0.75" title="0.75倍慢速播放 (不变调)">0.75x</button>
+        <button type="button" class="speed-btn mode-btn active" data-speed="1.0" title="1.0倍原速播放">1.0x</button>
+        <button type="button" class="speed-btn mode-btn" data-speed="1.25" title="1.25倍速播放 (不变调，适合播客)">1.25x</button>
+        <button type="button" class="speed-btn mode-btn" data-speed="1.5" title="1.5倍速播放 (不变调，适合播客)">1.5x</button>
+        <button type="button" class="speed-btn mode-btn" data-speed="1.75" title="1.75倍速播放 (不变调)">1.75x</button>
+        <button type="button" class="speed-btn mode-btn" data-speed="2.0" title="2.0倍速播放 (不变调)">2.0x</button>
+      </div>
+      <label class="inline" style="font-size:12.5px; margin-left:4px;">自定义:
+        <input type="number" id="customSpeedInput" min="0.5" max="3.0" step="0.05" placeholder="0.5~3.0" style="width:86px; padding:5px 8px; font-size:12.5px;">
+      </label>
+      <button type="button" id="applySpeedBtn" style="padding:5px 12px; font-size:12.5px;">应用倍速</button>
+      <span class="dim" style="font-size:12px;">当前: <b id="curSpeedVal" style="color:#ffd97a">1.0x</b> (不变调)</span>
+    </div>
     <div class="row" id="svcRow"></div>
   </div>
 
@@ -560,6 +576,9 @@ async function refreshStatus() {
     if (typeof s.volume === "number") {
       updateAmpUI(s.volume);
     }
+    if (typeof s.speed === "number") {
+      updateSpeedUI(s.speed);
+    }
     // 最近操作 (radiod cmd.result): 点播后 3s 轮询内可见 OK/FAIL 与原因; 10min 前的不再显示
     const lc = s.last_cmd;
     const lcAge = lc && s._now ? s._now - lc.ts : 1e9;
@@ -571,6 +590,57 @@ async function refreshStatus() {
 }
 setInterval(refreshStatus, 3000);
 refreshStatus();
+
+// ---------- 播放倍速控制 ----------
+let currentSpeed = 1.0;
+function updateSpeedUI(sp) {
+  if (typeof sp === "number" && !isNaN(sp)) currentSpeed = sp;
+  const displayVal = currentSpeed.toFixed(2).replace(/\.?0+$/, "");
+  const el = document.getElementById("curSpeedVal");
+  if (el) el.textContent = displayVal + "x";
+  document.querySelectorAll(".speed-btn").forEach(btn => {
+    const v = parseFloat(btn.getAttribute("data-speed"));
+    if (Math.abs(v - currentSpeed) < 0.01) {
+      btn.classList.add("active");
+    } else {
+      btn.classList.remove("active");
+    }
+  });
+}
+
+async function setPlaySpeed(sp) {
+  if (typeof sp !== "number" || isNaN(sp) || sp < 0.5 || sp > 3.0) {
+    toast("请输入 0.5 ~ 3.0 之间的有效倍速 (如 1.25 或 1.5)", true);
+    return;
+  }
+  try {
+    toast("正在切换播放倍速为 " + sp + "x…");
+    const r = await api("/admin/api/speed", { speed: sp });
+    toast((r.message || ("播放倍速已调整为 " + r.speed + "x")) + " ✓");
+    updateSpeedUI(r.speed);
+    setTimeout(refreshStatus, 1000);
+  } catch (e) {
+    toast("倍速设置失败: " + e.message, true);
+  }
+}
+
+document.querySelectorAll(".speed-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const v = parseFloat(btn.getAttribute("data-speed"));
+    setPlaySpeed(v);
+  });
+});
+
+$("#applySpeedBtn").addEventListener("click", () => {
+  const input = $("#customSpeedInput");
+  const val = parseFloat(input.value);
+  if (isNaN(val) || val < 0.5 || val > 3.0) {
+    toast("请输入 0.5 ~ 3.0 之间的有效倍速 (如 1.35)", true);
+    return;
+  }
+  setPlaySpeed(val);
+});
+$("#customSpeedInput").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#applySpeedBtn").click(); });
 
 // ---------- 音频放大器 ----------
 let currentVolume = 1.0;
