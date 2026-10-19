@@ -38,6 +38,8 @@ YT_CACHE = Path("/run/radiod/youtube_search.cache")
 YT_HELPER = Path("/usr/local/bin/youtube-helper")
 BC_CACHE = Path("/run/radiod/bandcamp_search.cache")
 BC_HELPER = Path("/usr/local/bin/bandcamp-helper")
+XYZ_CACHE = Path("/run/radiod/xiaoyuzhou_search.cache")
+XYZ_HELPER = Path("/usr/local/bin/xiaoyuzhou-helper")
 MEDIA_DIR = Path("/var/lib/radiod/media")
 NETEASE_COOKIE = Path("/var/lib/radiod/netease_cookie")
 HELPER = "/usr/local/bin/netease-helper"
@@ -138,6 +140,10 @@ ALLOWED_COMMANDS = {
     "bandcamp-album": lambda a: f"switch-to-bandcamp album {a[0]} {a[1] if len(a) > 1 else 'loop'}",
     "bandcamp-artist": lambda a: f"switch-to-bandcamp artist {a[0]} {a[1] if len(a) > 1 else 'loop'}",
     "bandcamp-play": lambda a: f"switch-to-bandcamp search {a[0]} {a[1] if len(a) > 1 else 'loop'}",
+    "xiaoyuzhou-smart": lambda a: f"switch-to-xiaoyuzhou {a[0]} {a[1]} {a[2] if len(a) > 2 else 'loop'}",
+    "xiaoyuzhou-episode": lambda a: f"switch-to-xiaoyuzhou episode {a[0]} {a[1] if len(a) > 1 else 'repeat'}",
+    "xiaoyuzhou-podcast": lambda a: f"switch-to-xiaoyuzhou podcast {a[0]} {a[1] if len(a) > 1 else 'loop'}",
+    "xiaoyuzhou-play": lambda a: f"switch-to-xiaoyuzhou search {a[0]} {a[1] if len(a) > 1 else 'loop'}",
     "mode": lambda a: f"mode {a[0]}",
     "skip": lambda a: "skip",
     "seek": lambda a: f"seek {a[0]}",
@@ -150,7 +156,8 @@ ALLOWED_COMMANDS = {
 # 数字 id 参数命令 (arg0 必须纯数字)
 NUM_ID_CMDS = {
     "netease-playlist", "netease-album", "netease-podcast", "netease-program", "netease-song", "netease-play",
-    "soundcloud-playlist", "soundcloud-track", "soundcloud-play", "bilibili-play", "youtube-play", "bandcamp-play"
+    "soundcloud-playlist", "soundcloud-track", "soundcloud-play", "bilibili-play", "youtube-play", "bandcamp-play",
+    "xiaoyuzhou-play"
 }
 # order 参数命令
 ORDER_CMDS = {
@@ -158,7 +165,8 @@ ORDER_CMDS = {
     "netease-play", "netease-podcast-play", "soundcloud-likes", "soundcloud-playlist", "soundcloud-track",
     "soundcloud-play", "bilibili-video", "bilibili-fav", "bilibili-season", "bilibili-play",
     "youtube-smart", "youtube-video", "youtube-playlist", "youtube-play",
-    "bandcamp-smart", "bandcamp-track", "bandcamp-album", "bandcamp-artist", "bandcamp-play"
+    "bandcamp-smart", "bandcamp-track", "bandcamp-album", "bandcamp-artist", "bandcamp-play",
+    "xiaoyuzhou-smart", "xiaoyuzhou-episode", "xiaoyuzhou-podcast", "xiaoyuzhou-play"
 }
 # 用户 permalink 参数命令 (arg0 = [A-Za-z0-9_-]+)
 PERMALINK_CMDS = {"soundcloud-likes"}
@@ -216,12 +224,34 @@ def soundcloud_cover(track_id: str) -> str | None:
     return _cover(f"sc:{track_id}", f)
 
 
+def xiaoyuzhou_cover(eid: str) -> str | None:
+    if not re.fullmatch(r"[0-9a-fA-F]{24}", eid):
+        return None
+    def f():
+        for p in (Path("/run/radiod/xiaoyuzhou_meta_cache.json"), Path("/tmp/xiaoyuzhou_meta_cache.json")):
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    c = (data.get(eid.lower()) or {}).get("cover")
+                    if c:
+                        return c
+                except Exception:
+                    pass
+        r = subprocess.run([str(XYZ_HELPER), "cover", eid], capture_output=True, text=True, timeout=6)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+        return None
+    return _cover(f"xyz:{eid.lower()}", f)
+
+
 def np_cover(src: dict) -> str | None:
     fid = (src.get("file") or "").split(" ", 1)[0]
     if src.get("name") == "netease":
         return netease_cover(fid)
     if src.get("name") == "soundcloud":
         return soundcloud_cover(fid)
+    if src.get("name") == "xiaoyuzhou":
+        return xiaoyuzhou_cover(fid)
     return None
 
 
@@ -233,19 +263,54 @@ def preset_active(pid: str, src: dict) -> bool:
 
 
 def resolve_netease_input(raw: str) -> tuple[str, str]:
-    """解析网易云输入：支持纯数字 ID、直接链接、短链 (163cn.tv/163.fm) 以及 App 复制的完整分享文本。
+    """解析网易云输入：支持纯数字 ID、直接链接、短链 (163cn.tv/163.fm)、App 分享文本，以及直接输入歌名关键词。
     返回 (numeric_id, inferred_type)。inferred_type 可能为 'playlist'/'album'/'podcast'/'program'/'song' 或 ''。
     """
-    text = raw.strip()
+    text = raw.strip().strip("'\"")
     if re.fullmatch(r"\d+", text):
         return text, ""
 
-    m = re.search(r"https?://[^\s)）]+", text)
+    m = re.search(r"https?://[^\s)）'\"<>]+", text)
     if not m:
-        m_id = re.search(r"(?:id|rid)=(\d+)", text)
+        m_id = re.search(r"[?&](?:id|rid)=(\d+)", text)
         if m_id:
             return m_id.group(1), ""
-        raise ValueError("未找到有效网易云链接或数字 ID")
+        # 纯歌名/关键词智能点歌：调用 NetEase search API 匹配最佳可播单曲
+        try:
+            q = urllib.parse.quote(text)
+            req = urllib.request.Request(
+                f"https://music.163.com/api/search/get/?s={q}&type=1&offset=0&limit=5",
+                headers={"User-Agent": UA, "X-Real-IP": "116.25.137.244"}
+            )
+            with urllib.request.urlopen(req, timeout=8) as r:
+                j = json.loads(r.read())
+            songs = j.get("result", {}).get("songs", [])
+            if songs:
+                # 批量预检前 5 首的可播性 (避免命中下架/无版权灰色歌曲)
+                ids = [str(s["id"]) for s in songs if s.get("id")]
+                if ids:
+                    ids_str = "[" + ",".join(ids) + "]"
+                    req_chk = urllib.request.Request(
+                        f"https://music.163.com/api/song/enhance/player/url?ids={ids_str}&br=999000",
+                        headers={"User-Agent": UA, "X-Real-IP": "116.25.137.244"}
+                    )
+                    try:
+                        with urllib.request.urlopen(req_chk, timeout=8) as r_chk:
+                            j_chk = json.loads(r_chk.read())
+                        playable = {
+                            str(d["id"]) for d in j_chk.get("data", [])
+                            if d.get("url") and not d.get("freeTrialInfo")
+                        }
+                        for s in songs:
+                            sid = str(s["id"])
+                            if sid in playable:
+                                return sid, "song"
+                    except Exception:
+                        pass
+                    return str(songs[0]["id"]), "song"
+        except Exception:
+            pass
+        raise ValueError(f"未找到有效网易云链接或匹配歌曲: {text}")
 
     url = m.group(0)
     inferred_type = ""
@@ -253,7 +318,7 @@ def resolve_netease_input(raw: str) -> tuple[str, str]:
         inferred_type = "playlist"
     elif "分享专辑" in text or "/album" in url:
         inferred_type = "album"
-    elif "分享播客" in text or "分享声音" in text or "/djradio" in url or "/podcast" in url:
+    elif "分享播客" in text or "分享声音" in text or "/djradio" in url or "/podcast" in url or "/dj" in url:
         inferred_type = "podcast"
     elif "分享单曲" in text or "/song" in url:
         inferred_type = "song"
@@ -262,7 +327,7 @@ def resolve_netease_input(raw: str) -> tuple[str, str]:
 
     m_id = re.search(r"[?&](?:id|rid)=(\d+)", url)
     if not m_id:
-        m_id = re.search(r"/(?:playlist|album|program|song)/(\d+)", url)
+        m_id = re.search(r"/(?:playlist|album|program|song|djradio|podcast|dj)/(\d+)", url)
 
     # 遇到短链 (163cn.tv, 163.fm) 或 URL 中尚无明确 ID 时，通过 GET 请求跟踪 302 重定向
     if not m_id or "163cn.tv" in url or "163.fm" in url:
@@ -275,13 +340,13 @@ def resolve_netease_input(raw: str) -> tuple[str, str]:
 
         m_id = re.search(r"[?&](?:id|rid)=(\d+)", final_url)
         if not m_id:
-            m_id = re.search(r"/(?:playlist|album|program|song)/(\d+)", final_url)
+            m_id = re.search(r"/(?:playlist|album|program|song|djradio|podcast|dj)/(\d+)", final_url)
 
         if "/playlist" in final_url:
             inferred_type = "playlist"
         elif "/album" in final_url:
             inferred_type = "album"
-        elif "/djradio" in final_url or "/podcast" in final_url:
+        elif "/djradio" in final_url or "/podcast" in final_url or "/dj" in final_url:
             inferred_type = "podcast"
         elif "/program" in final_url:
             inferred_type = "program"
@@ -469,6 +534,36 @@ def resolve_bandcamp_input(raw: str) -> tuple[str, str]:
         return url, "album"
     else:
         return url, "artist"
+
+
+def resolve_xiaoyuzhou_input(raw: str, prefer_kind: str = "") -> tuple[str, str]:
+    """
+    智能解析小宇宙输入 (单集链接 / 播客链接 / App 分享文案 / 24位ID / 播客或单集名称)。
+    返回 (clean_id, inferred_type: 'episode' | 'podcast')
+    """
+    text = raw.strip().strip("'\"")
+    if not text:
+        raise ValueError("请输入小宇宙链接、ID 或名称")
+    m_ep = re.search(r"/episode/([0-9a-fA-F]{24})", text)
+    if m_ep and "xyzfm.link" not in text:
+        return m_ep.group(1).lower(), "episode"
+    m_pod = re.search(r"/podcast/([0-9a-fA-F]{24})", text)
+    if m_pod and "xyzfm.link" not in text:
+        return m_pod.group(1).lower(), "podcast"
+    try:
+        r = subprocess.run([str(XYZ_HELPER), "resolve", text], capture_output=True, text=True, timeout=12)
+        if r.returncode == 0 and r.stdout.strip():
+            data = json.loads(r.stdout.strip())
+            cid = str(data.get("id") or "").strip().lower()
+            kind = str(data.get("type") or "").strip()
+            if cid and kind in ("episode", "podcast"):
+                return cid, kind
+    except Exception:
+        pass
+    m_hex = re.search(r"\b([0-9a-fA-F]{24})\b", text)
+    if m_hex:
+        return m_hex.group(1).lower(), (prefer_kind if prefer_kind in ("episode", "podcast") else "episode")
+    raise ValueError(f"无法识别小宇宙链接、ID 或播客: {text[:60]}")
 
 
 def parse_time_point(raw: str) -> str | None:
@@ -735,6 +830,8 @@ class Handler(BaseHTTPRequestHandler):
             self.api_youtube_search()
         elif self.path == "/api/bandcamp-search":
             self.api_bandcamp_search()
+        elif self.path == "/api/xiaoyuzhou-search":
+            self.api_xiaoyuzhou_search()
         elif self.path == "/api/spotify-auth":
             self.api_spotify_auth()
         else:
@@ -799,7 +896,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "args must be list of strings"})
         if len(args) > 2:
             return self._json(400, {"error": "too many args"})
-        # 智能解析: NetEase 分享文本/短链/链接，或 SoundCloud 完整链接/短链/嵌入代码
+        # 智能解析: NetEase 分享文本/短链/链接/纯歌名，或 SoundCloud 完整链接/短链/嵌入代码
         if cmd in ("netease-playlist", "netease-album", "netease-podcast", "netease-program", "netease-song") and args:
             try:
                 resolved_id, inferred_type = resolve_netease_input(args[0])
@@ -810,6 +907,15 @@ class Handler(BaseHTTPRequestHandler):
                         cmd = target_cmd
             except ValueError as e:
                 return self._json(400, {"error": str(e)})
+
+            # 单曲静默预检：若目标单曲不可播 (如无版权或下架)，直接向前端返回友好提示，严禁向 FIFO 派发无效命令导致切台 Spotify
+            if cmd == "netease-song" and args:
+                try:
+                    r_chk = subprocess.run([HELPER, "resolve", args[0]], capture_output=True, text=True, timeout=8)
+                    if r_chk.returncode == 22:
+                        return self._json(400, {"error": f"该歌曲暂不可播 (无版权或已下架): ID #{args[0]}，请尝试搜索点播其它版本"})
+                except Exception:
+                    pass
 
         elif cmd == "netease-podcast-play":
             try:
@@ -898,6 +1004,31 @@ class Handler(BaseHTTPRequestHandler):
             ord_choice = args[1] if len(args) > 1 and args[1] in ("repeat", "loop", "seq", "shuffle") else def_ord
             args = [clean_val, ord_choice]
 
+        elif cmd in ("xiaoyuzhou-smart", "xiaoyuzhou-episode", "xiaoyuzhou-podcast") and args:
+            raw_target = args[0]
+            req_order = args[1] if len(args) > 1 and args[1] in ("repeat", "loop", "seq", "shuffle") else None
+            prefer_k = "episode" if cmd == "xiaoyuzhou-episode" else ("podcast" if cmd == "xiaoyuzhou-podcast" else "")
+            try:
+                clean_val, inferred_kind = resolve_xiaoyuzhou_input(raw_target, prefer_kind=prefer_k)
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+            if cmd == "xiaoyuzhou-smart":
+                target_kind = inferred_kind if inferred_kind in ("episode", "podcast") else "episode"
+            else:
+                target_kind = "episode" if cmd == "xiaoyuzhou-episode" else "podcast"
+            ord_choice = req_order if req_order else ("repeat" if target_kind == "episode" else "loop")
+            # 静默预检：确保单集或播客可播放（非付费单集），严禁向 FIFO 派发无效命令中断当前播放
+            try:
+                r_chk = subprocess.run([str(XYZ_HELPER), "list", target_kind, clean_val], capture_output=True, text=True, timeout=12)
+                if r_chk.returncode == 22 or not r_chk.stdout.strip():
+                    err_detail = (r_chk.stderr or "").strip().splitlines()[-1:]
+                    err_msg = err_detail[0] if err_detail else f"小宇宙 {target_kind} #{clean_val} 暂不可播 (可能为付费单集或无音频)"
+                    return self._json(400, {"error": err_msg})
+            except Exception:
+                pass
+            cmd = f"xiaoyuzhou-{target_kind}"
+            args = [clean_val, ord_choice]
+
         elif cmd == "mode":
             if not args or args[0] not in ("repeat", "loop", "seq", "shuffle"):
                 return self._json(400, {"error": "mode must be repeat|loop|seq|shuffle"})
@@ -979,7 +1110,7 @@ class Handler(BaseHTTPRequestHandler):
                 args[1] = norm_time
         # 搜索点歌下标越界校验 (0基): 对应缓存不存在/为空 → 先搜索; 超行数 → 明确报错。
         # 此前越界下标在 radiod 侧静默钳到 [0,total) 头部播错歌 (2026-09-15 硬化)
-        if cmd in ("netease-play", "soundcloud-play", "bilibili-play", "youtube-play", "bandcamp-play"):
+        if cmd in ("netease-play", "soundcloud-play", "bilibili-play", "youtube-play", "bandcamp-play", "xiaoyuzhou-play"):
             if cmd == "netease-play":
                 cache = NETEASE_CACHE
             elif cmd == "bilibili-play":
@@ -988,6 +1119,8 @@ class Handler(BaseHTTPRequestHandler):
                 cache = YT_CACHE
             elif cmd == "bandcamp-play":
                 cache = BC_CACHE
+            elif cmd == "xiaoyuzhou-play":
+                cache = XYZ_CACHE
             else:
                 cache = SC_CACHE
             try:
@@ -1117,6 +1250,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "bad query"})
         try:
             r = subprocess.run([str(BC_HELPER), "search", q], capture_output=True, text=True, timeout=20)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return self._json(502, {"error": f"search failed: {e}"})
+        if r.returncode != 0:
+            return self._json(502, {"error": (r.stderr or r.stdout or "search failed").strip()[:300]})
+        self._json(200, {"output": r.stdout})
+
+    def api_xiaoyuzhou_search(self):
+        req = self._read_json()
+        if not isinstance(req, dict):
+            return self._json(400, {"error": "bad json"})
+        q = (req.get("q") or "").strip()
+        if not q or len(q) > 128:
+            return self._json(400, {"error": "bad query"})
+        try:
+            r = subprocess.run([str(XYZ_HELPER), "search", q], capture_output=True, text=True, timeout=25)
         except (subprocess.TimeoutExpired, OSError) as e:
             return self._json(502, {"error": f"search failed: {e}"})
         if r.returncode != 0:

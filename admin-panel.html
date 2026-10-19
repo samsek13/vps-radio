@@ -75,6 +75,8 @@
   .src-youtube .chip { background: #ff0000; color: #fff; }
   .src-bandcamp { border-top: 3px solid #1da0c3; }
   .src-bandcamp .chip { background: #1da0c3; color: #fff; }
+  .src-xiaoyuzhou { border-top: 3px solid #2b6be6; }
+  .src-xiaoyuzhou .chip { background: #2b6be6; color: #fff; }
   .src .cur { display: none; background: #3a2f14; color: #ffd97a; }
   .src.active .cur { display: inline-block; }
   .src-spotify.active { border-color: #1DB954; box-shadow: 0 0 16px rgba(29,185,84,.28); }
@@ -84,6 +86,7 @@
   .src-bilibili.active { border-color: #fb7299; box-shadow: 0 0 16px rgba(251,114,153,.3); }
   .src-youtube.active { border-color: #ff0000; box-shadow: 0 0 16px rgba(255,0,0,.35); }
   .src-bandcamp.active { border-color: #1da0c3; box-shadow: 0 0 16px rgba(29,160,195,.35); }
+  .src-xiaoyuzhou.active { border-color: #2b6be6; box-shadow: 0 0 16px rgba(43,107,230,.38); }
   hr.divider { border: 0; border-top: 1px solid #2a2440; margin: 12px 0; }
   .lab { font-size: 12px; color: #9a8fb8; margin-bottom: 7px; }
   .mode-btn { padding: 6px 12px; font-size: 12px; border-radius: 6px; background: #262137; border: 1px solid #3c3458; color: #b8b0cf; cursor: pointer; transition: all .15s; }
@@ -363,6 +366,33 @@
         </div>
       </div>
 
+      <div class="src src-xiaoyuzhou" id="srcXiaoyuzhou">
+        <h3><span class="chip">宇</span> 小宇宙播客 <span class="badge cur">当前</span></h3>
+        <div class="lab">智能输入小宇宙链接（单集 / 播客主页 / App 分享文字 / 24位ID / 播客名），自动识别单集或播客全集点播</div>
+        <div class="row">
+          <input type="text" id="xyzSmartUrl" placeholder="直接粘贴小宇宙链接 / 分享文案 / 播客名称" style="flex:1; min-width:220px">
+          <select id="xyzSmartOrder">
+            <option value="loop">列表循环 (播客默认)</option>
+            <option value="repeat">单曲循环 (单集默认)</option>
+            <option value="seq">顺序播放</option>
+            <option value="shuffle">随机播放</option>
+          </select>
+          <button class="primary" data-cmd="xiaoyuzhou-smart" data-args-from="xyzSmart">播放</button>
+        </div>
+        <hr class="divider">
+        <div class="lab">搜索点播 (免登录搜索播客与单集，自动展开播客单集列表并跳过付费单集)</div>
+        <div class="grid2">
+          <input type="text" id="xyzq" placeholder="播客名称 / 单集标题 / 主播 / 关键词…" style="width:100%">
+          <button id="xyzSearch">搜索</button>
+        </div>
+        <pre class="out" id="xyzResult" style="display:none"></pre>
+        <div class="row" id="xyzPlayRow" style="display:none">
+          <input type="number" id="xyzIdx" placeholder="序号" min="1" style="width:80px">
+          <select id="xyzPlayOrder"><option value="loop">循环</option><option value="repeat">单曲</option><option value="seq">顺序</option><option value="shuffle">随机</option></select>
+          <button class="primary" id="xyzPlay">播放该项</button>
+        </div>
+      </div>
+
     </div>
   </div>
 </div>
@@ -440,17 +470,18 @@ const SC_CTX_PRETTY = { "likes:": "Likes @", "playlist:": "SC歌单 #", "track:"
 const BILI_CTX_PRETTY = { "video:": "B站视频 ", "fav:": "B站收藏夹 #", "season:": "B站合集 ", "search": "搜索点播" };
 const YT_CTX_PRETTY = { "video:": "YouTube 视频 #", "playlist:": "YouTube 歌单 #", "search": "搜索点播" };
 const BC_CTX_PRETTY = { "album:": "Bandcamp 专辑 #", "track:": "Bandcamp 单曲 #", "artist:": "Bandcamp 艺人 #", "search": "搜索点播" };
+const XYZ_CTX_PRETTY = { "podcast:": "小宇宙播客 #", "episode:": "小宇宙单集 #", "search:": "小宇宙搜索点播 #", "search": "搜索点播" };
 const ORDER_PRETTY = { repeat: "🔂 单曲", loop: "🔁 循环", seq: "▶ 顺序", shuffle: "🔀 随机" };
 async function refreshStatus() {
   try {
     const s = await api("/admin/api/status");
     const src = s.source;
     if (src) {
-      const name = { spotify: "Spotify", file: "本地文件", folder: "文件夹", netease: "网易云", soundcloud: "SoundCloud", bilibili: "哔哩哔哩", youtube: "YouTube", bandcamp: "Bandcamp" }[src.name] || src.name;
-      const ctxMap = src.name === "soundcloud" ? SC_CTX_PRETTY : (src.name === "bilibili" ? BILI_CTX_PRETTY : (src.name === "youtube" ? YT_CTX_PRETTY : (src.name === "bandcamp" ? BC_CTX_PRETTY : CTX_PRETTY)));
+      const name = { spotify: "Spotify", file: "本地文件", folder: "文件夹", netease: "网易云", soundcloud: "SoundCloud", bilibili: "哔哩哔哩", youtube: "YouTube", bandcamp: "Bandcamp", xiaoyuzhou: "小宇宙" }[src.name] || src.name;
+      const ctxMap = src.name === "soundcloud" ? SC_CTX_PRETTY : (src.name === "bilibili" ? BILI_CTX_PRETTY : (src.name === "youtube" ? YT_CTX_PRETTY : (src.name === "bandcamp" ? BC_CTX_PRETTY : (src.name === "xiaoyuzhou" ? XYZ_CTX_PRETTY : CTX_PRETTY))));
       let ctx = src.dir || "";
       for (const [k, v] of Object.entries(ctxMap)) if (ctx.startsWith(k)) { ctx = v + ctx.slice(k.length); break; }
-      const isPlaylistSrc = ["netease", "soundcloud", "bilibili", "youtube", "bandcamp", "spotify"].includes(src.name);
+      const isPlaylistSrc = ["netease", "soundcloud", "bilibili", "youtube", "bandcamp", "xiaoyuzhou", "spotify"].includes(src.name);
       $("#stSource").innerHTML = `音源: <b>${name}</b>` + (src.dir && isPlaylistSrc ? ` — ${ctx}` : "");
       let track = "—";
       if (isPlaylistSrc && src.file) track = src.file.split(" ").slice(1).join(" ") || src.file.split(" ")[0];
@@ -461,7 +492,7 @@ async function refreshStatus() {
       const ago = s._now ? Math.max(0, Math.floor(s._now - src.ts)) : "?";
       $("#stMeta").textContent = `更新于 ${ago}s 前`;
       // 当前音源子模块高亮 ("当前" 徽章 + 品牌色边框)
-      const srcMap = { spotify: "srcSpotify", folder: "srcMedia", file: "srcMedia", netease: "srcNetease", soundcloud: "srcSoundcloud", bilibili: "srcBilibili", youtube: "srcYoutube", bandcamp: "srcBandcamp" };
+      const srcMap = { spotify: "srcSpotify", folder: "srcMedia", file: "srcMedia", netease: "srcNetease", soundcloud: "srcSoundcloud", bilibili: "srcBilibili", youtube: "srcYoutube", bandcamp: "srcBandcamp", xiaoyuzhou: "srcXiaoyuzhou" };
       document.querySelectorAll(".src").forEach((el) => el.classList.remove("active"));
       const box = srcMap[src.name];
       if (box) document.getElementById(box).classList.add("active");
@@ -654,6 +685,11 @@ document.querySelectorAll("button[data-cmd]").forEach((b) => {
       if (!u) return toast("请输入 Bandcamp 链接", true);
       toast("正在智能解析并切换…");
       cmd(c, [u, $("#bcSmartOrder").value]);
+    } else if (c === "xiaoyuzhou-smart") {
+      const u = $("#xyzSmartUrl").value.trim();
+      if (!u) return toast("请输入小宇宙链接、ID、分享文案或播客名称", true);
+      toast("正在智能解析并切换…");
+      cmd(c, [u, $("#xyzSmartOrder").value]);
     } else if (c === "forward") {
       toast("正在快进 30 秒…");
       cmd(c, b.dataset.args ? JSON.parse(b.dataset.args) : [30]);
@@ -839,6 +875,27 @@ $("#bcPlay").addEventListener("click", () => {
   if (!/^\d+$/.test(n) || +n < 1) return toast("序号要正整数", true);
   cmd("bandcamp-play", [String(+n - 1), $("#bcPlayOrder").value]);
 });
+
+// ---------- 小宇宙 搜索 ----------
+$("#xyzSearch").addEventListener("click", async () => {
+  const q = $("#xyzq").value.trim();
+  if (!q) return;
+  $("#xyzResult").style.display = "block";
+  $("#xyzResult").textContent = "搜索中…";
+  try {
+    const r = await api("/admin/api/xiaoyuzhou-search", { q });
+    $("#xyzResult").textContent = r.output;
+    $("#xyzPlayRow").style.display = "flex";
+  } catch (e) { $("#xyzResult").textContent = "失败: " + e.message; }
+});
+$("#xyzPlay").addEventListener("click", () => {
+  const n = $("#xyzIdx").value.trim();
+  if (!/^\d+$/.test(n) || +n < 1) return toast("序号要正整数", true);
+  cmd("xiaoyuzhou-play", [String(+n - 1), $("#xyzPlayOrder").value]);
+});
+$("#xyzq").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#xyzSearch").click(); });
+$("#xyzIdx").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#xyzPlay").click(); });
+$("#xyzSmartUrl").addEventListener("keydown", (e) => { if (e.key === "Enter") document.querySelector("button[data-cmd='xiaoyuzhou-smart']").click(); });
 
 // ---------- SoundCloud 音源健康 ----------
 async function refreshSc() {

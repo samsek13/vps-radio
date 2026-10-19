@@ -2,11 +2,11 @@
 
 基于 Linux VPS 构建的高性能个人网络流媒体广播电台。任何设备只需打开网页即可实时收听，无需安装任何客户端或插件。
 
-电台支持 **Spotify Connect、网易云音乐、B站、YouTube、SoundCloud、Bandcamp、本地音频文件及媒体库** 等 8 大音源随时热切换，采用**常驻总线架构**，在换源或切歌时听众端**不断流、不掉线**。
+电台支持 **Spotify Connect、网易云音乐、B站、YouTube、SoundCloud、Bandcamp、小宇宙播客、本地音频文件及媒体库** 等 9 大音源随时热切换，采用**常驻总线架构**，在换源或切歌时听众端**不断流、不掉线**。
 
 ```
                    ┌──────────┐
-                   │ 八大音源 │ (热切换, 同一时刻一个)
+                   │ 九大音源 │ (热切换, 同一时刻一个)
                    └────┬─────┘
                         │ PCM (s16le 44.1kHz)
                         ▼
@@ -41,6 +41,7 @@
   - ⚡ **Bilibili (B站)**: 纯游客 0 账号免登录（WBI 动态签名缓存）；支持单视频、分 P、公开收藏夹、UP 主合集/系列、关键词搜索；超长音频（>2h）后台自动断点接力续播。
   - ▶️ **YouTube**: 单视频、歌单、Shorts 短视频、关键词搜索；DASH Opus 160k 纯音频直接拉流；支持联动本地 Cloudflare WARP SOCKS5 代理出口，免疫机房 IP 人机拦截与 403 阻断；支持 >2h 自动换 Token 断点续播。
   - 🎸 **Bandcamp**: 单曲、专辑、艺人全库、关键词搜索；纯匿名 0 账号免登录；128kbps 原生 MP3 直推与多作品并发解析。
+  - 🪐 **小宇宙播客 (Xiaoyuzhou FM)**: 单集点播、播客频道全集循环、关键词搜索（播客/单集混合搜索并支持展开频道最新单集）；纯匿名 0 账号免登录；原生 m4a/mp3 CDN 直链拉流与付费单集自动过滤。
   - ☁️ **SoundCloud**: 匿名 `client_id` 双 Surface 抓取与自愈刷新；支持用户 Likes 循环、歌单、关键词搜索。
   - 📁 **本地媒体库 (Folder)**: 本地目录音频全库随机（shuffle）或顺序（seq）播放，每轮播完重扫新曲。
   - 💿 **单个音频 (File)**: 指定单个音频无限循环，支持带起始时点（如 `radioctl file xxx.mp3 01:30`）。
@@ -196,14 +197,22 @@ radioctl bandcamp search "toe"                             # 关键词搜索
 radioctl bandcamp play 1
 ```
 
-#### 6. SoundCloud
+#### 6. 小宇宙播客 (Xiaoyuzhou FM)
+```bash
+radioctl xiaoyuzhou "https://www.xiaoyuzhoufm.com/episode/xxx"  # 单集点播 (支持链接、ID、分享文案或播客名)
+radioctl xiaoyuzhou "https://www.xiaoyuzhoufm.com/podcast/xxx"  # 播客频道全集循环
+radioctl xiaoyuzhou search "故事FM"                             # 搜索播客或单集
+radioctl xiaoyuzhou play 1                                      # 播放搜索结果
+```
+
+#### 7. SoundCloud
 ```bash
 radioctl soundcloud user likes:username   # 播放指定用户的 Likes 收藏列表
 radioctl soundcloud search "techno live"  # 搜索单曲
 radioctl soundcloud play 1
 ```
 
-#### 7. 本地音频与媒体库
+#### 8. 本地音频与媒体库
 ```bash
 radioctl ls                               # 列出服务器媒体库 (/var/lib/radiod/media)
 radioctl folder                           # 媒体库整库随机洗牌播放

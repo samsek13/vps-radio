@@ -1,0 +1,821 @@
+#!/usr/bin/env python3
+"""
+xiaoyuzhou-helper — VPS Radio 小宇宙播客 (xiaoyuzhoufm.com) 音源辅助工具
+实现:
+  - 智能 URL/ID/分享文案解析 (单集 episode / 播客频道 podcast / 短链 xyzfm.link / 24位Hex ID)
+  - 通过小宇宙 SSR __NEXT_DATA__ 提取公开 AAC/M4A/MP3 音频直链与节目单集列表 (0 账号免登录)
+  - 自动识别并过滤付费专享/试听受限单集 (isPrivateMedia / payType != FREE / 试听占位符)
+  - 关键词搜索 (整合中文播客榜 xyzrank 播客+单集双路检索与 DuckDuckGo 兜底) 与缓存 (/run/radiod/xiaoyuzhou_search.cache, 0666)
+  - 直链元数据缓存 (/tmp/xiaoyuzhou_meta_cache.json) 加速拉流、快进跳转 (-ss) 与封面展示
+  - ffmpeg 直推 s16le 44100Hz 双声道 PCM 进入 /run/radiod/audio.fifo (内置 >2h 超长播客断点接力守护)
+  - 退出码语义: 0 成功 / 22 单集不可播(付费专享或不存在) / 23 网络/解析错误 / 24 参数错误
+"""
+import os
+import sys
+import re
+import json
+import time
+import signal
+import gzip
+import html as html_mod
+import subprocess
+import urllib.parse
+import urllib.request
+import urllib.error
+from concurrent.futures import ThreadPoolExecutor
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+AUDIO_FIFO = "/run/radiod/audio.fifo"
+SEARCH_CACHE = "/run/radiod/xiaoyuzhou_search.cache"
+META_CACHE = (
+    "/run/radiod/xiaoyuzhou_meta_cache.json"
+    if os.path.isdir("/run/radiod")
+    else "/tmp/xiaoyuzhou_meta_cache.json"
+)
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+HTTP_TIMEOUT = 12
+PAID_PLACEHOLDER_HASH = "FiOrBdbOS-STpCiLoCfcqTw-x5sp"
+
+
+def log(msg: str):
+    sys.stderr.write(f"xiaoyuzhou-helper: {msg}\n")
+    sys.stderr.flush()
+
+
+def die(msg: str, code: int = 23):
+    log(f"错误: {msg}")
+    sys.exit(code)
+
+
+def clean_title(s: str, default: str = "") -> str:
+    """清洗标题中的 HTML 实体、标签、竖线、换行符，保护状态文件与面板显示。"""
+    if not s or s == "None":
+        return default
+    s = html_mod.unescape(str(s))
+    s = re.sub(r"<[^>]+>", "", s)
+    s = s.replace("|", "／").replace("\r", " ").replace("\n", " ")
+    res = re.sub(r"\s+", " ", s).strip()
+    return res if res else default
+
+
+def http_get(url: str, headers: dict | None = None, timeout: int = HTTP_TIMEOUT) -> tuple[str, str]:
+    """发起 HTTP GET 请求，自动处理 gzip，返回 (body_text, final_url)。"""
+    hdrs = {
+        "User-Agent": DEFAULT_UA,
+        "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        final_url = resp.geturl()
+        raw = resp.read()
+        if raw[:2] == b"\x1f\x8b":
+            raw = gzip.decompress(raw)
+        return raw.decode("utf-8", errors="replace"), final_url
+
+
+def load_meta_cache() -> dict:
+    try:
+        if os.path.isfile(META_CACHE):
+            with open(META_CACHE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_meta_cache(entries: dict):
+    """缓存单集元数据 {eid: {url, title, duration, cover, ts}}，加速后续 stream 与 cover 查询。"""
+    if not entries:
+        return
+    try:
+        cache = load_meta_cache()
+        now = int(time.time())
+        # 清理超过 12 小时的旧条目，控制体积
+        cache = {
+            k: v for k, v in cache.items()
+            if isinstance(v, dict) and now - v.get("ts", 0) < 43200
+        }
+        for k, v in entries.items():
+            v["ts"] = now
+            cache[k] = v
+        with open(META_CACHE, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+        try:
+            os.chmod(META_CACHE, 0o666)
+        except OSError:
+            pass
+    except Exception:
+        pass
+
+
+def parse_xiaoyuzhou_input(raw: str, prefer_kind: str = "") -> tuple[str, str]:
+    """
+    智能解析用户输入 (单集链接 / 播客链接 / 手机分享文案 / xyzfm.link 短链 / 24位Hex ID)。
+    返回: (kind, id_val)
+      kind: 'episode' | 'podcast'
+      id_val: 24位小写十六进制 ID
+    """
+    text = raw.strip().strip("'\"")
+    if not text:
+        die("输入为空", 24)
+
+    # 1. 支持 search-cache 内部前缀格式 episode:<eid> 或 podcast:<pid>
+    m_pref = re.fullmatch(r"(episode|podcast):([0-9a-fA-F]{24})", text)
+    if m_pref:
+        return m_pref.group(1).lower(), m_pref.group(2).lower()
+
+    # 2. 直接从文本或 URL 中匹配 xiaoyuzhoufm.com/(episode|podcast)/<24-hex>
+    m_xyz = re.search(r"xiaoyuzhoufm\.com/(episode|podcast)/([0-9a-fA-F]{24})", text)
+    if m_xyz:
+        return m_xyz.group(1).lower(), m_xyz.group(2).lower()
+
+    # 3. 提取任意 http(s) 链接 (如 xyzfm.link 短链等) 并跟踪重定向或扫描页面内容
+    m_url = re.search(r"https?://[^\s)）'\"<>]+", text)
+    if m_url:
+        u = m_url.group(0)
+        try:
+            body, final_url = http_get(u, timeout=10)
+            m_f = re.search(r"xiaoyuzhoufm\.com/(episode|podcast)/([0-9a-fA-F]{24})", final_url)
+            if m_f:
+                return m_f.group(1).lower(), m_f.group(2).lower()
+            m_b = re.search(r"xiaoyuzhoufm\.com/(episode|podcast)/([0-9a-fA-F]{24})", body)
+            if m_b:
+                return m_b.group(1).lower(), m_b.group(2).lower()
+        except Exception as e:
+            die(f"无法解析小宇宙短链或链接 ({u}): {e}", 23)
+        die(f"未能从链接中识别出小宇宙单集或播客 ID: {u}", 24)
+
+    # 4. 纯 24 位十六进制 ID
+    m_hex = re.search(r"\b([0-9a-fA-F]{24})\b", text)
+    if m_hex:
+        hex_id = m_hex.group(1).lower()
+        if prefer_kind in ("episode", "podcast"):
+            return prefer_kind, hex_id
+        # 自动探测该 24 位 ID 是单集还是播客
+        try:
+            body, _ = http_get(f"https://www.xiaoyuzhoufm.com/episode/{hex_id}", timeout=8)
+            if f'"eid":"{hex_id}"' in body or '"episode":{' in body:
+                return "episode", hex_id
+        except Exception:
+            pass
+        try:
+            body, _ = http_get(f"https://www.xiaoyuzhoufm.com/podcast/{hex_id}", timeout=8)
+            if f'"pid":"{hex_id}"' in body or '"podcast":{' in body:
+                return "podcast", hex_id
+        except Exception:
+            pass
+        return "episode", hex_id
+
+    # 5. 纯关键词智能匹配: 自动检索最佳匹配播客或单集
+    results = search_combined(text)
+    if results:
+        if prefer_kind in ("episode", "podcast"):
+            for r in results:
+                if r["key"].startswith(prefer_kind + ":"):
+                    k, v = r["key"].split(":", 1)
+                    return k, v
+        k, v = results[0]["key"].split(":", 1)
+        return k, v
+
+    die(f"无法识别的小宇宙输入或未找到匹配节目: {raw[:80]}", 24)
+
+
+def extract_next_data(html_text: str) -> dict:
+    """从页面 HTML 中提取 __NEXT_DATA__ JSON。"""
+    m = re.search(
+        r'<script\s+id="__NEXT_DATA__"\s+type="application/json"[^>]*>(.*?)</script>',
+        html_text,
+        re.DOTALL,
+    )
+    if not m:
+        return {}
+    try:
+        return json.loads(m.group(1))
+    except Exception:
+        return {}
+
+
+def parse_episode_obj(ep: dict, fallback_podcast_title: str = "") -> dict | None:
+    """
+    校验并提取单集对象信息。
+    若单集为付费专享且无公开完整音频流，返回 None。
+    """
+    if not isinstance(ep, dict):
+        return None
+    eid = (ep.get("eid") or "").strip()
+    if not eid:
+        return None
+
+    is_private = bool(ep.get("isPrivateMedia"))
+    pay_type = ep.get("payType") or "FREE"
+    media = ep.get("media") if isinstance(ep.get("media"), dict) else {}
+    source = media.get("source") if isinstance(media.get("source"), dict) else {}
+    enclosure = ep.get("enclosure") if isinstance(ep.get("enclosure"), dict) else {}
+
+    audio_url = (source.get("url") or enclosure.get("url") or "").strip()
+
+    # 过滤付费专享或 10KB 试听占位音频
+    if is_private or pay_type != "FREE" or source.get("mode") == "PRIVATE":
+        return None
+    if not audio_url or PAID_PLACEHOLDER_HASH in audio_url:
+        return None
+
+    ep_title = clean_title(ep.get("title"), default="未知单集")
+    pod_obj = ep.get("podcast") if isinstance(ep.get("podcast"), dict) else {}
+    pod_title = clean_title(pod_obj.get("title") or fallback_podcast_title, default="小宇宙")
+
+    display_title = f"{pod_title} - {ep_title}" if pod_title and pod_title not in ep_title else ep_title
+    duration = 0
+    try:
+        duration = int(ep.get("duration") or 0)
+    except (ValueError, TypeError):
+        duration = 0
+
+    img_obj = ep.get("image") if isinstance(ep.get("image"), dict) else {}
+    pod_img = pod_obj.get("image") if isinstance(pod_obj.get("image"), dict) else {}
+    cover = img_obj.get("picUrl") or pod_img.get("picUrl") or ""
+
+    return {
+        "eid": eid,
+        "url": audio_url,
+        "title": display_title,
+        "duration": duration,
+        "cover": cover,
+    }
+
+
+def fetch_episode_info(eid: str) -> dict:
+    """拉取单集详情页并提取音频流与元数据。"""
+    url = f"https://www.xiaoyuzhoufm.com/episode/{eid}"
+    try:
+        html_text, _ = http_get(url)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            die(f"小宇宙单集不存在 (404): {eid}", 22)
+        die(f"请求单集页面失败 ({e.code}): {eid}", 23)
+    except Exception as e:
+        die(f"网络请求失败: {e}", 23)
+
+    data = extract_next_data(html_text)
+    ep = data.get("props", {}).get("pageProps", {}).get("episode")
+    if not ep or not isinstance(ep, dict):
+        # 兜底尝试 og:audio 与 og:title
+        m_audio = re.search(r'<meta\s+property="og:audio"\s+content="([^"]+)"', html_text)
+        m_title = re.search(r'<meta\s+property="og:title"\s+content="([^"]+)"', html_text)
+        if m_audio and m_audio.group(1) and PAID_PLACEHOLDER_HASH not in m_audio.group(1):
+            t = clean_title(m_title.group(1) if m_title else eid, default=eid)
+            info = {"eid": eid, "url": m_audio.group(1).strip(), "title": t, "duration": 0, "cover": ""}
+            save_meta_cache({eid: info})
+            return info
+        die(f"无法解析单集页面数据 (可能已下架): {eid}", 22)
+
+    info = parse_episode_obj(ep)
+    if not info:
+        ep_name = clean_title(ep.get("title"), default=eid)
+        die(f"单集 '{ep_name}' 为付费专享或无公开完整音频流", 22)
+
+    save_meta_cache({eid: info})
+    return info
+
+
+def fetch_podcast_episodes(pid: str) -> tuple[str, list[dict]]:
+    """拉取播客主页并提取可播放单集列表 (默认按网页最新列表返回)。"""
+    url = f"https://www.xiaoyuzhoufm.com/podcast/{pid}"
+    try:
+        html_text, _ = http_get(url)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            die(f"小宇宙播客不存在 (404): {pid}", 22)
+        die(f"请求播客页面失败 ({e.code}): {pid}", 23)
+    except Exception as e:
+        die(f"网络请求失败: {e}", 23)
+
+    data = extract_next_data(html_text)
+    pod = data.get("props", {}).get("pageProps", {}).get("podcast")
+    if not pod or not isinstance(pod, dict):
+        die(f"无法解析播客主页数据: {pid}", 22)
+
+    pod_title = clean_title(pod.get("title"), default="小宇宙播客")
+    pod_img = (pod.get("image") or {}).get("picUrl") if isinstance(pod.get("image"), dict) else ""
+    raw_eps = pod.get("episodes") or []
+    if not raw_eps:
+        die(f"播客 '{pod_title}' 暂无公开单集", 22)
+
+    valid_eps = []
+    cache_batch = {}
+    for ep in raw_eps:
+        info = parse_episode_obj(ep, fallback_podcast_title=pod_title)
+        if info:
+            if not info.get("cover") and pod_img:
+                info["cover"] = pod_img
+            valid_eps.append(info)
+            cache_batch[info["eid"]] = info
+
+    if not valid_eps:
+        die(f"播客 '{pod_title}' 中未找到免费可播单集 (可能为全付费播客)", 22)
+
+    save_meta_cache(cache_batch)
+    return pod_title, valid_eps
+
+
+# ── CLI 子命令实现 ─────────────────────────────────────────────────────────
+
+def cmd_resolve(args: list[str]):
+    """智能解析输入类型与 ID，输出 JSON。"""
+    if not args:
+        die("用法: xiaoyuzhou-helper resolve <链接/ID/分享文案>", 24)
+    raw = " ".join(args).strip()
+    kind, item_id = parse_xiaoyuzhou_input(raw)
+    url = f"https://www.xiaoyuzhoufm.com/{kind}/{item_id}"
+    print(json.dumps({"type": kind, "id": item_id, "url": url, "raw": raw}, ensure_ascii=False))
+
+
+def cmd_resolve_url(args: list[str]):
+    """静默测试与诊断专用：解析单集音频 CDN 直链并打印。"""
+    if not args:
+        die("用法: xiaoyuzhou-helper resolve-url <单集链接/ID>", 24)
+    raw = " ".join(args).strip()
+    kind, item_id = parse_xiaoyuzhou_input(raw, prefer_kind="episode")
+    if kind == "podcast":
+        _, eps = fetch_podcast_episodes(item_id)
+        print(eps[0]["url"])
+        return
+    info = fetch_episode_info(item_id)
+    print(info["url"])
+
+
+def cmd_cover(args: list[str]):
+    """获取单集封面图 URL (优先读缓存)。"""
+    if not args:
+        sys.exit(24)
+    raw = args[0].strip()
+    _, item_id = parse_xiaoyuzhou_input(raw, prefer_kind="episode")
+    cache = load_meta_cache()
+    if item_id in cache and cache[item_id].get("cover"):
+        print(cache[item_id]["cover"])
+        return
+    info = fetch_episode_info(item_id)
+    if info.get("cover"):
+        print(info["cover"])
+
+
+def cmd_list_episode(args: list[str]):
+    """输出单集信息: '<eid> <播客名 - 单集标题>'"""
+    if not args:
+        die("用法: xiaoyuzhou-helper list episode <单集链接/ID/文案>", 24)
+    raw = " ".join(args).strip()
+    _, eid = parse_xiaoyuzhou_input(raw, prefer_kind="episode")
+    info = fetch_episode_info(eid)
+    print(f"{info['eid']} {info['title']}")
+
+
+def cmd_list_podcast(args: list[str]):
+    """批量输出播客单集列表: 每行 '<eid> <播客名 - 单集标题>'"""
+    if not args:
+        die("用法: xiaoyuzhou-helper list podcast <播客链接/ID/文案>", 24)
+    raw = " ".join(args).strip()
+    kind, item_id = parse_xiaoyuzhou_input(raw, prefer_kind="podcast")
+    if kind == "episode":
+        # 若用户在播客栏误贴了单集链接，自动获取该单集所属的播客 ID 并展开该播客
+        url = f"https://www.xiaoyuzhoufm.com/episode/{item_id}"
+        try:
+            html_text, _ = http_get(url)
+            data = extract_next_data(html_text)
+            ep = data.get("props", {}).get("pageProps", {}).get("episode") or {}
+            pid = ep.get("pid") or (ep.get("podcast") or {}).get("pid")
+            if pid:
+                item_id = pid
+            else:
+                return cmd_list_episode([item_id])
+        except Exception:
+            return cmd_list_episode([item_id])
+
+    _, eps = fetch_podcast_episodes(item_id)
+    for ep in eps:
+        print(f"{ep['eid']} {ep['title']}")
+
+
+def search_combined(query: str) -> list[dict]:
+    """并发整合 xyzrank (中文播客榜) 播客+单集检索、DuckDuckGo 全站检索，以及匹配播客的最新单集补全。"""
+    q_enc = urllib.parse.quote(query)
+    endpoints = [
+        ("podcast", f"https://xyzrank.com/api/podcasts?offset=0&limit=8&q={q_enc}"),
+        ("episode", f"https://xyzrank.com/api/episodes?offset=0&limit=15&q={q_enc}"),
+        ("new_episode", f"https://xyzrank.com/api/new-episodes?offset=0&limit=10&q={q_enc}"),
+    ]
+
+    def fetch_ep(item):
+        kind, u = item
+        try:
+            body, _ = http_get(u, headers={"Accept": "application/json"}, timeout=8)
+            return kind, json.loads(body).get("items") or []
+        except Exception:
+            return kind, []
+
+    raw_map = {}
+    ddg_items = []
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        f_ddg = ex.submit(search_ddg_fallback, query)
+        for k, items in ex.map(fetch_ep, endpoints):
+            raw_map[k] = items
+        try:
+            ddg_items = f_ddg.result(timeout=9)
+        except Exception:
+            ddg_items = []
+
+    results = []
+    seen = set()
+    matched_pids = []
+
+    # 1. 整理播客频道结果
+    for p in raw_map.get("podcast", []):
+        if not isinstance(p, dict):
+            continue
+        xyz_url = ""
+        for l in p.get("links") or []:
+            if isinstance(l, dict) and l.get("name") == "xyz":
+                xyz_url = l.get("url") or ""
+                break
+        m = re.search(r"xiaoyuzhoufm\.com/podcast/([0-9a-fA-F]{24})", xyz_url)
+        if not m:
+            continue
+        pid = m.group(1).lower()
+        key = f"podcast:{pid}"
+        if key in seen:
+            continue
+        seen.add(key)
+        matched_pids.append(pid)
+        name = clean_title(p.get("name"), default="未知播客")
+        author = clean_title(p.get("authorsText"), default="")
+        count = p.get("trackCount") or 0
+        meta = f" — {author}" if author and author != name else ""
+        if count:
+            meta += f" (共 {count} 期)"
+        results.append({
+            "key": key,
+            "type_label": "播客",
+            "display": f"{name}{meta}",
+        })
+
+    # 2. 整理单集结果 (xyzrank 热门单集 + 最新单集)
+    ep_count = 0
+    for ep_list_key in ("episode", "new_episode"):
+        for e in raw_map.get(ep_list_key, []):
+            if not isinstance(e, dict):
+                continue
+            link = e.get("link") or ""
+            m = re.search(r"xiaoyuzhoufm\.com/episode/([0-9a-fA-F]{24})", link)
+            if not m:
+                continue
+            eid = m.group(1).lower()
+            key = f"episode:{eid}"
+            if key in seen:
+                continue
+            seen.add(key)
+            ep_count += 1
+            title = clean_title(e.get("title"), default="未知单集")
+            pod_name = clean_title(e.get("podcastName"), default="小宇宙")
+            dur = e.get("duration")
+            dur_str = f" ({dur}min)" if dur else ""
+            results.append({
+                "key": key,
+                "type_label": "单集",
+                "display": f"{title} — {pod_name}{dur_str}",
+            })
+
+    # 3. 合并 DuckDuckGo 全站搜索结果 (补齐历史单集或长尾播客)
+    for item in ddg_items:
+        k = item["key"]
+        if k in seen:
+            continue
+        seen.add(k)
+        if k.startswith("podcast:"):
+            matched_pids.append(k.split(":", 1)[1])
+        else:
+            ep_count += 1
+        results.append(item)
+
+    # 4. 若搜到了播客频道但单集结果较少 (<5)，自动拉取首个匹配播客的最新单集补齐列表
+    if matched_pids and ep_count < 5:
+        try:
+            _, pod_eps = fetch_podcast_episodes(matched_pids[0])
+            for ep in pod_eps[:10]:
+                key = f"episode:{ep['eid']}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                dur_min = ep.get("duration", 0) // 60
+                dur_str = f" ({dur_min}min)" if dur_min > 0 else ""
+                results.append({
+                    "key": key,
+                    "type_label": "单集",
+                    "display": f"{ep['title']}{dur_str}",
+                })
+        except Exception:
+            pass
+
+    return results[:25]
+
+
+def search_ddg_fallback(query: str) -> list[dict]:
+    """使用 DuckDuckGo HTML 搜索全站小宇宙单集与播客。"""
+    url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(f"site:xiaoyuzhoufm.com {query}")
+    try:
+        html_text, _ = http_get(url, timeout=8)
+    except Exception:
+        return []
+
+    results = []
+    seen = set()
+    for m in re.finditer(r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>(.*?)</a>', html_text, re.DOTALL):
+        href = urllib.parse.unquote(m.group(1))
+        raw_title = re.sub(r"<[^>]+>", "", m.group(2)).strip()
+        raw_title = re.sub(r"\s*\|\s*小宇宙.*$", "", raw_title)
+        title = clean_title(raw_title, default="小宇宙节目")
+        m_xyz = re.search(r"xiaoyuzhoufm\.com/(podcast|episode)/([0-9a-fA-F]{24})", href)
+        if not m_xyz:
+            continue
+        kind, item_id = m_xyz.group(1).lower(), m_xyz.group(2).lower()
+        key = f"{kind}:{item_id}"
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append({
+            "key": key,
+            "type_label": "播客" if kind == "podcast" else "单集",
+            "display": title,
+        })
+        if len(results) >= 20:
+            break
+    return results
+
+
+def cmd_search(args: list[str]):
+    """关键词搜索，输出编号列表并写入 /run/radiod/xiaoyuzhou_search.cache (0666)。"""
+    if not args:
+        die("用法: xiaoyuzhou-helper search <关键词...>", 24)
+    query = " ".join(args).strip()
+
+    results = search_combined(query)
+    if not results:
+        die(f"未找到关于 '{query}' 的小宇宙播客或单集", 22)
+
+    cache_lines = []
+    print(f"小宇宙搜索结果 (共 {len(results)} 条):")
+    for idx, r in enumerate(results, 1):
+        t_label = r["type_label"]
+        disp = r["display"]
+        print(f"{idx:3d}. [{t_label}] {disp}")
+        cache_lines.append(f"{r['key']} [{t_label}] {disp}\n")
+
+    try:
+        os.makedirs(os.path.dirname(SEARCH_CACHE), exist_ok=True)
+        with open(SEARCH_CACHE, "w", encoding="utf-8") as f:
+            f.writelines(cache_lines)
+        try:
+            os.chmod(SEARCH_CACHE, 0o666)
+        except OSError:
+            pass
+        print("播放: radioctl xiaoyuzhou play <序号> (从 1 起)")
+    except Exception as e:
+        log(f"警告: 搜索缓存写入失败: {e}")
+
+
+def cmd_list_search_cache(args: list[str]):
+    """输出搜索缓存内容，或展开指定序号项 (0基下标)。"""
+    if not os.path.isfile(SEARCH_CACHE):
+        die("搜索缓存不存在, 请先执行 radioctl xiaoyuzhou search <关键词>", 24)
+
+    try:
+        with open(SEARCH_CACHE, "r", encoding="utf-8") as f:
+            lines = [l.strip() for l in f.readlines() if l.strip()]
+    except Exception as e:
+        die(f"读取搜索缓存失败: {e}", 23)
+
+    if not lines:
+        die("搜索缓存为空", 24)
+
+    if args:
+        try:
+            idx = int(args[0])
+            if idx < 0 or idx >= len(lines):
+                die(f"下标超范围 (0..{len(lines)-1})", 24)
+            line = lines[idx]
+            target_key = line.split(" ", 1)[0]
+            kind, item_id = parse_xiaoyuzhou_input(target_key)
+            if kind == "podcast":
+                cmd_list_podcast([item_id])
+            else:
+                cmd_list_episode([item_id])
+            return
+        except ValueError:
+            pass
+
+    for l in lines:
+        print(l)
+
+
+def parse_ss_seconds(ss: str) -> int:
+    """将 HH:MM:SS / MM:SS / 纯秒数 解析为整数秒。"""
+    if not ss:
+        return 0
+    parts = ss.strip().split(":")
+    try:
+        if len(parts) == 1:
+            return int(float(parts[0]))
+        elif len(parts) == 2:
+            return int(parts[0]) * 60 + int(float(parts[1]))
+        elif len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(float(parts[2]))
+    except ValueError:
+        pass
+    return 0
+
+
+def cmd_stream(args: list[str]):
+    """解析小宇宙单集音频直链并通过 ffmpeg 转 s16le PCM 进入 FIFO。"""
+    if not args:
+        die("用法: xiaoyuzhou-helper stream <eid_or_url> [target_fifo] [start_time]", 24)
+    raw = args[0].strip().strip("'\"")
+    fifo = args[1].strip().strip("'\"") if len(args) > 1 else AUDIO_FIFO
+    ss = args[2].strip().strip("'\"") if len(args) > 2 else ""
+
+    _, eid = parse_xiaoyuzhou_input(raw, prefer_kind="episode")
+
+    # 优先读取本地直链缓存，实现秒级拉流与 0 延迟跳转 (-ss)
+    cache = load_meta_cache()
+    info = cache.get(eid)
+    if not info or not info.get("url"):
+        info = fetch_episode_info(eid)
+
+    stream_url = info["url"]
+    total_duration = int(info.get("duration") or 0)
+    track_desc = info.get("title") or eid
+    log(f"开始拉流: {track_desc} (eid={eid}, duration={total_duration}s)")
+
+    start_sec = parse_ss_seconds(ss)
+
+    # 常规时长 (<= 7000s) 直接运行 ffmpeg (带自动重连防网络抖动)
+    if 0 < total_duration <= 7000:
+        ffmpeg_cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "warning",
+            "-nostdin",
+            "-y",
+            "-rw_timeout", "15000000",
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+            "-user_agent", DEFAULT_UA,
+        ]
+        if ss:
+            ffmpeg_cmd.extend(["-ss", ss])
+        ffmpeg_cmd.extend([
+            "-i", stream_url,
+            "-vn",
+            "-map", "0:a:0",
+            "-ac", "2",
+            "-ar", "44100",
+            "-f", "s16le",
+            fifo,
+        ])
+
+        p_ff = subprocess.Popen(ffmpeg_cmd)
+
+        def handle_signal(sig, frame):
+            try:
+                p_ff.terminate()
+            except OSError:
+                pass
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, handle_signal)
+        signal.signal(signal.SIGINT, handle_signal)
+
+        ret = p_ff.wait()
+        sys.exit(ret)
+
+    # 超长播客 (>2h 或未知时长): 启动 Supervisor 断点接力守护，防止长连接意外中断导致跳集
+    current_offset = start_sec
+    while True:
+        ffmpeg_cmd = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel", "warning",
+            "-nostdin",
+            "-y",
+            "-rw_timeout", "15000000",
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_delay_max", "5",
+            "-user_agent", DEFAULT_UA,
+        ]
+        if current_offset > 0:
+            ffmpeg_cmd.extend(["-ss", str(current_offset)])
+        ffmpeg_cmd.extend([
+            "-i", stream_url,
+            "-vn",
+            "-map", "0:a:0",
+            "-ac", "2",
+            "-ar", "44100",
+            "-f", "s16le",
+            fifo,
+        ])
+
+        start_ts = time.time()
+        p_ff = subprocess.Popen(ffmpeg_cmd)
+
+        def handle_sup_signal(sig, frame):
+            try:
+                p_ff.terminate()
+            except OSError:
+                pass
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, handle_sup_signal)
+        signal.signal(signal.SIGINT, handle_sup_signal)
+
+        ret = p_ff.wait()
+        elapsed = time.time() - start_ts
+        current_offset += int(elapsed)
+
+        if (total_duration > 0 and current_offset >= total_duration - 5) or (total_duration == 0 and ret == 0):
+            sys.exit(0)
+
+        if elapsed < 3:
+            log(f"上游持续失败 (已播 {current_offset}s, 退出码 {ret}), 停止接力")
+            sys.exit(ret if ret != 0 else 22)
+
+        log(f"超长播客连接中断于 {current_offset}s/{total_duration}s，正在重新获取直链断点续播...")
+        try:
+            fresh = fetch_episode_info(eid)
+            stream_url = fresh["url"]
+            time.sleep(0.3)
+        except Exception as e:
+            log(f"续播刷新直链失败: {e}")
+            sys.exit(ret if ret != 0 else 22)
+
+
+def usage():
+    cat = """用法: xiaoyuzhou-helper <子命令>
+  resolve <链接/ID/文案>            智能解析类型 (episode / podcast) 与 24 位 ID
+  resolve-url <单集链接/ID>         解析并打印单集音频 CDN 直链 (静默诊断用)
+  cover <单集ID/链接>               获取单集封面图 URL
+  list episode <链接/ID/文案>       单集信息 → 1 行 "<eid> <播客 - 标题>"
+  list podcast <链接/ID/文案>       播客节目单集列表 → 每行 "<eid> <播客 - 标题>"
+  list search-cache [序号]          输出上一次搜索结果缓存或展开指定序号项 (0基)
+  search <关键词...>                搜索小宇宙播客与单集，显示编号列表并写缓存
+  stream <eid/链接> [fifo] [时点]   解析音频直链并推入 FIFO
+"""
+    sys.stderr.write(cat)
+    sys.exit(24)
+
+
+def main():
+    if len(sys.argv) < 2:
+        usage()
+    sub = sys.argv[1]
+    args = sys.argv[2:]
+
+    if sub == "resolve":
+        cmd_resolve(args)
+    elif sub == "resolve-url":
+        cmd_resolve_url(args)
+    elif sub == "cover":
+        cmd_cover(args)
+    elif sub == "list":
+        if not args:
+            die("用法: xiaoyuzhou-helper list episode|podcast|search-cache", 24)
+        item = args[0]
+        rest = args[1:]
+        if item == "episode":
+            cmd_list_episode(rest)
+        elif item == "podcast":
+            cmd_list_podcast(rest)
+        elif item in ("search-cache", "search"):
+            cmd_list_search_cache(rest)
+        else:
+            die(f"未知的 list 类型: {item}", 24)
+    elif sub == "search":
+        cmd_search(args)
+    elif sub == "stream":
+        cmd_stream(args)
+    else:
+        usage()
+
+
+if __name__ == "__main__":
+    main()

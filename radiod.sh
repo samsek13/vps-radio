@@ -48,6 +48,8 @@ YOUTUBE_HELPER="/usr/local/bin/youtube-helper"
 YT_SEARCH_CACHE="$RUN_DIR/youtube_search.cache"  # radioctl search 写 / list search-cache 读 (预建 666)
 BANDCAMP_HELPER="/usr/local/bin/bandcamp-helper"
 BC_SEARCH_CACHE="$RUN_DIR/bandcamp_search.cache"  # radioctl search 写 / list search-cache 读 (预建 666)
+XIAOYUZHOU_HELPER="/usr/local/bin/xiaoyuzhou-helper"
+XYZ_SEARCH_CACHE="$RUN_DIR/xiaoyuzhou_search.cache"  # radioctl search 写 / list search-cache 读 (预建 666)
 SPOTIFY_EVENT_HELPER="/usr/local/bin/spotify-event"
 SPOTIFY_HELPER="/usr/local/bin/spotify-helper"
 # netease 音源运行态复用 folder 的 PLAYLIST/PLAY_IDX/PLAY_ORDER:
@@ -62,6 +64,8 @@ BILI_CTX=""                            # 当前上下文种类 (video/fav/season
 YT_CTX=""                              # 当前上下文种类 (video/playlist/search)
 # bandcamp 同构: PLAYLIST 元素 = "<track_url> <标题>"; PLAY_DIR = track:<url> | album:<url> | artist:<url> | search:<idx>
 BC_CTX=""                              # 当前上下文种类 (track/album/artist/search)
+# xiaoyuzhou 同构: PLAYLIST 元素 = "<eid> <标题>"; PLAY_DIR = episode:<eid> | podcast:<pid> | search:<idx>
+XYZ_CTX=""                             # 当前上下文种类 (episode/podcast/search)
 
 log() { LOG_LAST="$*"; echo "radiod: $*"; }
 
@@ -145,6 +149,8 @@ if mkdir -p "$RUN_DIR" 2>/dev/null && { rm -f "$CMD_FIFO"; mkfifo "$CMD_FIFO"; }
     touch "$BILI_SEARCH_CACHE" 2>/dev/null && chmod 666 "$BILI_SEARCH_CACHE" 2>/dev/null || true
     touch "$YT_SEARCH_CACHE" 2>/dev/null && chmod 666 "$YT_SEARCH_CACHE" 2>/dev/null || true
     touch "$BC_SEARCH_CACHE" 2>/dev/null && chmod 666 "$BC_SEARCH_CACHE" 2>/dev/null || true
+    touch "$XYZ_SEARCH_CACHE" 2>/dev/null && chmod 666 "$XYZ_SEARCH_CACHE" 2>/dev/null || true
+    touch "$RUN_DIR/xiaoyuzhou_meta_cache.json" 2>/dev/null && chmod 666 "$RUN_DIR/xiaoyuzhou_meta_cache.json" 2>/dev/null || true
     touch "$CMD_RESULT" 2>/dev/null && chmod 666 "$CMD_RESULT" 2>/dev/null || true
 else
     log "警告: 无法创建 $CMD_FIFO, radioctl 不可用 (音频不受影响)"
@@ -152,7 +158,7 @@ fi
 
 # ---------- 音源状态 ----------
 SRC_PID=""                  # 当前音源进程
-SRC_NAME="none"             # spotify | file | folder | netease | soundcloud | bilibili | youtube | bandcamp
+SRC_NAME="none"             # spotify | file | folder | netease | soundcloud | bilibili | youtube | bandcamp | xiaoyuzhou
 SRC_FILE=""                 # 当前文件 (file=单曲; folder=当前曲目; netease/soundcloud/etc="id 标题")
 PLAYLIST=()                 # folder 模式的曲目绝对路径数组
 PLAY_IDX=0                  # 当前下标 (0 基)
@@ -196,8 +202,8 @@ write_state() {
 }
 
 write_last() {
-    if [ "$SRC_NAME" = "netease" ] || [ "$SRC_NAME" = "soundcloud" ] || [ "$SRC_NAME" = "bilibili" ] || [ "$SRC_NAME" = "youtube" ] || [ "$SRC_NAME" = "bandcamp" ]; then
-        # 第 5 字段 idx 仅 netease/soundcloud/bilibili/youtube/bandcamp 行有; 旧版 radiod 读到不认识的行不命中任何 case → 默认 spotify, 回滚安全
+    if [ "$SRC_NAME" = "netease" ] || [ "$SRC_NAME" = "soundcloud" ] || [ "$SRC_NAME" = "bilibili" ] || [ "$SRC_NAME" = "youtube" ] || [ "$SRC_NAME" = "bandcamp" ] || [ "$SRC_NAME" = "xiaoyuzhou" ]; then
+        # 第 5 字段 idx 仅 netease/soundcloud/bilibili/youtube/bandcamp/xiaoyuzhou 行有; 旧版 radiod 读到不认识的行不命中任何 case → 默认 spotify, 回滚安全
         printf '%s|%s|%s|%s|%s\n' "$SRC_NAME" "$PLAY_DIR" "${SRC_FILE:-}" "$PLAY_ORDER" "$PLAY_IDX" > "$LAST_SOURCE"
     else
         printf '%s|%s|%s|%s\n' "$SRC_NAME" "$PLAY_DIR" "${SRC_FILE:-}" "$PLAY_ORDER" > "$LAST_SOURCE"
@@ -235,11 +241,11 @@ finally:
 }
 
 stop_source() {
-    [ -n "$SRC_PID" ] || { PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0; NT_CTX=""; SC_CTX=""; TRACK_START_SS=0; TRACK_START_TS=0; return 0; }
+    [ -n "$SRC_PID" ] || { PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0; NT_CTX=""; SC_CTX=""; XYZ_CTX=""; TRACK_START_SS=0; TRACK_START_TS=0; return 0; }
     touch "$GAP_FLAG" 2>/dev/null   # 静音垫: 换源空窗总线不断粮
     term_kill "$SRC_PID"
     SRC_PID=""; SRC_NAME="none"; SRC_FILE=""
-    PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0; NT_CTX=""; SC_CTX=""
+    PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0; NT_CTX=""; SC_CTX=""; XYZ_CTX=""
     TRACK_START_SS=0; TRACK_START_TS=0
 }
 
@@ -854,6 +860,103 @@ advance_bandcamp() {
     start_bandcamp_track
 }
 
+# ---------- xiaoyuzhou 音源 ----------
+xyz_load_list() {
+    # xyz_load_list <ctx> [cid]
+    # ctx: episode (cid=EID/URL) | podcast (cid=PID/URL) | search (cid=下标)
+    local ctx="$1" cid="${2:-}"
+    local cmd=(list "$ctx")
+    case "$ctx" in
+        episode|podcast) cmd+=("$cid") ;;
+        search)
+            cmd=(list search-cache)
+            [ -n "$cid" ] && cmd+=("$cid")
+            ;;
+        *) log "xiaoyuzhou: 未知上下文 '$ctx'"; return 1 ;;
+    esac
+    mapfile -t PLAYLIST < <("$XIAOYUZHOU_HELPER" "${cmd[@]}" 2>/dev/null)
+    [ "${#PLAYLIST[@]}" -gt 0 ] || return 1
+    return 0
+}
+
+start_xiaoyuzhou_track() {
+    local ss="${1:-}"
+    local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
+    SRC_NAME="xiaoyuzhou"; SRC_FILE="$entry"
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
+    local helper_cmd=("$XIAOYUZHOU_HELPER" stream "$id" "$AUDIO_FIFO")
+    [ -n "$ss" ] && helper_cmd+=("$ss")
+    "${helper_cmd[@]}" &
+    SRC_PID=$!
+    write_state; write_last
+    log "xiaoyuzhou[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) pid=$SRC_PID"
+}
+
+start_xiaoyuzhou() {
+    local ctx="$1" cid="${2:-}" ord="$3" start="${4:-0}"
+    case "$ctx" in
+        episode)
+            [ -z "$ord" ] && ord="repeat"
+            ;;
+    esac
+    case "$ord" in
+        repeat|loop|seq|shuffle) ;;
+        *) ord="loop" ;;
+    esac
+
+    xyz_load_list "$ctx" "$cid" || { log "xiaoyuzhou: 取 '$ctx' 列表失败"; return 1; }
+
+    if [ "$ord" = "shuffle" ]; then
+        mapfile -t PLAYLIST < <(printf '%s\n' "${PLAYLIST[@]}" | shuf)
+        start=0
+    fi
+    PLAY_DIR="$ctx"; case "$ctx" in episode|podcast) PLAY_DIR="$ctx:$cid" ;; search) PLAY_DIR="search:$cid" ;; esac
+    XYZ_CTX="$ctx"; PLAY_ORDER="$ord"; PLAY_IDX=0
+    if [ "$start" -gt 0 ] 2>/dev/null && [ "$start" -lt "${#PLAYLIST[@]}" ]; then
+        PLAY_IDX="$start"
+    fi
+    start_xiaoyuzhou_track
+}
+
+advance_xiaoyuzhou() {
+    if [ "$PLAY_ORDER" = "repeat" ]; then
+        if [ "$SKIP_PENDING" = 1 ]; then
+            SKIP_PENDING=0
+            PLAY_IDX=$(( (PLAY_IDX + 1) % ${#PLAYLIST[@]} ))
+            log "xiaoyuzhou 跳曲: 切换至 $((PLAY_IDX + 1))/${#PLAYLIST[@]}"
+        else
+            if [ "${FAIL_COUNT:-0}" -ge 3 ]; then
+                log "xiaoyuzhou 单集连续失败 3 次, 延时 5 秒重试"
+                sleep 5
+            fi
+            log "xiaoyuzhou 单曲循环: 重播当前单集"
+        fi
+        start_xiaoyuzhou_track
+        return
+    fi
+
+    PLAY_IDX=$((PLAY_IDX + 1))
+    if [ "$PLAY_IDX" -ge "${#PLAYLIST[@]}" ]; then
+        if [ "$PLAY_ORDER" = "seq" ]; then
+            log "xiaoyuzhou 列表顺序播放完毕 ($PLAY_DIR), 回落 spotify"
+            start_spotify
+            return
+        fi
+        log "xiaoyuzhou 一轮播完 ($PLAY_DIR), 重新取列表"
+        local ctx="$XYZ_CTX" cid=""
+        case "$ctx" in episode|podcast) cid="${PLAY_DIR#*:}" ;; search) cid="${PLAY_DIR#*:}" ;; esac
+        if xyz_load_list "$ctx" "$cid"; then
+            if [ "$PLAY_ORDER" = "shuffle" ]; then
+                mapfile -t PLAYLIST < <(printf '%s\n' "${PLAYLIST[@]}" | shuf)
+            fi
+        else
+            log "xiaoyuzhou 重取列表失败, 复用旧列表续播"
+        fi
+        PLAY_IDX=0
+    fi
+    start_xiaoyuzhou_track
+}
+
 # ---------- 命令处理 ----------
 handle_cmd() {
     # 协议: <命令>[ <参数(可含空格)>]
@@ -1047,6 +1150,28 @@ handle_cmd() {
             start_bandcamp "$ctx" "$cid" "$ord" "$start" \
                 || { fail "bandcamp 切换失败 (取列表失败), 保持之前的音源"; return 1; }
             ;;
+        switch-to-xiaoyuzhou)
+            # 协议: switch-to-xiaoyuzhou <ctx> <cid> [repeat|loop|seq|shuffle]
+            #   episode: cid=EID/URL; podcast: cid=PID/URL; search: cid=起始下标(0基)
+            local ord="loop" body="$rest" ctx cid="" start=0
+            case "$rest" in
+                *" repeat")  body="${rest% repeat}";  ord="repeat" ;;
+                *" loop")    body="${rest% loop}";    ord="loop" ;;
+                *" seq")     body="${rest% seq}";     ord="seq" ;;
+                *" shuffle") body="${rest% shuffle}"; ord="shuffle" ;;
+            esac
+            ctx=${body%% *}
+            [ "$ctx" != "$body" ] && cid=${body#* }
+            case "$ctx" in
+                episode) [ -z "$ord" ] && ord="repeat" ;;
+                podcast) [ -n "$cid" ] || { fail "switch-to-xiaoyuzhou: podcast 缺 ID/URL, 忽略"; return 1; } ;;
+                search) start=0 ;;
+                *) fail "switch-to-xiaoyuzhou: 未知上下文 '$ctx', 忽略"; return 1 ;;
+            esac
+            stop_source
+            start_xiaoyuzhou "$ctx" "$cid" "$ord" "$start" \
+                || { fail "xiaoyuzhou 切换失败 (取列表失败或为付费内容), 保持之前的音源"; return 1; }
+            ;;
         mode)
             # 协议: mode <repeat|loop|seq|shuffle>
             if [ "$SRC_NAME" = "spotify" ]; then
@@ -1075,7 +1200,7 @@ handle_cmd() {
             fi
             LAST_SKIP_TS="$now_ts"
             case "$SRC_NAME" in
-                folder|netease|soundcloud|bilibili|youtube|bandcamp)
+                folder|netease|soundcloud|bilibili|youtube|bandcamp|xiaoyuzhou)
                     # 立即置位静音垫, 避免杀进程到主循环检测之间的空窗断流
                     touch "$GAP_FLAG" 2>/dev/null
                     SKIP_PENDING=1
@@ -1166,6 +1291,12 @@ handle_cmd() {
                     start_bandcamp_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: ${entry#* }"
                     ;;
+                xiaoyuzhou)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前小宇宙列表为空"; return 1; }
+                    local entry="${PLAYLIST[$PLAY_IDX]}"
+                    start_xiaoyuzhou_track "$ss"
+                    note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 集: ${entry#* }"
+                    ;;
                 *)
                     fail "seek: 当前音源 ($SRC_NAME) 不支持从指定时点播放"
                     return 1
@@ -1255,6 +1386,12 @@ handle_cmd() {
                     start_bandcamp_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
+                xiaoyuzhou)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前小宇宙列表为空"; return 1; }
+                    local entry="${PLAYLIST[$PLAY_IDX]}"
+                    start_xiaoyuzhou_track "$ss"
+                    note "已快进 $step 秒至 $ss: ${entry#* }"
+                    ;;
                 *)
                     fail "forward: 当前音源 ($SRC_NAME) 不支持快进"
                     return 1
@@ -1318,6 +1455,8 @@ if [ -s "$LAST_SOURCE" ]; then
                                           START_ORDER="${lorder:-seq}"; START_IDX="${lidx:-0}"; } ;;
         bandcamp) [ -n "${ldir:-}" ] && { START_MODE="bandcamp"; START_ARG="$ldir";
                                           START_ORDER="${lorder:-loop}"; START_IDX="${lidx:-0}"; } ;;
+        xiaoyuzhou) [ -n "${ldir:-}" ] && { START_MODE="xiaoyuzhou"; START_ARG="$ldir";
+                                            START_ORDER="${lorder:-loop}"; START_IDX="${lidx:-0}"; } ;;
     esac
 fi
 case "$START_MODE" in
@@ -1366,6 +1505,14 @@ case "$START_MODE" in
         [ "$ctx" = "track" ] && idx=0
         start_bandcamp "$ctx" "$cid" "$START_ORDER" "$idx" || start_spotify
         ;;
+    xiaoyuzhou)
+        ctx="${START_ARG%%:*}"; cid=""
+        case "$ctx" in episode|podcast|search) cid="${START_ARG#*:}" ;; esac
+        idx="$START_IDX"
+        [ "$START_ORDER" = "shuffle" ] && idx=0
+        [ "$ctx" = "episode" ] && idx=0
+        start_xiaoyuzhou "$ctx" "$cid" "$START_ORDER" "$idx" || start_spotify
+        ;;
 esac
 
 # 音源死亡判定: 自然播完 (rc=0) 与被杀/崩溃 (rc!=0) 分开处理
@@ -1408,6 +1555,7 @@ while true; do
                 bilibili) start_bilibili_track ;;
                 youtube) start_youtube_track ;;
                 bandcamp) start_bandcamp_track ;;
+                xiaoyuzhou) start_xiaoyuzhou_track ;;
             esac
             SKIP_PENDING=0
             continue
@@ -1463,6 +1611,12 @@ while true; do
             fi
             LAST_START=$(date +%s)
             advance_bandcamp
+        elif [ "$SRC_NAME" = "xiaoyuzhou" ]; then
+            if [ "$FAIL_COUNT" -gt 0 ] && [ $((FAIL_COUNT % 10)) -eq 0 ]; then
+                log "xiaoyuzhou 已连续 $FAIL_COUNT 集 <10s 失败, 继续跳曲保持 xiaoyuzhou 音源"
+            fi
+            LAST_START=$(date +%s)
+            advance_xiaoyuzhou
         else
             if [ "$FAIL_COUNT" -ge 3 ]; then
                 log "音源连续快速失败 3 次, 整链退出交 systemd 重启"

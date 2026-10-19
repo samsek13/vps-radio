@@ -44,7 +44,12 @@
 #   radioctl bandcamp artist <链接> [模式] # Bandcamp 艺人全库循环
 #   radioctl bandcamp search <关键词>     # Bandcamp 搜索 (编号列表)
 #   radioctl bandcamp play <序号> [模式]  # 播放上次 Bandcamp 搜索结果的第 n 项
-#   radioctl skip                        # folder/netease/soundcloud/bilibili/youtube/bandcamp=跳到下一首, file=单曲重头播
+#   radioctl xiaoyuzhou [链接/ID/文案] [模式] # 小宇宙播客智能点播 (自动识别单集/播客/名称)
+#   radioctl xiaoyuzhou episode <链接/ID> [模式] # 小宇宙单集点播
+#   radioctl xiaoyuzhou podcast <链接/ID> [模式] # 小宇宙播客全集循环
+#   radioctl xiaoyuzhou search <关键词>   # 小宇宙播客/单集搜索 (编号列表)
+#   radioctl xiaoyuzhou play <序号> [模式] # 播放上次小宇宙搜索结果的第 n 项
+#   radioctl skip                        # folder/netease/soundcloud/bilibili/youtube/bandcamp/xiaoyuzhou=跳到下一首, file=单曲重头播
 #   radioctl forward [秒数]              # 当前曲目快进 (默认 30 秒)
 #   radioctl seek <时点>                 # 从指定时点播放当前曲目 (如 01:30 或 90)
 #   radioctl volume [倍数]               # 查看或设置音量放大倍数 (如 1.5)
@@ -68,9 +73,11 @@ YT_HELPER="/usr/local/bin/youtube-helper"
 YT_SEARCH_CACHE="/run/radiod/youtube_search.cache"
 BC_HELPER="/usr/local/bin/bandcamp-helper"
 BC_SEARCH_CACHE="/run/radiod/bandcamp_search.cache"
+XYZ_HELPER="/usr/local/bin/xiaoyuzhou-helper"
+XYZ_SEARCH_CACHE="/run/radiod/xiaoyuzhou_search.cache"
 SPOTIFY_HELPER="/usr/local/bin/spotify-helper"
 
-usage() { sed -n '2,51p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,56p' "$0"; exit "${1:-0}"; }
 
 send() {  # 往命令 FIFO 写一行; 无 FIFO 时给出可操作提示
     if [ ! -p "$CMD_FIFO" ]; then
@@ -168,6 +175,17 @@ case "${1:-status}" in
                     esac
                     echo "当前音源: bandcamp ($order) — $ctx_pretty"
                     echo "  第 $((idx + 1))/$total 首: ${file#* }"
+                    ;;
+                xiaoyuzhou)
+                    ctx_pretty="$dir"
+                    case "$dir" in
+                        podcast:*)  ctx_pretty="小宇宙播客 #${dir#podcast:}" ;;
+                        episode:*)  ctx_pretty="小宇宙单集 #${dir#episode:}" ;;
+                        search:*)   ctx_pretty="小宇宙搜索点播" ;;
+                        search)     ctx_pretty="小宇宙搜索点播" ;;
+                    esac
+                    echo "当前音源: xiaoyuzhou ($order) — $ctx_pretty"
+                    echo "  第 $((idx + 1))/$total 集: ${file#* } (id=${file%% *})"
                     ;;
                 *) echo "当前音源: $name" ;;
             esac
@@ -827,6 +845,72 @@ if m_id: print(m_id.group(1)); sys.exit(0)
                     fi
                 else
                     echo "用法: radioctl bandcamp [链接]|track <链接>|album <链接>|artist <链接>|search <关键词>|play <序号>" >&2
+                    exit 1
+                fi
+                ;;
+        esac
+        ;;
+    xiaoyuzhou|xyz)
+        sub="${2:-}"; shift 2 || true
+        case "$sub" in
+            episode)
+                [ $# -ge 1 ] || { echo "用法: radioctl xiaoyuzhou episode <单集链接/ID/分享文案> [repeat|loop|seq|shuffle]" >&2; exit 1; }
+                raw="$1"; ord="${2:-repeat}"
+                line=$("$XYZ_HELPER" list episode "$raw" 2>/dev/null || true)
+                [ -n "$line" ] || { echo "无法解析或获取小宇宙单集 (可能为付费单集或链接无效): $raw" >&2; exit 1; }
+                eid="${line%% *}"
+                echo "小宇宙单集 #$eid: ${line#* }, 切换中 ($ord)..."
+                send "switch-to-xiaoyuzhou episode $eid $ord"
+                ;;
+            podcast)
+                [ $# -ge 1 ] || { echo "用法: radioctl xiaoyuzhou podcast <播客链接/ID/分享文案> [repeat|loop|seq|shuffle]" >&2; exit 1; }
+                raw="$1"; ord="${2:-loop}"
+                lines=$("$XYZ_HELPER" list podcast "$raw" 2>/dev/null || true)
+                [ -n "$lines" ] || { echo "无法解析或获取小宇宙播客: $raw" >&2; exit 1; }
+                n=$(grep -c . <<<"$lines")
+                res=$("$XYZ_HELPER" resolve "$raw" 2>/dev/null || true)
+                pid=$(grep -o '"id": "[^"]*' <<<"$res" | cut -d'"' -f4 || echo "$raw")
+                echo "小宇宙播客 #$pid: $n 期 ($ord), 切换中..."
+                send "switch-to-xiaoyuzhou podcast $pid $ord"
+                ;;
+            search)
+                [ $# -ge 1 ] || { echo "用法: radioctl xiaoyuzhou search <关键词>" >&2; exit 1; }
+                "$XYZ_HELPER" search "$@"
+                ;;
+            play)
+                [ "$#" -ge 1 ] || { echo "用法: radioctl xiaoyuzhou play <序号> [repeat|loop|seq|shuffle]" >&2; exit 1; }
+                idx="$1"; ord="${2:-loop}"
+                case "$idx" in ''|*[!0-9]*) echo "序号需为数字: $idx" >&2; exit 1 ;; esac
+                [ -s "$XYZ_SEARCH_CACHE" ] || { echo "无搜索缓存, 先 radioctl xiaoyuzhou search <关键词>" >&2; exit 1; }
+                total=$(grep -c . "$XYZ_SEARCH_CACHE")
+                [ "$idx" -le "$total" ] || { echo "序号超范围 (共 $total 条)" >&2; exit 1; }
+                send "switch-to-xiaoyuzhou search $(( idx - 1 )) $ord"
+                ;;
+            *)
+                # 智能识别: 支持直接粘贴单集链接、播客链接、24位ID、App分享文案或播客名称
+                if [ -n "$sub" ]; then
+                    res=$("$XYZ_HELPER" resolve "$sub" 2>/dev/null || true)
+                    kind=$(grep -o '"type": "[^"]*' <<<"$res" | cut -d'"' -f4)
+                    target_id=$(grep -o '"id": "[^"]*' <<<"$res" | cut -d'"' -f4)
+                    if [ "$kind" = "episode" ] && [ -n "$target_id" ]; then
+                        ord="${1:-repeat}"
+                        line=$("$XYZ_HELPER" list episode "$target_id" 2>/dev/null || true)
+                        [ -n "$line" ] || { echo "小宇宙单集 #$target_id 暂不可播 (可能为付费单集)" >&2; exit 1; }
+                        echo "智能识别为小宇宙单集 #$target_id: ${line#* } ($ord), 切换中..."
+                        send "switch-to-xiaoyuzhou episode $target_id $ord"
+                    elif [ "$kind" = "podcast" ] && [ -n "$target_id" ]; then
+                        ord="${1:-loop}"
+                        lines=$("$XYZ_HELPER" list podcast "$target_id" 2>/dev/null || true)
+                        [ -n "$lines" ] || { echo "小宇宙播客 #$target_id 暂无可播单集" >&2; exit 1; }
+                        n=$(grep -c . <<<"$lines")
+                        echo "智能识别为小宇宙播客 #$target_id: $n 期 ($ord), 切换中..."
+                        send "switch-to-xiaoyuzhou podcast $target_id $ord"
+                    else
+                        echo "用法: radioctl xiaoyuzhou [链接/ID/文案]|episode <链接/ID>|podcast <链接/ID>|search <关键词>|play <序号>" >&2
+                        exit 1
+                    fi
+                else
+                    echo "用法: radioctl xiaoyuzhou [链接/ID/文案]|episode <链接/ID>|podcast <链接/ID>|search <关键词>|play <序号>" >&2
                     exit 1
                 fi
                 ;;

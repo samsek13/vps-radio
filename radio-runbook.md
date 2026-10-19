@@ -628,4 +628,9 @@ pid=$(pgrep -f 'python3 /usr/local/bin/radio-admin'); sudo nsenter -t $pid -m mo
          - 无论 `yt-dlp` 如何回写或擦除 CookieJar，原始母盘文件始终受到绝对保护，永不被篡改污染；
       3) **无痕 + robots.txt 零轮换导出标准**:
          - 针对日后若需播放私密或特定年龄限制视频的场景，制定标准无轮换导出法：打开无痕窗口 → 登录账号 → 访问 `youtube.com/robots.txt` (纯文本不触发脚本轮换) → Export Netscape → **立即关闭无痕窗口** (切断连接锁定凭据) → 导入 VPS。
-
+25. **小宇宙播客 (Xiaoyuzhou FM) 免登录接入与付费单集防御**:
+    - **架构与提取**: 小宇宙官方移动端 API (`api.xiaoyuzhoufm.com/v1/*`) 强制校验 `x-jike-access-token` (未登录返回 401)，但 Web 端单集页 (`/episode/<24位Hex>`) 与播客主页 (`/podcast/<24位Hex>`) 采用 Next.js SSR 渲染，页面内嵌 `<script id="__NEXT_DATA__" type="application/json">` 包含完整的结构化 JSON：
+      - 单集直链位于 `props.pageProps.episode.media.source.url` 或 `enclosure.url`（多为 `https://media.xyzcdn.net/*.m4a` 或 `.mp3`，支持标准 HTTP 206 Range 快进与 FFmpeg 重连）；
+      - 播客主页内嵌最近 15 期单集列表 (`props.pageProps.podcast.episodes`)，拉取时自动将单集的直链、时长、封面写入 `/run/radiod/xiaoyuzhou_meta_cache.json`，使切集起播与 `/np` 封面展示达到毫秒级零额外请求。
+    - **免登录混合搜索**: 结合中文播客开放索引 (`xyzrank.com/api/podcasts`、`/api/episodes`、`/api/new-episodes`) 与 DuckDuckGo `site:xiaoyuzhoufm.com` 检索，不仅能秒级搜出匹配的播客频道与单集，还会自动展开匹配度最高播客频道的最新单集列表，无需任何登录 Token。
+    - **付费单集静默过滤**: 小宇宙付费单集在未登录 Web 页中标记 `payType != "FREE"` 或 `isPrivateMedia: true`，且其 `enclosure.url` 会指向一个约 10KB 的无效占位音频 (`FiOrBdbOS-STpCiLoCfcqTw-x5sp.m4a`)。`xiaoyuzhou-helper` 在列表展开、搜索与直链解析阶段均对此类单集做严格过滤并返回退出码 `22`，Web 管理后台在点播前亦执行静默预检，严防无效命令中断电台当前播出。
