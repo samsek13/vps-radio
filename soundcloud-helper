@@ -208,29 +208,46 @@ resolve_url() {  # resolve_url <曲目id> → CDN URL 到 stdout; 不可播 exit
         log "id=$id duration=30000 但全长 ${full}ms, 是试听片段, 跳过"
         return 22
     fi
-    # 转码选择: progressive+audio/mpeg 优先 (超长 DJ set 必须走: HLS 签名 ~2h 过期, 10h set 会截断);
-    # 否则 HLS aac_160k (非 legacy); 再否则任意非 abr/ctr-/cbc- 的 HLS (DRM/已知坏档全跳过)
+    if [ -n "${RADIOD_DURATION_FILE:-}" ] && [[ "${dur:-0}" =~ ^[0-9]+$ ]] && [ "${dur:-0}" -gt 0 ]; then
+        local dur_sec tmp_dur
+        dur_sec=$(awk -v ms="$dur" 'BEGIN { printf "%.1f", ms / 1000.0 }')
+        tmp_dur="${RADIOD_DURATION_FILE}.tmp.$$"
+        if jq -nc --arg k "$id" --argjson d "$dur_sec" '{key:$k,duration:$d}' > "$tmp_dur" 2>/dev/null; then
+            chmod 644 "$tmp_dur" 2>/dev/null || true
+            mv -f "$tmp_dur" "$RADIOD_DURATION_FILE" 2>/dev/null || rm -f "$tmp_dur" 2>/dev/null || true
+        fi
+    fi
+    # 转码选择: progressive+audio/mpeg 优先;
+    # 否则 HLS aac_160k (最高音质 160kbps fMP4 AAC); 再否则任意非 abr/ctr-/cbc- 的 HLS (DRM/已知坏档 404 全跳过)
+    # 注意: SoundCloud API v2 中 .preset 通常为字符串 (如 "aac_160k"), 旧版偶为对象 {.template_name},
+    # 直接对字符串取 .preset.template_name 会触发 jq 报错退出, 需先判断 type!
+    local jq_preset='((if (.preset | type) == "object" then .preset.template_name else .preset end) // "")'
     turl=$(jq -r '.media.transcodings[]?
+        | select((.snipped // false) | not)
         | select(.format.protocol=="progressive" and .format.mime_type=="audio/mpeg")
         | .url' <<<"$j" 2>/dev/null | head -1)
     if [ -z "$turl" ]; then
         turl=$(jq -r '.media.transcodings[]?
+            | select((.snipped // false) | not)
             | select(.format.protocol=="hls")
-            | select((.preset.template_name // "") == "aac_160k")
+            | select('"$jq_preset"' == "aac_160k")
             | .url' <<<"$j" 2>/dev/null | head -1)
     fi
     if [ -z "$turl" ]; then
         turl=$(jq -r '.media.transcodings[]?
+            | select((.snipped // false) | not)
             | select(.format.protocol=="hls")
-            | select((.preset.template_name // "") | test("abr|ctr-|cbc-") | not)
+            | select('"$jq_preset"' | test("abr|ctr-|cbc-") | not)
             | .url' <<<"$j" 2>/dev/null | head -1)
     fi
     [ -n "$turl" ] || { log "id=$id 无可用转码 (progressive/HLS 均无或只剩 DRM/abr 档)"; return 22; }
     # 转码 URL + client_id → JSON body {url: CDN 签名 URL} (不是 302)
     # 注意: sc_api 在 "$( )" 子壳里跑, 其自愈 (refresh_cid) 只改子壳变量+文件;
-    # 主壳 CUR_CID 可能仍是失效旧值 → 此处重读文件拿自愈后的新 CID
+    # 主壳 CUR_CID 可能仍是失效旧值 → 此处重读文件拿自愈后的新 CID 并经 sc_api 请求
     load_cids
-    murl=$(curl -s -A "$UA" --max-time "$T" "$turl?client_id=$CUR_CID" 2>/dev/null | jq -r '.url // empty' 2>/dev/null)
+    local tj
+    tj=$(sc_api "$turl") || die "转码 URL 取 CDN 失败 (id=$id, 接口异常)"
+    murl=$(jq -r '.url // empty' <<<"$tj" 2>/dev/null)
     [ -n "$murl" ] || die "转码 URL 取 CDN 失败 (id=$id, 接口异常)"
     printf '%s' "$murl"
 }
@@ -260,19 +277,58 @@ get_speed_af() {
 cmd_stream() {  # 解析失败秒退非 0 → radiod 主循环按"音源快速死亡"前进 (SNIP/BLOCK=22 秒退)
     local url; url=$(resolve_url "$1") || exit $?
     local fifo="$2" ss="${3:-}"
-    local ss_args=() af_args=() af_str
-    [ -n "$ss" ] && ss_args=(-ss "$ss")
+    local in_args=(-user_agent "$UA" -i "$url") af_args=() af_str
     af_str=$(get_speed_af)
     [ -n "$af_str" ] && af_args=(-af "$af_str")
+    if [ -n "$ss" ]; then
+        if [[ "$url" == *".m3u8"* ]]; then
+            # SoundCloud fMP4 HLS (init.mp4 + dataXXX.m4s) 直接用 ffmpeg -ss 会在 demuxer 内遍历全量分片并产出空流;
+            # 通过按目标秒数裁剪本地 m3u8 分片列表 (保留 #EXT-X-MAP init.mp4), 实现 0.5s 极速精准跳转!
+            find /tmp -maxdepth 1 -name 'sc_seek_*.m3u8' -mmin +5 -delete 2>/dev/null || true
+            local seek_m3u8="/tmp/sc_seek_$$.m3u8"
+            if python3 - "$url" "$ss" "$seek_m3u8" "$UA" <<'PYEOF' 2>/dev/null && [ -s "$seek_m3u8" ]; then
+import sys, urllib.request
+url, ss_raw, out_path, ua = sys.argv[1], sys.argv[2].strip(), sys.argv[3], sys.argv[4]
+parts = [float(x) for x in ss_raw.split(":")] if ":" in ss_raw else [float(ss_raw or 0)]
+target_sec = parts[0]*3600 + parts[1]*60 + parts[2] if len(parts)==3 else (parts[0]*60 + parts[1] if len(parts)==2 else parts[0])
+if target_sec <= 0:
+    sys.exit(1)
+req = urllib.request.Request(url, headers={"User-Agent": ua})
+m3u8 = urllib.request.urlopen(req, timeout=10).read().decode("utf-8", errors="ignore")
+lines = m3u8.splitlines()
+out, acc, i = [], 0.0, 0
+while i < len(lines):
+    line = lines[i]
+    if line.startswith("#EXTINF:"):
+        try:
+            dur = float(line.split(":", 1)[1].split(",", 1)[0])
+        except Exception:
+            dur = 10.0
+        seg = lines[i+1] if i+1 < len(lines) else ""
+        if acc + dur > target_sec:
+            out.extend([line, seg])
+        acc += dur
+        i += 2
+    else:
+        out.append(line)
+        i += 1
+with open(out_path, "w", encoding="utf-8") as f:
+    f.write("\n".join(out) + "\n")
+PYEOF
+                in_args=(-protocol_whitelist "file,http,https,tcp,tls,crypto" -i "$seek_m3u8")
+            fi
+        else
+            in_args=(-ss "$ss" -user_agent "$UA" -i "$url")
+        fi
+    fi
     # exec: PID 不变 → radiod 的 SRC_PID/term_kill/wait 语义与 file/netease 源完全同构
     # -rw_timeout 15s: CDN 挂起时 ffmpeg 必退非 0, 不留死寂 (同 netease)
-    # 同一命令 progressive(mp3) 与 HLS(m3u8) 都吃 (2026-09-14 VPS ffmpeg 6.1.1 实证)
+    local prog_file="${RADIOD_PROGRESS_FILE:-/run/radiod/ffmpeg.progress}"
     exec ffmpeg \
         -hide_banner -loglevel warning -nostdin -y \
+        -stats_period 0.5 -progress "$prog_file" \
         -rw_timeout 15000000 \
-        "${ss_args[@]}" \
-        -user_agent "$UA" \
-        -i "$url" \
+        "${in_args[@]}" \
         -vn -map 0:a:0 \
         "${af_args[@]}" \
         -ac 2 -ar 44100 -f s16le \
@@ -282,7 +338,9 @@ cmd_stream() {  # 解析失败秒退非 0 → radiod 主循环按"音源快速�
 # ---------- 曲目列表 (输出: 每行 "<曲目id> <标题>", 即 radiod PLAYLIST 元素格式) ----------
 list_likes() {
     # 用户 likes → 只取 .track 子对象 (feed 混着 liked playlists, .playlist 子对象), 只留 ALLOW
+    # 兼容直接传入主页或 /likes 完整链接 (如 https://soundcloud.com/gabrielananda/likes)
     local permalink="$1" j uid
+    permalink=$(sed -E 's/^@//; s#^https?://(www\.|m\.)?soundcloud\.com/##; s/[/?#].*//' <<<"$permalink")
     j=$(sc_api "/resolve?url=https%3A%2F%2Fsoundcloud.com%2F$(uri_enc "$permalink")&") \
         || die "resolve '$permalink' 失败 (API)"
     [ "$(jq -r '.kind // empty' <<<"$j" 2>/dev/null)" = "user" ] \
@@ -303,7 +361,7 @@ list_likes() {
         # next_href 是完整 URL, sc_api 直接收 (自动补 client_id)
         page=$((page + 1))
         [ "$page" -gt 50 ] && { log "likes 超 50 页, 截断"; break; }
-        sleep 1
+        sleep 0.2
     done
     [ -n "$(grep . <<<"$collected")" ] || die "用户 '$permalink' likes 无可播曲目 (全 SNIP/BLOCK 或私密)" 23
     grep . <<<"$collected"
@@ -510,7 +568,15 @@ cmd_status() {
     code=$(curl -s -A "$UA" --max-time "$T" -o /dev/null -w '%{http_code}' \
         "$API/tracks/$CANARY_ID?client_id=$CUR_CID" 2>/dev/null)
     case "$code" in
-        200) echo "CID 健康: $CUR_SURF/$CUR_CID (探针曲 $CANARY_ID → 200)"; return 0 ;;
+        200)
+            if resolve_url "$CANARY_ID" >/dev/null 2>&1; then
+                echo "CID 健康: $CUR_SURF/$CUR_CID (探针曲 $CANARY_ID → 200 & 转码直链解析正常)"
+                return 0
+            else
+                echo "CID 连通但转码直链解析失败 (探针曲 $CANARY_ID)" >&2
+                return 1
+            fi
+            ;;
         401|403) echo "CID 失效/软限: $CUR_SURF/$CUR_CID (探针 → $code)。备用: ${ALT_SURF:-无}/${ALT_CID:-无}。播放时会自动刮站自愈" >&2; return 1 ;;
         *) echo "接口异常: 探针 → HTTP $code (网络/风控?)。备用 CID: ${ALT_SURF:-无}/${ALT_CID:-无}" >&2; return 1 ;;
     esac

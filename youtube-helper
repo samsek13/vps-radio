@@ -14,6 +14,7 @@ import sys
 import re
 import json
 import time
+import atexit
 import signal
 import html
 import shutil
@@ -43,40 +44,127 @@ WARP_COOLDOWN_FALLBACK = "/tmp/radiod_warp_rotate.cooldown"
 STREAM_CACHE_DIR = "/run/radiod/yt_cache"
 STREAM_CACHE_FALLBACK = "/tmp/radiod_yt_cache"
 
+_TEMP_COOKIE_FILES: list[str] = []
+_ACTIVE_PROCS: list[subprocess.Popen] = []
+
+
+def _cleanup_all():
+    for p in list(_ACTIVE_PROCS):
+        try:
+            if p.poll() is None:
+                p.terminate()
+        except Exception:
+            pass
+    for p in list(_ACTIVE_PROCS):
+        try:
+            if p.poll() is None:
+                p.wait(timeout=0.5)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+    for p in _TEMP_COOKIE_FILES:
+        try:
+            if os.path.isfile(p):
+                os.remove(p)
+        except Exception:
+            pass
+
+
+atexit.register(_cleanup_all)
+
+
+def _global_sig_handler(sig, frame):
+    _cleanup_all()
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, _global_sig_handler)
+signal.signal(signal.SIGINT, _global_sig_handler)
+
+
+def run_cmd_interruptible(cmd: list[str], timeout: float) -> subprocess.CompletedProcess:
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    _ACTIVE_PROCS.append(proc)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.communicate(timeout=1)
+        except Exception:
+            pass
+        raise
+    finally:
+        if proc in _ACTIVE_PROCS:
+            _ACTIVE_PROCS.remove(proc)
+
 
 def log(msg: str):
     sys.stderr.write(f"youtube-helper: {msg}\n")
     sys.stderr.flush()
 
 
+def _ensure_cache_dir(base: str) -> bool:
+    try:
+        os.makedirs(base, mode=0o777, exist_ok=True)
+        try:
+            os.chmod(base, 0o777)
+        except OSError:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def get_stream_cache_paths(vid: str) -> list[str]:
+    paths = []
+    if os.path.isdir("/run/radiod") and _ensure_cache_dir(STREAM_CACHE_DIR):
+        paths.append(os.path.join(STREAM_CACHE_DIR, f"{vid}.json"))
+    if _ensure_cache_dir(STREAM_CACHE_FALLBACK):
+        paths.append(os.path.join(STREAM_CACHE_FALLBACK, f"{vid}.json"))
+    return paths
+
+
 def get_stream_cache_path(vid: str) -> str:
-    base = STREAM_CACHE_DIR if os.path.isdir("/run/radiod") else STREAM_CACHE_FALLBACK
-    try:
-        os.makedirs(base, exist_ok=True)
-    except Exception:
-        base = STREAM_CACHE_FALLBACK
-        os.makedirs(base, exist_ok=True)
-    return os.path.join(base, f"{vid}.json")
+    paths = get_stream_cache_paths(vid)
+    return paths[0] if paths else os.path.join(STREAM_CACHE_FALLBACK, f"{vid}.json")
 
 
-def load_cached_audio_url(vid: str):
-    path = get_stream_cache_path(vid)
-    if not os.path.isfile(path):
-        return None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        url = data.get("url")
-        expire_at = data.get("expire_at", 0)
-        # expire_at 提前 5 分钟视为失效
-        if url and time.time() < expire_at - 300:
-            return url
-    except Exception:
-        pass
+def load_cached_audio_url(vid: str) -> dict | None:
+    for path in get_stream_cache_paths(vid):
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            url = data.get("url")
+            expire_at = data.get("expire_at", 0)
+            # expire_at 提前 5 分钟视为失效
+            if url and time.time() < expire_at - 300:
+                return {
+                    "url": url,
+                    "duration": int(data.get("duration", 0) or 0),
+                    "available_at": int(data.get("available_at", 0) or 0),
+                    "user_agent": str(data.get("user_agent", "") or ""),
+                }
+        except Exception:
+            pass
     return None
 
 
-def save_cached_audio_url(vid: str, url: str, dur_sec: int = 0):
+def save_cached_audio_url(
+    vid: str,
+    url: str,
+    dur_sec: int = 0,
+    available_at: int = 0,
+    user_agent: str = "",
+):
     expire_at = time.time() + 18000
     m = re.search(r"[?&]expire=(\d+)", url)
     if m:
@@ -84,25 +172,36 @@ def save_cached_audio_url(vid: str, url: str, dur_sec: int = 0):
             expire_at = int(m.group(1))
         except ValueError:
             pass
-    path = get_stream_cache_path(vid)
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump({"url": url, "duration": dur_sec, "expire_at": expire_at}, f)
+    payload = {
+        "url": url,
+        "duration": dur_sec,
+        "expire_at": expire_at,
+        "available_at": available_at,
+        "user_agent": user_agent,
+    }
+    last_err = None
+    for path in get_stream_cache_paths(vid):
         try:
-            os.chmod(path, 0o666)
-        except OSError:
-            pass
-    except Exception as e:
-        log(f"保存音频直链缓存失败: {e}")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            try:
+                os.chmod(path, 0o666)
+            except OSError:
+                pass
+            return
+        except Exception as e:
+            last_err = e
+    if last_err:
+        log(f"保存音频直链缓存失败: {last_err}")
 
 
 def invalidate_cached_audio_url(vid: str):
-    path = get_stream_cache_path(vid)
-    try:
-        if os.path.isfile(path):
-            os.remove(path)
-    except Exception:
-        pass
+    for path in get_stream_cache_paths(vid):
+        try:
+            if os.path.isfile(path):
+                os.remove(path)
+        except Exception:
+            pass
 
 
 def start_socks5_http_bridge(socks_port: int = 40000):
@@ -279,33 +378,58 @@ def wait_for_warp_ready(socks_port: int = 40000, timeout: float = 8.0) -> bool:
     return False
 
 
+def ensure_warp_connected(socks_port: int = 40000) -> bool:
+    """确认 WARP 本地 SOCKS5 隧道处于连通状态；若掉线则自动触发 warp-cli connect 自愈。"""
+    if not is_warp_proxy():
+        return False
+    if wait_for_warp_ready(socks_port=socks_port, timeout=1.5):
+        return True
+    log("检测到 Cloudflare WARP 隧道未就绪，正在尝试自动重连...")
+    try:
+        warp_env = dict(os.environ)
+        warp_env["XDG_RUNTIME_DIR"] = "/run/cloudflare-warp"
+        subprocess.run(
+            ["warp-cli", "--accept-tos", "connect"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            env=warp_env,
+        )
+    except Exception as e:
+        log(f"调用 warp-cli connect 异常: {e}")
+    return wait_for_warp_ready(socks_port=socks_port, timeout=6.0)
+
+
+def _get_warp_cooldown_paths() -> list[str]:
+    paths = []
+    if os.path.isdir("/run/radiod"):
+        paths.append(WARP_COOLDOWN_FILE)
+    paths.append(WARP_COOLDOWN_FALLBACK)
+    return paths
+
+
 def trigger_warp_rotation() -> bool:
     """若当前配置了 WARP 本地代理，自动调用 warp-cli 轮换隧道密钥获取新出口 IP，
     并自动等待代理握手就绪以及刷新本地 POT 缓存。
-    包含至少 6 秒的防抖冷却，避免连续高频操作时频繁轮换。
+    包含至少 15 秒的防抖冷却，避免连续高频操作时频繁轮换触发 Cloudflare 限流。
     """
     if not is_warp_proxy():
         return False
 
-    cooldown_path = WARP_COOLDOWN_FILE
-    try:
-        if not os.path.isdir(os.path.dirname(cooldown_path)):
-            cooldown_path = WARP_COOLDOWN_FALLBACK
-    except Exception:
-        cooldown_path = WARP_COOLDOWN_FALLBACK
-
+    cooldown_paths = _get_warp_cooldown_paths()
     now = time.time()
-    try:
-        if os.path.isfile(cooldown_path):
-            with open(cooldown_path, "r", encoding="utf-8") as f:
-                last_time = float(f.read().strip() or "0")
-            if now - last_time < 6.0:
-                log("Cloudflare WARP 刚轮换不久 (冷却中)，等待代理可用并跳过本次轮换")
-                wait_for_warp_ready(timeout=4.0)
-                invalidate_bgutil_cache()
-                return True
-    except Exception:
-        pass
+    for cp in cooldown_paths:
+        try:
+            if os.path.isfile(cp):
+                with open(cp, "r", encoding="utf-8") as f:
+                    last_time = float(f.read().strip() or "0")
+                if now - last_time < 15.0:
+                    log("Cloudflare WARP 刚轮换不久 (冷却中)，等待代理可用并跳过本次轮换")
+                    ensure_warp_connected()
+                    invalidate_bgutil_cache()
+                    return True
+        except Exception:
+            pass
 
     log("检测到 YouTube 风控 / 403 异常，正在自动轮换 Cloudflare WARP 出口 IP...")
     try:
@@ -319,12 +443,18 @@ def trigger_warp_rotation() -> bool:
             env=warp_env,
         )
         if res.returncode == 0:
-            try:
-                with open(cooldown_path, "w", encoding="utf-8") as f:
-                    f.write(str(now))
-            except Exception:
-                pass
-            if wait_for_warp_ready(timeout=8.0):
+            for cp in cooldown_paths:
+                try:
+                    with open(cp, "w", encoding="utf-8") as f:
+                        f.write(str(now))
+                    try:
+                        os.chmod(cp, 0o666)
+                    except OSError:
+                        pass
+                    break
+                except Exception:
+                    pass
+            if ensure_warp_connected():
                 log("Cloudflare WARP 出口 IP 轮换成功，代理就绪")
             else:
                 log("Cloudflare WARP 轮换指令已发，继续尝试")
@@ -332,6 +462,7 @@ def trigger_warp_rotation() -> bool:
             return True
         else:
             log(f"Cloudflare WARP 轮换失败: {res.stderr.strip()[:100]}")
+            ensure_warp_connected()
     except Exception as e:
         log(f"调用 warp-cli 异常: {e}")
 
@@ -428,7 +559,7 @@ def parse_youtube_input(raw: str) -> tuple[str, str]:
     return "video", raw
 
 
-def get_ytdlp_base_cmd() -> list[str]:
+def get_ytdlp_base_cmd(player_clients: str = "") -> list[str]:
     """生成 yt-dlp 基础命令参数。"""
     cmd = [
         YT_DLP,
@@ -442,11 +573,15 @@ def get_ytdlp_base_cmd() -> list[str]:
     ]
     if os.path.isdir(PLUGIN_DIRS):
         cmd.extend(["--plugin-dirs", PLUGIN_DIRS])
+    if player_clients:
+        cmd.extend(["--extractor-args", f"youtube:player_client={player_clients}"])
     if os.path.isfile(COOKIE_FILE) and os.path.getsize(COOKIE_FILE) > 0:
         # 规避 yt-dlp 默认回写并覆写破坏主 Cookie 文件的行为，以及非 root/radiod 运行时的权限冲突
         try:
             worker_cookie = f"/tmp/radiod_yt_cookie_{os.getpid()}.txt"
-            shutil.copyfile(COOKIE_FILE, worker_cookie)
+            if not os.path.isfile(worker_cookie):
+                shutil.copyfile(COOKIE_FILE, worker_cookie)
+                _TEMP_COOKIE_FILES.append(worker_cookie)
             cmd.extend(["--cookies", worker_cookie])
         except Exception:
             cmd.extend(["--cookies", COOKIE_FILE])
@@ -455,6 +590,9 @@ def get_ytdlp_base_cmd() -> list[str]:
             with open(PROXY_FILE, "r", encoding="utf-8") as f:
                 proxy = f.read().strip()
                 if proxy:
+                    # 统一升级 socks5:// 为 socks5h://，确保远端 DNS 解析 (ATYP=3) 与桥接代理出口一致
+                    if proxy.startswith("socks5://"):
+                        proxy = "socks5h://" + proxy[len("socks5://"):]
                     cmd.extend(["--proxy", proxy])
         except Exception:
             pass
@@ -481,15 +619,19 @@ def cmd_list_video(args: list[str]):
     kind, val = parse_youtube_input(raw)
     target = f"https://www.youtube.com/watch?v={val}" if not val.startswith("http") else val
 
-    cmd = get_ytdlp_base_cmd() + [
-        "--no-playlist",
-        "--print", "%(id)s %(title)s",
-        target
-    ]
+    if is_warp_proxy():
+        ensure_warp_connected()
+
+    profiles = ["visionos", "mweb,default,android_vr"]
     proc = None
-    for attempt in range(2):
+    for attempt, prof in enumerate(profiles):
+        cmd = get_ytdlp_base_cmd(player_clients=prof) + [
+            "--no-playlist",
+            "--print", "%(id)s %(title)s",
+            target
+        ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+            proc = run_cmd_interruptible(cmd, timeout=25)
         except subprocess.TimeoutExpired:
             if attempt == 0 and trigger_warp_rotation():
                 continue
@@ -499,8 +641,8 @@ def cmd_list_video(args: list[str]):
 
         if proc.returncode == 0 and proc.stdout.strip():
             break
-        if is_bot_detection(proc.stderr) and trigger_warp_rotation():
-            continue
+        if is_bot_detection(proc.stderr):
+            trigger_warp_rotation()
 
     if not proc or (proc.returncode != 0 and not proc.stdout.strip()):
         err_msg = proc.stderr.strip()[:200] if proc else "未知错误"
@@ -524,6 +666,9 @@ def cmd_list_playlist(args: list[str]):
     raw = " ".join(args).strip()
     kind, val = parse_youtube_input(raw)
     target = f"https://www.youtube.com/playlist?list={val}" if not val.startswith("http") else val
+
+    if is_warp_proxy():
+        ensure_warp_connected()
 
     cmd = get_ytdlp_base_cmd() + [
         "--flat-playlist",
@@ -568,6 +713,9 @@ def cmd_search(args: list[str]):
     if not args:
         die("用法: youtube-helper search <关键词...>", 24)
     query = " ".join(args).strip()
+
+    if is_warp_proxy():
+        ensure_warp_connected()
 
     cmd = get_ytdlp_base_cmd() + [
         f"ytsearch20:{query}",
@@ -630,45 +778,74 @@ def cmd_list_search_cache():
         die(f"读取搜索缓存失败: {e}", 23)
 
 
-def get_audio_info(target_url: str) -> tuple[str, int]:
-    """提取纯音频流直链与时长 (秒)。支持风控自动重试 (最多 3 次)。"""
-    cmd = get_ytdlp_base_cmd() + [
-        "--no-playlist",
-        "--print", "%(duration)s",
-        "--print", "%(url)s",
-        "-f", "bestaudio/best",
-        target_url
+def wait_for_available_at(available_at: int):
+    """若 YouTube 返回的流带有前贴片计时锁 (available_at > now)，
+    必须等待倒计时结束后再发起直链拉流，否则 googlevideo.com 会立即返回 HTTP 403 Forbidden。
+    """
+    if not available_at or available_at <= 0:
+        return
+    wait_s = available_at - time.time() + 0.5
+    if 0.05 < wait_s <= 15.0:
+        log(f"等待 YouTube 流可用时间窗就绪 ({wait_s:.1f}s)...")
+        time.sleep(wait_s)
+
+
+def get_audio_info(target_url: str) -> tuple[str, int, int, str]:
+    """提取纯音频流直链、时长 (秒)、available_at 时间戳与 User-Agent。
+    采用多客户端分级回退策略:
+      1. visionos: 免贴片广告等待 (0s wait)，直出 Opus 160k HTTPS 直链 (~2s)
+      2. mweb,tv_samsung: 启用本地 bgutil GVS PoToken 突破机房人机验证
+      3. default,mweb,android_vr: 全客户端兜底 + WARP 出口轮换
+    """
+    if is_warp_proxy():
+        ensure_warp_connected()
+
+    client_profiles = [
+        "visionos",
+        "mweb,tv_samsung",
+        "default,mweb,android_vr",
     ]
 
     last_err = ""
-    for attempt in range(3):
+    for attempt, profile in enumerate(client_profiles):
+        cmd = get_ytdlp_base_cmd(player_clients=profile) + [
+            "--no-playlist",
+            "--print", "%(duration)s\t%(available_at)s\t%(http_headers.User-Agent)s\t%(url)s",
+            "-f", "bestaudio/best",
+            target_url
+        ]
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=25)
+            proc = run_cmd_interruptible(cmd, timeout=28)
         except subprocess.TimeoutExpired:
-            log(f"解析音频直链超时 (尝试 {attempt + 1}/3)")
-            if trigger_warp_rotation():
-                continue
-            die("解析音频直链超时", 23)
+            log(f"解析音频直链超时 (尝试 {attempt + 1}/{len(client_profiles)}, profile={profile})")
+            trigger_warp_rotation()
+            continue
         except Exception as e:
             die(f"解析音频直链失败: {e}", 23)
 
-        if proc.returncode == 0:
+        if proc.returncode == 0 and proc.stdout.strip():
             lines = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
-            if len(lines) >= 2:
-                dur_str, audio_url = lines[0], lines[1]
-                dur_sec = 0
-                try:
-                    dur_sec = int(float(dur_str))
-                except (ValueError, TypeError):
-                    dur_sec = 0
-                return audio_url, dur_sec
+            if lines:
+                parts = lines[0].split("\t", 3)
+                if len(parts) == 4 and parts[3].startswith("http"):
+                    dur_str, avail_str, ua, audio_url = parts
+                    try:
+                        dur_sec = int(float(dur_str))
+                    except (ValueError, TypeError):
+                        dur_sec = 0
+                    try:
+                        avail_at = int(float(avail_str))
+                    except (ValueError, TypeError):
+                        avail_at = 0
+                    return audio_url, dur_sec, avail_at, ua.strip()
 
         last_err = proc.stderr.strip()
         if is_bot_detection(last_err):
-            log(f"检测到 YouTube 风控 (尝试 {attempt + 1}/3): {last_err[:120]}")
-            if trigger_warp_rotation():
-                continue
-        time.sleep(1.0)
+            log(f"检测到 YouTube 风控 (尝试 {attempt + 1}/{len(client_profiles)}, profile={profile}): {last_err[:120]}")
+            if attempt >= 1:
+                trigger_warp_rotation()
+            continue
+        time.sleep(0.5)
 
     if is_bot_detection(last_err):
         log("检测到 YouTube 机房 IP 访问受限！需配置有效 Cookie 或代理")
@@ -679,7 +856,7 @@ def get_audio_info(target_url: str) -> tuple[str, int]:
 def cmd_stream(args: list[str]):
     """拉取纯音频流并通过 ffmpeg 转 s16le PCM 进入 FIFO。
     优先使用 6 小时直链缓存 + HTTP-to-SOCKS5 原生 Range Seek 实现秒跳与防风控，
-    若直链失效则自动平滑回退至原生 yt-dlp 管道拉流。
+    若直链失效则自动刷新直链或平滑回退至原生 yt-dlp 管道拉流。
     """
     if not args:
         die("用法: youtube-helper stream <video_id_or_url> [target_fifo] [start_time]", 24)
@@ -689,6 +866,23 @@ def cmd_stream(args: list[str]):
 
     kind, val = parse_youtube_input(raw)
     target_url = f"https://www.youtube.com/watch?v={val}" if not val.startswith("http") else val
+    prog_file = os.environ.get("RADIOD_PROGRESS_FILE", "/run/radiod/ffmpeg.progress")
+    dur_file = os.environ.get("RADIOD_DURATION_FILE", "/run/radiod/ffmpeg.duration")
+
+    def write_yt_duration(dur_sec):
+        try:
+            d = float(dur_sec or 0)
+            if d > 0:
+                tmp_d = f"{dur_file}.tmp.{os.getpid()}"
+                with open(tmp_d, "w", encoding="utf-8") as df:
+                    json.dump({"key": val, "duration": round(d, 1)}, df)
+                try:
+                    os.chmod(tmp_d, 0o644)
+                except OSError:
+                    pass
+                os.replace(tmp_d, dur_file)
+        except Exception:
+            pass
 
     af_filter = ""
     for sp_path in ("/var/lib/radiod/play_speed", "/run/radiod/play_speed"):
@@ -702,10 +896,11 @@ def cmd_stream(args: list[str]):
         except Exception:
             pass
 
-    def run_direct_ffmpeg(audio_url: str):
+    def run_direct_ffmpeg(audio_url: str, user_agent: str = ""):
         bridge_srv = None
         proxy_args = []
         if is_warp_proxy():
+            ensure_warp_connected()
             try:
                 bridge_srv, b_port = start_socks5_http_bridge(40000)
                 proxy_args = ["-http_proxy", f"http://127.0.0.1:{b_port}"]
@@ -720,14 +915,23 @@ def cmd_stream(args: list[str]):
             except Exception:
                 pass
 
+        try:
+            if os.path.exists(prog_file):
+                os.unlink(prog_file)
+        except OSError:
+            pass
+
         ffmpeg_cmd = [
             "ffmpeg",
             "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
+            "-stats_period", "0.5", "-progress", prog_file,
             "-reconnect", "1",
             "-reconnect_streamed", "1",
             "-reconnect_delay_max", "5",
             "-rw_timeout", "30000000",
         ]
+        if user_agent and user_agent != "NA":
+            ffmpeg_cmd.extend(["-user_agent", user_agent])
         ffmpeg_cmd.extend(proxy_args)
         if ss:
             ffmpeg_cmd.extend(["-ss", ss])
@@ -743,15 +947,13 @@ def cmd_stream(args: list[str]):
         ])
 
         p_ff = subprocess.Popen(ffmpeg_cmd, stderr=subprocess.PIPE)
+        _ACTIVE_PROCS.append(p_ff)
 
         def handle_signal(sig, frame):
-            try:
-                p_ff.terminate()
-            except OSError:
-                pass
             if bridge_srv:
                 try: bridge_srv.close()
                 except OSError: pass
+            _cleanup_all()
             sys.exit(0)
 
         signal.signal(signal.SIGTERM, handle_signal)
@@ -762,6 +964,8 @@ def cmd_stream(args: list[str]):
             _, err = p_ff.communicate(timeout=3)
         except Exception:
             err = b""
+        if p_ff in _ACTIVE_PROCS:
+            _ACTIVE_PROCS.remove(p_ff)
         err_text = err.decode(errors="replace").strip() if err else ""
 
         if bridge_srv:
@@ -770,19 +974,26 @@ def cmd_stream(args: list[str]):
 
         return ret, err_text
 
-    def run_pipeline():
-        ytdlp_cmd = get_ytdlp_base_cmd() + [
+    def run_pipeline(clients: str = "visionos,mweb,default"):
+        ytdlp_cmd = get_ytdlp_base_cmd(player_clients=clients) + [
             "--no-playlist",
             "-f", "bestaudio/best",
-            "-q",
+            "--no-progress",
             "--no-warnings",
             "-o", "-",
             target_url
         ]
 
+        try:
+            if os.path.exists(prog_file):
+                os.unlink(prog_file)
+        except OSError:
+            pass
+
         ffmpeg_cmd = [
             "ffmpeg",
             "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
+            "-stats_period", "0.5", "-progress", prog_file,
             "-rw_timeout", "30000000",
         ]
         if ss:
@@ -801,16 +1012,10 @@ def cmd_stream(args: list[str]):
         p_dlp = subprocess.Popen(ytdlp_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         p_ff = subprocess.Popen(ffmpeg_cmd, stdin=p_dlp.stdout)
         p_dlp.stdout.close()
+        _ACTIVE_PROCS.extend([p_dlp, p_ff])
 
         def handle_signal(sig, frame):
-            try:
-                p_ff.terminate()
-            except OSError:
-                pass
-            try:
-                p_dlp.terminate()
-            except OSError:
-                pass
+            _cleanup_all()
             sys.exit(0)
 
         signal.signal(signal.SIGTERM, handle_signal)
@@ -824,40 +1029,53 @@ def cmd_stream(args: list[str]):
             p_dlp.kill()
             _, err = p_dlp.communicate()
 
+        for p in (p_dlp, p_ff):
+            if p in _ACTIVE_PROCS:
+                _ACTIVE_PROCS.remove(p)
+
         err_text = err.decode(errors="replace").strip() if err else ""
         return ret, err_text
 
     # 1. 尝试直链 Range Seek (针对快进与长视频秒开，免去每次调用 yt-dlp 避免人机风控)
-    cached_url = load_cached_audio_url(val)
-    if not cached_url:
-        try:
-            url, dur = get_audio_info(target_url)
-            save_cached_audio_url(val, url, dur)
-            cached_url = url
-        except SystemExit:
-            cached_url = None
-        except Exception as e:
-            log(f"解析直链异常: {e}")
-            cached_url = None
-
-    if cached_url:
-        ret, err_text = run_direct_ffmpeg(cached_url)
+    cached = load_cached_audio_url(val)
+    if cached:
+        write_yt_duration(cached.get("duration", 0))
+        wait_for_available_at(cached.get("available_at", 0))
+        ret, err_text = run_direct_ffmpeg(cached["url"], cached.get("user_agent", ""))
         if ret == 0:
             sys.exit(0)
-        # 直链失效或异常 (如 403 Forbidden / 超时)，清缓存并降级
+        # 缓存直链可能因出口 IP 变更或提前过期而 403，清理缓存并重新提取新鲜直链
+        invalidate_cached_audio_url(val)
+        log(f"缓存直链已失效 (rc={ret})，正在重新提取新鲜音频直链...")
+
+    fresh_info = None
+    try:
+        url, dur, avail_at, ua = get_audio_info(target_url)
+        save_cached_audio_url(val, url, dur, avail_at, ua)
+        write_yt_duration(dur)
+        fresh_info = {"url": url, "available_at": avail_at, "user_agent": ua}
+    except SystemExit:
+        fresh_info = None
+    except Exception as e:
+        log(f"解析直链异常: {e}")
+        fresh_info = None
+
+    if fresh_info:
+        wait_for_available_at(fresh_info["available_at"])
+        ret, err_text = run_direct_ffmpeg(fresh_info["url"], fresh_info["user_agent"])
+        if ret == 0:
+            sys.exit(0)
         invalidate_cached_audio_url(val)
         log(f"直链直接推流退出 (rc={ret}): {err_text[:120]}, 回退至原生 yt-dlp 管道...")
-        if is_bot_detection(err_text):
-            trigger_warp_rotation()
 
     # 2. 兜底回退：原生 yt-dlp 管道拉流
-    ret, err_text = run_pipeline()
+    ret, err_text = run_pipeline("visionos,mweb,default")
 
     # 若遇到人机风控拦截且启用 WARP 代理，自动轮换出口 IP 并立即接力重试一次
     if ret != 0 and is_bot_detection(err_text):
         if trigger_warp_rotation():
             log("已轮换 WARP 出口 IP 与刷新 PoToken，正在重试拉流...")
-            ret, err_text = run_pipeline()
+            ret, err_text = run_pipeline("mweb,default,android_vr")
 
     if ret != 0:
         if is_bot_detection(err_text):

@@ -192,7 +192,12 @@ case "${1:-status}" in
             esac
             _cur_sp="$(cat /var/lib/radiod/play_speed 2>/dev/null || cat /run/radiod/play_speed 2>/dev/null || echo '1.0')"
             _cur_vol="$(cat /var/lib/radiod/bus_volume 2>/dev/null || echo '1.0')"
-            echo "状态更新于 ${ago}s 前  (播放倍速: ${_cur_sp}x | 音量增益: ${_cur_vol}x)"
+            _cur_lst="$(cat /run/radiod/listeners 2>/dev/null || echo '0')"
+            if [ -f /run/radiod/idle.on ]; then
+                echo "状态更新于 ${ago}s 前  (在线听众: ${_cur_lst} 人 [⏸ 0听众待机暂停] | 播放倍速: ${_cur_sp}x | 音量增益: ${_cur_vol}x)"
+            else
+                echo "状态更新于 ${ago}s 前  (在线听众: ${_cur_lst} 人 | 播放倍速: ${_cur_sp}x | 音量增益: ${_cur_vol}x)"
+            fi
             # 最近一次控制命令的处理结果 (radiod 写 /run/radiod/cmd.result: ts|OK/FAIL|文本)
             if [ -r "$CMD_RESULT" ]; then
                 IFS='|' read -r _rts _rstatus _rtext < <(tail -1 "$CMD_RESULT")
@@ -529,8 +534,8 @@ if m_id: print(m_id.group(1)); sys.exit(0)
                 case "$permalink" in
                     repeat|loop|seq|shuffle) ord="$permalink"; permalink="$SC_DEFAULT_LIKES" ;;
                 esac
-                # 支持直接传入主页链接如 https://soundcloud.com/plusdrei
-                permalink=$(sed -E 's|https?://(m\.)?soundcloud\.com/||; s|/.*||' <<<"$permalink")
+                # 支持直接传入主页或 /likes 链接如 https://soundcloud.com/gabrielananda/likes
+                permalink=$(sed -E 's/^@//; s#https?://(www\.|m\.)?soundcloud\.com/##; s/[/?#].*//' <<<"$permalink")
                 case "$permalink" in
                     ''|*[!A-Za-z0-9_-]*) echo "用户名非法 (A-Za-z0-9_-): $permalink" >&2; exit 1 ;;
                 esac
@@ -977,14 +982,16 @@ if offset_file.exists():
     try: data = json.loads(offset_file.read_text())
     except: pass
 old_sp = float(data.get("speed") or cur_sp or 1.0)
-if data.get("track") == src_file and src_file and track_ts <= data.get("base_ts", 0) + 10:
-    cur = int(float(data.get("base_sec", 0)) + max(0.0, now - float(data.get("base_ts", now))) * old_sp)
+is_paused = bool(data.get("paused")) or pathlib.Path("/run/radiod/idle.on").exists()
+if data.get("track") == src_file and src_file and (is_paused or track_ts <= data.get("base_ts", 0) + 10):
+    elapsed = 0.0 if is_paused else max(0.0, now - float(data.get("base_ts", now))) * old_sp
+    cur = int(float(data.get("base_sec", 0)) + elapsed)
 else:
-    cur = int(max(0.0, now - track_ts) * cur_sp) if track_ts else 0
+    cur = int(max(0.0, now - track_ts) * cur_sp) if (track_ts and not is_paused) else 0
 target = max(0, cur + sec)
 hms = f"{target//3600:02d}:{(target%3600)//60:02d}:{target%60:02d}"
 try:
-    offset_file.write_text(json.dumps({"track": src_file, "base_sec": target, "base_ts": int(now), "speed": cur_sp}))
+    offset_file.write_text(json.dumps({"track": src_file, "base_sec": target, "base_ts": int(now), "speed": cur_sp, "paused": is_paused}))
     try: offset_file.chmod(0o666)
     except: pass
 except: pass
@@ -1083,14 +1090,16 @@ if offset_file.exists():
     try: data = json.loads(offset_file.read_text())
     except: pass
 eff_old_sp = float(data.get("speed") or old_sp or 1.0)
-if data.get("track") == src_file and src_file and track_ts <= data.get("base_ts", 0) + 10:
-    cur = int(float(data.get("base_sec", 0)) + max(0.0, now - float(data.get("base_ts", now))) * eff_old_sp)
+is_paused = bool(data.get("paused")) or pathlib.Path("/run/radiod/idle.on").exists()
+if data.get("track") == src_file and src_file and (is_paused or track_ts <= data.get("base_ts", 0) + 10):
+    elapsed = 0.0 if is_paused else max(0.0, now - float(data.get("base_ts", now))) * eff_old_sp
+    cur = int(float(data.get("base_sec", 0)) + elapsed)
 else:
-    cur = int(max(0.0, now - track_ts) * old_sp) if track_ts else 0
+    cur = int(max(0.0, now - track_ts) * old_sp) if (track_ts and not is_paused) else 0
 cur = max(0, cur)
 hms = f"{cur//3600:02d}:{(cur%3600)//60:02d}:{cur%60:02d}"
 try:
-    offset_file.write_text(json.dumps({"track": src_file, "base_sec": cur, "base_ts": int(now), "speed": sp}))
+    offset_file.write_text(json.dumps({"track": src_file, "base_sec": cur, "base_ts": int(now), "speed": sp, "paused": is_paused}))
     offset_file.chmod(0o666)
 except: pass
 with fifo.open("w") as f:

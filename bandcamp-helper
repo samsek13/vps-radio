@@ -421,7 +421,11 @@ def extract_stream_url(target_url: str) -> tuple[str, str]:
 
     stream_url = file_dict.get("mp3-128")
     title = clean_title(target_track.get("title"), default="未知曲目")
-    return stream_url, f"{artist} - {title}"
+    try:
+        dur_sec = float(target_track.get("duration") or 0)
+    except (ValueError, TypeError):
+        dur_sec = 0.0
+    return stream_url, f"{artist} - {title}", dur_sec
 
 
 def cmd_stream(args: list[str]):
@@ -432,8 +436,22 @@ def cmd_stream(args: list[str]):
     fifo = args[1].strip().strip("'\"") if len(args) > 1 else AUDIO_FIFO
     ss = args[2].strip().strip("'\"") if len(args) > 2 else ""
 
-    stream_url, track_desc = extract_stream_url(raw)
+    stream_url, track_desc, dur_sec = extract_stream_url(raw)
     log(f"开始拉流: {track_desc}")
+    prog_file = os.environ.get("RADIOD_PROGRESS_FILE", "/run/radiod/ffmpeg.progress")
+    dur_file = os.environ.get("RADIOD_DURATION_FILE", "/run/radiod/ffmpeg.duration")
+    if dur_sec > 0:
+        try:
+            tmp_d = f"{dur_file}.tmp.{os.getpid()}"
+            with open(tmp_d, "w", encoding="utf-8") as df:
+                json.dump({"key": raw, "duration": round(dur_sec, 1)}, df)
+            try:
+                os.chmod(tmp_d, 0o644)
+            except OSError:
+                pass
+            os.replace(tmp_d, dur_file)
+        except Exception:
+            pass
 
     af_filter = ""
     for sp_path in ("/var/lib/radiod/play_speed", "/run/radiod/play_speed"):
@@ -453,6 +471,8 @@ def cmd_stream(args: list[str]):
         "-loglevel", "warning",
         "-nostdin",
         "-y",
+        "-stats_period", "0.5",
+        "-progress", prog_file,
         "-rw_timeout", "15000000",
         "-user_agent", DEFAULT_UA,
     ]

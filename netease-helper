@@ -178,8 +178,8 @@ cmd_login_status() {
 }
 
 # ---------- URL 解析 / 拉流 ----------
-resolve_url() {  # resolve_url <歌曲id> → URL 到 stdout; 不可播 exit 22; API 异常 exit 23
-    local id="$1" j d0 url
+resolve_url() {  # resolve_url <歌曲id> [orig_key] → URL 到 stdout; 不可播 exit 22; API 异常 exit 23
+    local id="$1" orig_key="${2:-$1}" j d0 url dur_ms dur_sec tmp_dur
     j=$(napi "/api/song/enhance/player/url?ids=[$id]&br=999000")
     [ "$(jq -r '.code // -1' <<<"$j" 2>/dev/null)" = 200 ] \
         || die "取链接接口异常: $(head -c 100 <<<"$j")"
@@ -193,7 +193,7 @@ resolve_url() {  # resolve_url <歌曲id> → URL 到 stdout; 不可播 exit 22;
         mtid=$(jq -r '.program.mainTrackId // empty' <<<"$pj" 2>/dev/null)
         if [ -n "$mtid" ] && [ "$mtid" != "$id" ]; then
             log "id=$id 是节目 ID, 自动映射至 mainTrackId=$mtid"
-            resolve_url "$mtid"
+            resolve_url "$mtid" "$orig_key"
             return $?
         fi
         log "id=$id 不可播: code=$(jq -r '.code' <<<"$d0") fee=$(jq -r '.fee' <<<"$d0") (无权/下架)"
@@ -202,6 +202,17 @@ resolve_url() {  # resolve_url <歌曲id> → URL 到 stdout; 不可播 exit 22;
     if [ "$(jq -r '.freeTrialInfo // empty' <<<"$d0")" != "" ]; then
         log "id=$id 是 30s 试听片段, 跳过 (fee=$(jq -r '.fee' <<<"$d0"))"
         return 22
+    fi
+    if [ -n "${RADIOD_DURATION_FILE:-}" ]; then
+        dur_ms=$(jq -r '.time // 0' <<<"$d0" 2>/dev/null || echo 0)
+        if [[ "$dur_ms" =~ ^[0-9]+$ ]] && [ "$dur_ms" -gt 0 ]; then
+            dur_sec=$(awk -v ms="$dur_ms" 'BEGIN { printf "%.1f", ms / 1000.0 }')
+            tmp_dur="${RADIOD_DURATION_FILE}.tmp.$$"
+            if jq -nc --arg k "$orig_key" --argjson d "$dur_sec" '{key:$k,duration:$d}' > "$tmp_dur" 2>/dev/null; then
+                chmod 644 "$tmp_dur" 2>/dev/null || true
+                mv -f "$tmp_dur" "$RADIOD_DURATION_FILE" 2>/dev/null || rm -f "$tmp_dur" 2>/dev/null || true
+            fi
+        fi
     fi
     printf '%s' "$url"
 }
@@ -237,8 +248,10 @@ cmd_stream() {  # 解析失败秒退非 0 → radiod 主循环按"音源快速�
     [ -n "$af_str" ] && af_args=(-af "$af_str")
     # exec: PID 不变 → radiod 的 SRC_PID/term_kill/wait 语义与 file 源完全同构
     # -rw_timeout 15s: CDN 挂起时 ffmpeg 必退非 0, 不留死寂
+    local prog_file="${RADIOD_PROGRESS_FILE:-/run/radiod/ffmpeg.progress}"
     exec ffmpeg \
         -hide_banner -loglevel warning -nostdin -y \
+        -stats_period 0.5 -progress "$prog_file" \
         -rw_timeout 15000000 \
         "${ss_args[@]}" \
         -i "$url" \

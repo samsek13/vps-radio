@@ -543,6 +543,21 @@ def cmd_stream(args: list[str]):
 
     audio_url, deadline_sec, total_duration = get_playurl(bvid, cid)
     hdr = f"Referer: {REFERER}\r\nUser-Agent: {USER_AGENT}\r\n"
+    prog_file = os.environ.get("RADIOD_PROGRESS_FILE", "/run/radiod/ffmpeg.progress")
+    dur_file = os.environ.get("RADIOD_DURATION_FILE", "/run/radiod/ffmpeg.duration")
+    relay_offset_file = os.environ.get("RADIOD_RELAY_OFFSET_FILE", "/run/radiod/ffmpeg.relay_offset")
+    if total_duration and total_duration > 0:
+        try:
+            tmp_d = f"{dur_file}.tmp.{os.getpid()}"
+            with open(tmp_d, "w", encoding="utf-8") as df:
+                json.dump({"key": target, "duration": round(float(total_duration), 1)}, df)
+            try:
+                os.chmod(tmp_d, 0o644)
+            except OSError:
+                pass
+            os.replace(tmp_d, dur_file)
+        except Exception:
+            pass
 
     # 解析起始偏移秒数
     start_sec = 0
@@ -580,6 +595,7 @@ def cmd_stream(args: list[str]):
         cmd = [
             "ffmpeg",
             "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
+            "-stats_period", "0.5", "-progress", prog_file,
             "-rw_timeout", "15000000",
             "-reconnect", "1",
             "-reconnect_streamed", "1",
@@ -605,9 +621,26 @@ def cmd_stream(args: list[str]):
     current_offset = int(start_sec)
 
     while True:
+        try:
+            if os.path.exists(prog_file):
+                os.unlink(prog_file)
+        except OSError:
+            pass
+        try:
+            tmp_r = f"{relay_offset_file}.tmp.{os.getpid()}"
+            with open(tmp_r, "w", encoding="utf-8") as rf:
+                rf.write(str(int(current_offset)))
+            try:
+                os.chmod(tmp_r, 0o644)
+            except OSError:
+                pass
+            os.replace(tmp_r, relay_offset_file)
+        except OSError:
+            pass
         cmd = [
             "ffmpeg",
             "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
+            "-stats_period", "0.5", "-progress", prog_file,
             "-rw_timeout", "15000000",
             "-reconnect", "1",
             "-reconnect_streamed", "1",

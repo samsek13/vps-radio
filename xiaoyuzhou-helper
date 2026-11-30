@@ -835,6 +835,21 @@ def cmd_stream(args: list[str]):
     stream_url = info["url"]
     total_duration = int(info.get("duration") or 0)
     track_desc = info.get("title") or eid
+    prog_file = os.environ.get("RADIOD_PROGRESS_FILE", "/run/radiod/ffmpeg.progress")
+    dur_file = os.environ.get("RADIOD_DURATION_FILE", "/run/radiod/ffmpeg.duration")
+    relay_offset_file = os.environ.get("RADIOD_RELAY_OFFSET_FILE", "/run/radiod/ffmpeg.relay_offset")
+    if total_duration > 0:
+        try:
+            tmp_d = f"{dur_file}.tmp.{os.getpid()}"
+            with open(tmp_d, "w", encoding="utf-8") as df:
+                json.dump({"key": eid, "duration": round(float(total_duration), 1)}, df)
+            try:
+                os.chmod(tmp_d, 0o644)
+            except OSError:
+                pass
+            os.replace(tmp_d, dur_file)
+        except Exception:
+            pass
 
     speed_val = 1.0
     af_filter = ""
@@ -863,6 +878,8 @@ def cmd_stream(args: list[str]):
             "-loglevel", "warning",
             "-nostdin",
             "-y",
+            "-stats_period", "0.5",
+            "-progress", prog_file,
             "-rw_timeout", "15000000",
             "-reconnect", "1",
             "-reconnect_streamed", "1",
@@ -903,12 +920,30 @@ def cmd_stream(args: list[str]):
     # 超长播客 (>2h 或未知时长): 启动 Supervisor 断点接力守护，防止长连接意外中断导致跳集
     current_offset = start_sec
     while True:
+        try:
+            if os.path.exists(prog_file):
+                os.unlink(prog_file)
+        except OSError:
+            pass
+        try:
+            tmp_r = f"{relay_offset_file}.tmp.{os.getpid()}"
+            with open(tmp_r, "w", encoding="utf-8") as rf:
+                rf.write(str(int(current_offset)))
+            try:
+                os.chmod(tmp_r, 0o644)
+            except OSError:
+                pass
+            os.replace(tmp_r, relay_offset_file)
+        except OSError:
+            pass
         ffmpeg_cmd = [
             "ffmpeg",
             "-hide_banner",
             "-loglevel", "warning",
             "-nostdin",
             "-y",
+            "-stats_period", "0.5",
+            "-progress", prog_file,
             "-rw_timeout", "15000000",
             "-reconnect", "1",
             "-reconnect_streamed", "1",

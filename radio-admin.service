@@ -1,7 +1,7 @@
 [Unit]
 Description=VPS Radio admin panel backend (python3, 127.0.0.1:8811, behind Caddy /admin basic_auth)
 After=network.target radiod.service
-PartOf=radiod.service
+Wants=radiod.service
 
 [Service]
 Type=simple
@@ -17,7 +17,7 @@ ProtectSystem=strict
 ProtectHome=true
 # 显式双向绑定与读写授权，彻底杜绝 systemd 255 私有命名空间下 /run/radiod 降级为 EROFS
 BindPaths=/run/radiod
-ReadWritePaths=/run/radiod /var/lib/radiod
+ReadWritePaths=/run/radiod /var/lib/radiod /run/cloudflare-warp
 RuntimeDirectory=radiod
 RuntimeDirectoryMode=0775
 RuntimeDirectoryPreserve=yes

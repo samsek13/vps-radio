@@ -28,8 +28,10 @@ set -uo pipefail
 
 LIBRESPOT_NAME="VPS Radio"
 SPOTIFY_BITRATE="320"       # Spotify→VPS 段码率 (320=最高音质)
-OPUS_BITRATE="128k"         # VPS→听众段 (128k Opus 音乐已很好; 上行紧张降到 96k/64k)
+OPUS_BITRATE="128k"         # WebRTC 主编码 (128k Opus 立体声)
+AAC_BITRATE="160k"          # HLS 通用编码 (160k AAC-LC 立体声, 全平台含 iOS/macOS Safari 原生支持)
 RTSP_IN="rtsp://127.0.0.1:8554/live"
+RTSP_HLS_IN="rtsp://127.0.0.1:8554/live_hls"
 CACHE_DIR="/var/lib/radiod"
 MEDIA_DIR="/var/lib/radiod/media"
 RUN_DIR="/run/radiod"                  # systemd RuntimeDirectory, radioctl 与本脚本共享
@@ -89,7 +91,7 @@ if [ -n "${FORCE_LOGIN:-}" ]; then
         --enable-oauth
 fi
 
-# ---------- 音频总线: ffmpeg -re 从 FIFO 读 s16le/44.1k/立体声 裸PCM, 编 Opus 推 RTSP ----------
+# ---------- 音频总线: ffmpeg -re 从 FIFO 读 s16le/44.1k/立体声 裸PCM, 双路编 Opus(/live, WebRTC) + AAC-LC(/live_hls, 全平台 HLS) 推 RTSP ----------
 # -re 至关重要: 按实时速率读 → 音源为 librespot 时播放进度 1:1 (librespot 按"已写字节"
 #   算进度, 不限速则整首歌几秒内"播完"→ 疯狂切歌, librespot issue #521);
 #   文件音源则靠 FIFO 背压自然限速 (写满 64KB → 写者阻塞, 无需 -re)
@@ -107,9 +109,9 @@ ffmpeg \
     -hide_banner -loglevel warning \
     -re \
     -f s16le -ar 44100 -ch_layout stereo -i "$AUDIO_FIFO" \
-    -af "azmq,volume@vol=volume=${VOL_VAL}:eval=frame,alimiter=limit=0.98" \
-    -c:a libopus -b:a "$OPUS_BITRATE" \
-    -f rtsp "$RTSP_IN" &
+    -filter_complex "[0:a]azmq,volume@vol=volume=${VOL_VAL}:eval=frame,alimiter=limit=0.98,asplit=2[a_opus][a_aac]" \
+    -map "[a_opus]" -c:a libopus -b:a "$OPUS_BITRATE" -f rtsp -rtsp_transport tcp "$RTSP_IN" \
+    -map "[a_aac]" -c:a aac -profile:a aac_low -ar 44100 -ac 2 -b:a "$AAC_BITRATE" -f rtsp -rtsp_transport tcp "$RTSP_HLS_IN" &
 BUS_PID=$!
 
 # O_RDWR 打开 FIFO 既不阻塞又常持读写两端 → 换源无缝的关键
@@ -129,11 +131,47 @@ FIFO_CAPA="$(python3 -c 'import fcntl; fcntl.fcntl(3, fcntl.F_SETPIPE_SZ, 512*10
 # gap 信号: 本脚本 touch /run/radiod/gap.on → filler 补静音; 新源出声 (FIFO 水位涨)
 # 或 30s 超时 (spotify 空闲) → filler 自清标志退役。filler 缺席则静默跳过, 无损音质。
 GAP_FLAG="$RUN_DIR/gap.on"
+IDLE_FLAG="$RUN_DIR/idle.on"
+LISTENERS_FILE="$RUN_DIR/listeners"
+RESUME_STATE_FILE="$RUN_DIR/resume_state"
+RESUME_CHECKPOINT_FILE="$CACHE_DIR/resume_checkpoint"
+SEEK_OFFSET_FILE="$RUN_DIR/seek_offset"
+FFMPEG_PROGRESS_FILE="$RUN_DIR/ffmpeg.progress"
+FFMPEG_DURATION_FILE="$RUN_DIR/ffmpeg.duration"
+FFMPEG_RELAY_OFFSET_FILE="$RUN_DIR/ffmpeg.relay_offset"
+SPOTIFY_POS_FILE="$RUN_DIR/spotify_pos.json"
+export RADIOD_PROGRESS_FILE="$FFMPEG_PROGRESS_FILE"
+export RADIOD_DURATION_FILE="$FFMPEG_DURATION_FILE"
+export RADIOD_RELAY_OFFSET_FILE="$FFMPEG_RELAY_OFFSET_FILE"
+export RADIOD_SPOTIFY_POS_FILE="$SPOTIFY_POS_FILE"
 FILL_PID=""
 if [ -x /usr/local/bin/radio-silence-fill ]; then
     python3 /usr/local/bin/radio-silence-fill &   # 继承 fd 3 (音频 FIFO)
     FILL_PID=$!
 fi
+
+SPOTIFY_ACTIVE_FLAG="$RUN_DIR/spotify.active"
+SPOTIFY_RESTART_FLAG="$RUN_DIR/spotify.restart"
+SPOTIFY_STREAMING_FLAG="$RUN_DIR/spotify.streaming"
+SPOTIFY_DEACT_FILE="$RUN_DIR/spotify.deactivated_ts"
+SPOTIFY_LAST_TRACK_FILE="$RUN_DIR/spotify_last_track"
+SKIP_SPOTIFY_PAUSE_ON_STOP=0
+rm -f "$SPOTIFY_ACTIVE_FLAG" "$SPOTIFY_RESTART_FLAG" "$SPOTIFY_STREAMING_FLAG" 2>/dev/null || true
+
+SPOTIFY_ROUTER_PID=""
+start_spotify_router() {
+    if [ -x /usr/local/bin/radio-spotify-router ]; then
+        AUDIO_FIFO="$AUDIO_FIFO" \
+        LIBRESPOT_NAME="$LIBRESPOT_NAME" \
+        SPOTIFY_BITRATE="$SPOTIFY_BITRATE" \
+        CACHE_DIR="$CACHE_DIR" \
+        SPOTIFY_EVENT_HELPER="$SPOTIFY_EVENT_HELPER" \
+        SPOTIFY_HELPER="$SPOTIFY_HELPER" \
+        python3 /usr/local/bin/radio-spotify-router 3>&- 4>&- &
+        SPOTIFY_ROUTER_PID=$!
+    fi
+}
+start_spotify_router
 
 # 命令 FIFO (O_RDWR 同理); systemd 下 /run/radiod 由 RuntimeDirectory 保证存在,
 # 手动前台调试时可能建不了 (radiod 无权写 /run) → 跳过, 只影响 radioctl 不影响音频
@@ -196,6 +234,18 @@ PLAY_ORDER="shuffle"        # shuffle | seq
 SKIP_PENDING=0              # skip 命令杀的音源不计入连败
 TRACK_START_SS=0            # 当前曲目启动偏移量 (秒)
 TRACK_START_TS=0            # 当前曲目启动时间戳 (秒)
+PAUSED_BY_IDLE=0            # 1=因在线听众 0 人暂停待机; 0=正常播放
+PAUSED_SS=0                 # 暂停待机时记录的当前曲目播放秒数
+SPOTIFY_IDLE_PAUSED=0       # 1=Spotify 因 0 听众已由本脚本触发 pause
+LAST_SPOTIFY_RECONNECT_TS=0 # 上次自动重连 librespot 的时间戳 (节流)
+LAST_SPOTIFY_RESUME_TS=0    # 上次触发 Spotify idle-resume 的时间戳
+SPOTIFY_RESUME_RETRIED=0    # 单次唤醒内 librespot 闪断自动重建标记
+STARTUP_SS=""               # 重启/冷启续播时点 (hh:mm:ss)
+STARTUP_RESUME_FILE=""      # 启动续播目标曲目标识 (匹配后才应用 STARTUP_SS)
+STARTUP_SS_MATCHED=""       # consume_startup_ss 返回值 (避免子壳吞掉状态清空)
+SEEK_RETRY_SS=""            # 最近一次 seek/idle-resume 时点 (瞬时失败重试一次)
+SEEK_RETRIED_ONCE=0         # 单次 seek/idle-resume 是否已携带原断点重试过
+INTERNAL_CMD=0              # 1=内部状态同步命令 (不覆写 cmd.result)
 
 parse_ss_to_sec() {
     local raw="${1:-0}"
@@ -224,13 +274,151 @@ format_hms() {
     printf "%02d:%02d:%02d" "$h" "$m" "$s"
 }
 
+calc_live_pos_sec() {
+    local now_ts elapsed=0 cur_sp base_ss="${TRACK_START_SS:-0}" scaled_elapsed cur_pos relay_ss=""
+    now_ts=$(date +%s)
+    if [ "${TRACK_START_TS:-0}" -gt 0 ]; then
+        elapsed=$((now_ts - TRACK_START_TS))
+        [ "$elapsed" -lt 0 ] && elapsed=0
+    fi
+    if [ -s "$FFMPEG_RELAY_OFFSET_FILE" ]; then
+        relay_ss=$(tr -d '[:space:]' < "$FFMPEG_RELAY_OFFSET_FILE" 2>/dev/null || echo "")
+        [[ "$relay_ss" =~ ^[0-9]+$ ]] && base_ss="$relay_ss"
+    fi
+    cur_sp=$(get_play_speed)
+    if [ -s "$FFMPEG_PROGRESS_FILE" ]; then
+        cur_pos=$(python3 -c '
+import os, re, sys, time
+p, bss, sp = sys.argv[1], float(sys.argv[2] or 0), float(sys.argv[3] or 1.0)
+try:
+    st = os.stat(p)
+    with open(p, "rb") as f:
+        if st.st_size > 1024:
+            f.seek(st.st_size - 1024)
+        tail = f.read().decode("utf-8", "ignore")
+    matches = re.findall(r"out_time_us=(-?\d+)", tail)
+    if not matches:
+        print(int(max(0.0, bss)))
+        sys.exit(0)
+    us = int(matches[-1])
+    if us <= 0:
+        print(int(max(0.0, bss)))
+        sys.exit(0)
+    decoded = us / 1_000_000.0
+    age = max(0.0, time.time() - st.st_mtime)
+    fifo_cap = min(decoded, 524288.0 / 176400.0)
+    played_out = max(0.0, decoded - max(0.0, fifo_cap - age))
+    print(int(max(0.0, bss + played_out * sp)))
+except Exception:
+    sys.exit(1)
+' "$FFMPEG_PROGRESS_FILE" "$base_ss" "$cur_sp" 2>/dev/null || true)
+        if [[ "${cur_pos:-}" =~ ^[0-9]+$ ]]; then
+            echo "$cur_pos"
+            return
+        fi
+    fi
+    if [ "$elapsed" -le 12 ]; then
+        [ "$base_ss" -lt 0 ] && base_ss=0
+        echo "$base_ss"
+        return
+    fi
+    scaled_elapsed=$(awk -v e="$elapsed" -v s="$cur_sp" 'BEGIN { printf "%d", int(e * s) }' 2>/dev/null || echo "$elapsed")
+    cur_pos=$(( base_ss + scaled_elapsed ))
+    [ "$cur_pos" -lt 0 ] && cur_pos=0
+    echo "$cur_pos"
+}
+
+get_cur_pos_sec() {
+    if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+        echo "${PAUSED_SS:-0}"
+        return
+    fi
+    calc_live_pos_sec
+}
+
+save_resume_checkpoint() {
+    # save_resume_checkpoint <pos_sec> <paused_flag:0|1>
+    local pos_sec="${1:-0}" paused_flag="${2:-0}"
+    if [ -z "${SRC_NAME:-}" ] || [ "$SRC_NAME" = "none" ] || [ "$SRC_NAME" = "spotify" ]; then
+        return 0
+    fi
+    local now_ts payload target tmp
+    now_ts=$(date +%s)
+    payload=$(printf '%s|%s|%s|%s|%s|%s|%s\n' \
+        "$SRC_NAME" "${PLAY_DIR:-}" "${SRC_FILE:-}" "${PLAY_IDX:-0}" \
+        "${pos_sec:-0}" "$now_ts" "$paused_flag")
+    for target in "$RESUME_STATE_FILE" "$RESUME_CHECKPOINT_FILE"; do
+        tmp="${target}.tmp.$$"
+        if printf '%s\n' "$payload" > "$tmp" 2>/dev/null; then
+            chmod 644 "$tmp" 2>/dev/null || true
+            mv -f "$tmp" "$target" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+        fi
+    done
+}
+
+clear_resume_checkpoint() {
+    rm -f "$RESUME_STATE_FILE" "$RESUME_CHECKPOINT_FILE" 2>/dev/null || true
+    STARTUP_SS=""
+    STARTUP_RESUME_FILE=""
+}
+
+reset_ffmpeg_progress() {
+    rm -f "$FFMPEG_PROGRESS_FILE" "$FFMPEG_DURATION_FILE" "$FFMPEG_RELAY_OFFSET_FILE" 2>/dev/null || true
+}
+
+consume_startup_ss() {
+    local cur="${1:-}"
+    STARTUP_SS_MATCHED=""
+    if [ -n "${STARTUP_SS:-}" ]; then
+        if [ -z "${STARTUP_RESUME_FILE:-}" ] || [ "$cur" = "$STARTUP_RESUME_FILE" ]; then
+            STARTUP_SS_MATCHED="$STARTUP_SS"
+        fi
+    fi
+    STARTUP_SS=""
+    STARTUP_RESUME_FILE=""
+}
+
+apply_startup_resume_idx() {
+    [ -n "${STARTUP_RESUME_FILE:-}" ] || return 0
+    local _i
+    for _i in "${!PLAYLIST[@]}"; do
+        if [ "${PLAYLIST[$_i]}" = "$STARTUP_RESUME_FILE" ]; then
+            PLAY_IDX="$_i"
+            return 0
+        fi
+    done
+    return 1
+}
+
 write_state() {
+    local now_ts
+    now_ts="$(date +%s)"
     printf '%s|%s|%s|%s|%s|%s|%s\n' \
         "$SRC_NAME" "$PLAY_DIR" "$SRC_FILE" "$PLAY_IDX" "${#PLAYLIST[@]}" "$PLAY_ORDER" \
-        "$(date +%s)" > "$STATE_FILE"
+        "$now_ts" > "$STATE_FILE"
+    local cur_sp paused_json="false" base_sec="${TRACK_START_SS:-0}" base_ts="${TRACK_START_TS:-$now_ts}"
+    cur_sp="$(get_play_speed)"
+    if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+        paused_json="true"
+        base_sec="${PAUSED_SS:-0}"
+        base_ts="$now_ts"
+    elif [ "${base_ts:-0}" -le 0 ]; then
+        base_ts="$now_ts"
+    fi
+    python3 -c '
+import json, sys, os
+p, track, bsec, bts, sp, paused, sts = sys.argv[1:8]
+tmp = p + ".tmp." + str(os.getpid())
+with open(tmp, "w") as f:
+    json.dump({"track": track, "base_sec": int(bsec or 0), "base_ts": int(bts or 0), "speed": float(sp or 1.0), "paused": (paused == "true"), "state_ts": int(sts or 0)}, f)
+try: os.chmod(tmp, 0o666)
+except OSError: pass
+os.replace(tmp, p)
+' "$SEEK_OFFSET_FILE" "${SRC_FILE:-}" "$base_sec" "$base_ts" "$cur_sp" "$paused_json" "$now_ts" 2>/dev/null || true
 }
 
 write_last() {
+    [ "$SRC_NAME" = "spotify" ] && return 0
     if [ "$SRC_NAME" = "netease" ] || [ "$SRC_NAME" = "soundcloud" ] || [ "$SRC_NAME" = "bilibili" ] || [ "$SRC_NAME" = "youtube" ] || [ "$SRC_NAME" = "bandcamp" ] || [ "$SRC_NAME" = "xiaoyuzhou" ]; then
         # 第 5 字段 idx 仅 netease/soundcloud/bilibili/youtube/bandcamp/xiaoyuzhou 行有; 旧版 radiod 读到不认识的行不命中任何 case → 默认 spotify, 回滚安全
         printf '%s|%s|%s|%s|%s\n' "$SRC_NAME" "$PLAY_DIR" "${SRC_FILE:-}" "$PLAY_ORDER" "$PLAY_IDX" > "$LAST_SOURCE"
@@ -241,12 +429,14 @@ write_last() {
 
 term_kill() {
     # TERM → 1s 宽限 → KILL9 → 回收. ffmpeg 的信号处理带 SA_RESTART,
-    # 阻塞在 FIFO read 时 TERM 会被吞掉, 必须靠 KILL 兜底
+    # 阻塞在 FIFO read 时 TERM 会被吞掉, 必须靠 KILL 兜底; 同时清理直接子进程防孤儿写者
     local pid="$1"
     [ -n "$pid" ] || return 0
-    kill "$pid" 2>/dev/null
-    for _ in 1 2; do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-    kill -9 "$pid" 2>/dev/null
+    local children
+    children=$(pgrep -P "$pid" 2>/dev/null || true)
+    kill "$pid" $children 2>/dev/null
+    for _ in 1 2; do kill -0 "$pid" $children 2>/dev/null || break; sleep 0.5; done
+    kill -9 "$pid" $children 2>/dev/null
     wait "$pid" 2>/dev/null
     return 0
 }
@@ -270,12 +460,26 @@ finally:
 }
 
 stop_source() {
-    [ -n "$SRC_PID" ] || { PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0; NT_CTX=""; SC_CTX=""; XYZ_CTX=""; TRACK_START_SS=0; TRACK_START_TS=0; return 0; }
-    touch "$GAP_FLAG" 2>/dev/null   # 静音垫: 换源空窗总线不断粮
-    term_kill "$SRC_PID"
+    if [ "$SRC_NAME" = "spotify" ]; then
+        touch "$GAP_FLAG" 2>/dev/null || true
+        rm -f "$SPOTIFY_ACTIVE_FLAG" "$SPOTIFY_STREAMING_FLAG" 2>/dev/null || true
+        date +%s > "$SPOTIFY_DEACT_FILE" 2>/dev/null || true
+        if [ -n "$SRC_PID" ]; then
+            term_kill "$SRC_PID"
+        elif [ "${SKIP_SPOTIFY_PAUSE_ON_STOP:-0}" = 0 ] && [ -x "$SPOTIFY_HELPER" ]; then
+            ( "$SPOTIFY_HELPER" pause >/dev/null 2>&1 || true ) 3>&- 4>&- &
+        fi
+    elif [ -n "$SRC_PID" ]; then
+        touch "$GAP_FLAG" 2>/dev/null   # 静音垫: 换源空窗总线不断粮
+        term_kill "$SRC_PID"
+    fi
+    SKIP_SPOTIFY_PAUSE_ON_STOP=0
+    reset_ffmpeg_progress
     SRC_PID=""; SRC_NAME="none"; SRC_FILE=""
-    PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0; NT_CTX=""; SC_CTX=""; XYZ_CTX=""
-    TRACK_START_SS=0; TRACK_START_TS=0
+    PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0
+    NT_CTX=""; SC_CTX=""; BILI_CTX=""; YT_CTX=""; BC_CTX=""; XYZ_CTX=""
+    TRACK_START_SS=0; TRACK_START_TS=0; PAUSED_SS=0; SPOTIFY_IDLE_PAUSED=0
+    LAST_SPOTIFY_RESUME_TS=0; SPOTIFY_RESUME_RETRIED=0
 }
 
 
@@ -301,7 +505,18 @@ scan_folder() {
 start_spotify() {
     # Spotify Connect 接收端. pipe 后端输出固定 S16LE/44.1k/立体声, 与总线输入格式一致
     SRC_NAME="spotify"; SRC_FILE=""
-    TRACK_START_SS=0; TRACK_START_TS=$(date +%s)
+    if [ -s "$SPOTIFY_LAST_TRACK_FILE" ]; then
+        IFS= read -r SRC_FILE < "$SPOTIFY_LAST_TRACK_FILE" || SRC_FILE=""
+    fi
+    TRACK_START_SS=0; TRACK_START_TS=$(date +%s); PAUSED_SS=0
+    rm -f "$SPOTIFY_DEACT_FILE" 2>/dev/null || true
+    touch "$SPOTIFY_ACTIVE_FLAG" 2>/dev/null || true
+    if [ -n "${SPOTIFY_ROUTER_PID:-}" ] && kill -0 "$SPOTIFY_ROUTER_PID" 2>/dev/null; then
+        SRC_PID=""
+        write_state; write_last
+        log "source=spotify (router_pid=$SPOTIFY_ROUTER_PID)"
+        return 0
+    fi
     local event_args=()
     [ -x "$SPOTIFY_EVENT_HELPER" ] && event_args=(--onevent "$SPOTIFY_EVENT_HELPER")
     librespot \
@@ -317,19 +532,34 @@ start_spotify() {
 }
 
 start_file() {
-    # 单文件音源: 无限循环同一文件. -stream_loop -1 由 ffmpeg 内部 seek 回开头
+    # 单文件音源: 单遍播放, 播完由主循环无缝重启 (512KB FIFO 缓冲吸收 ~15ms 重启, 避免 -ss + -stream_loop -1 非单调 DTS 与进度溢出)
     # -y: FIFO 已存在, ffmpeg 对输出文件有"拒绝覆盖"保护, 不加会直接退出
     local f="$1" ss="${2:-}"
+    if [ -z "$ss" ] && [ -n "${STARTUP_SS:-}" ]; then
+        consume_startup_ss "$f"
+        ss="$STARTUP_SS_MATCHED"
+    fi
     SRC_NAME="file"; SRC_FILE="$f"
-    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}")
+    if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+        PAUSED_SS="$TRACK_START_SS"; TRACK_START_TS=0; SRC_PID=""
+        reset_ffmpeg_progress
+        touch "$IDLE_FLAG" 2>/dev/null || true
+        write_state; write_last; save_resume_checkpoint "$PAUSED_SS" 1
+        log "source=file($(basename "$f")) [0听众待机, 听众接入后即播]"
+        return 0
+    fi
+    TRACK_START_TS=$(date +%s); PAUSED_SS=0
+    reset_ffmpeg_progress
     local ss_args=() af_args=() af_str
     [ -n "$ss" ] && ss_args=(-ss "$ss")
     af_str=$(get_speed_af)
     [ -n "$af_str" ] && af_args=(-af "$af_str")
     ffmpeg \
         -hide_banner -loglevel warning -nostdin -y \
+        -stats_period 0.5 -progress "$FFMPEG_PROGRESS_FILE" \
         "${ss_args[@]}" \
-        -stream_loop -1 -i "$f" \
+        -i "$f" \
         -vn -map 0:a:0 \
         "${af_args[@]}" \
         -ac 2 -ar 44100 -f s16le \
@@ -343,14 +573,29 @@ start_track() {
     # folder 模式起当前下标的曲目 (无 -stream_loop: 播完退出 → 主循环前进到下一首)
     local ss="${1:-}"
     local f="${PLAYLIST[$PLAY_IDX]}"
+    if [ -z "$ss" ] && [ -n "${STARTUP_SS:-}" ]; then
+        consume_startup_ss "$f"
+        ss="$STARTUP_SS_MATCHED"
+    fi
     SRC_NAME="folder"; SRC_FILE="$f"
-    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}")
+    if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+        PAUSED_SS="$TRACK_START_SS"; TRACK_START_TS=0; SRC_PID=""
+        reset_ffmpeg_progress
+        touch "$IDLE_FLAG" 2>/dev/null || true
+        write_state; write_last; save_resume_checkpoint "$PAUSED_SS" 1
+        log "folder[$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: $(basename "$f") [0听众待机, 听众接入后即播]"
+        return 0
+    fi
+    TRACK_START_TS=$(date +%s); PAUSED_SS=0
+    reset_ffmpeg_progress
     local ss_args=() af_args=() af_str
     [ -n "$ss" ] && ss_args=(-ss "$ss")
     af_str=$(get_speed_af)
     [ -n "$af_str" ] && af_args=(-af "$af_str")
     ffmpeg \
         -hide_banner -loglevel warning -nostdin -y \
+        -stats_period 0.5 -progress "$FFMPEG_PROGRESS_FILE" \
         "${ss_args[@]}" \
         -i "$f" \
         -vn -map 0:a:0 \
@@ -372,10 +617,12 @@ start_folder() {
         return 1
     fi
     PLAY_DIR="$d"; PLAY_ORDER="$order"; PLAY_IDX=0
+    apply_startup_resume_idx || true
     start_track
 }
 
 advance_folder() {
+    clear_resume_checkpoint
     if [ "$PLAY_ORDER" = "repeat" ]; then
         if [ "$SKIP_PENDING" = 1 ]; then
             SKIP_PENDING=0
@@ -424,8 +671,22 @@ start_netease_track() {
     # 起当前下标曲目: helper 先 API 解析 URL 再 exec ffmpeg (PID 不变) → 与 file 源同构
     local ss="${1:-}"
     local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
+    if [ -z "$ss" ] && [ -n "${STARTUP_SS:-}" ]; then
+        consume_startup_ss "$entry"
+        ss="$STARTUP_SS_MATCHED"
+    fi
     SRC_NAME="netease"; SRC_FILE="$entry"
-    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}")
+    if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+        PAUSED_SS="$TRACK_START_SS"; TRACK_START_TS=0; SRC_PID=""
+        reset_ffmpeg_progress
+        touch "$IDLE_FLAG" 2>/dev/null || true
+        write_state; write_last; save_resume_checkpoint "$PAUSED_SS" 1
+        log "netease[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) [0听众待机, 听众接入后即播]"
+        return 0
+    fi
+    TRACK_START_TS=$(date +%s); PAUSED_SS=0
+    reset_ffmpeg_progress
     local helper_cmd=("$NETEASE_HELPER" stream "$id" "$AUDIO_FIFO")
     [ -n "$ss" ] && helper_cmd+=("$ss")
     "${helper_cmd[@]}" &
@@ -464,10 +725,12 @@ start_netease() {
     if [ "$start" -gt 0 ] 2>/dev/null && [ "$start" -lt "${#PLAYLIST[@]}" ]; then
         PLAY_IDX="$start"
     fi
+    apply_startup_resume_idx || true
     start_netease_track
 }
 
 advance_netease() {
+    clear_resume_checkpoint
     # 单曲循环: 重播当前曲目 (若收到 skip 信号则前进到下一首)
     if [ "$PLAY_ORDER" = "repeat" ]; then
         if [ "$SKIP_PENDING" = 1 ]; then
@@ -512,8 +775,9 @@ advance_netease() {
 }
 
 # ---------- soundcloud 音源 ----------
+_SC_NEW_LIST=()
 sc_load_list() {
-    # sc_load_list <ctx> [cid] → 填 PLAYLIST; 空 → return 1 (调用方决定回落)
+    # sc_load_list <ctx> [cid] → 填 _SC_NEW_LIST; 空 → return 1 (调用方决定回落, 不污染原 PLAYLIST)
     # ctx: likes (cid=permalink) | playlist (cid=歌单id) | track (cid=单曲id) | search (cid 无用, 读缓存)
     local ctx="$1" cid="${2:-}"
     local cmd=(list "$ctx")
@@ -521,8 +785,8 @@ sc_load_list() {
         likes|playlist|track) cmd+=("$cid") ;;
         search)         cmd[1]="search-cache" ;;   # helper 子命令名是 search-cache
     esac
-    mapfile -t PLAYLIST < <("$SOUNDCLOUD_HELPER" "${cmd[@]}" 2>/dev/null)
-    [ "${#PLAYLIST[@]}" -gt 0 ] || return 1
+    mapfile -t _SC_NEW_LIST < <("$SOUNDCLOUD_HELPER" "${cmd[@]}" 2>/dev/null)
+    [ "${#_SC_NEW_LIST[@]}" -gt 0 ] || return 1
     return 0
 }
 
@@ -530,8 +794,22 @@ start_soundcloud_track() {
     # 起当前下标曲目: helper 先 API 解析 URL 再 exec ffmpeg (PID 不变) → 与 file/netease 源同构
     local ss="${1:-}"
     local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
+    if [ -z "$ss" ] && [ -n "${STARTUP_SS:-}" ]; then
+        consume_startup_ss "$entry"
+        ss="$STARTUP_SS_MATCHED"
+    fi
     SRC_NAME="soundcloud"; SRC_FILE="$entry"
-    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}")
+    if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+        PAUSED_SS="$TRACK_START_SS"; TRACK_START_TS=0; SRC_PID=""
+        reset_ffmpeg_progress
+        touch "$IDLE_FLAG" 2>/dev/null || true
+        write_state; write_last; save_resume_checkpoint "$PAUSED_SS" 1
+        log "soundcloud[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) [0听众待机, 听众接入后即播]"
+        return 0
+    fi
+    TRACK_START_TS=$(date +%s); PAUSED_SS=0
+    reset_ffmpeg_progress
     local helper_cmd=("$SOUNDCLOUD_HELPER" stream "$id" "$AUDIO_FIFO")
     [ -n "$ss" ] && helper_cmd+=("$ss")
     "${helper_cmd[@]}" &
@@ -541,7 +819,7 @@ start_soundcloud_track() {
 }
 
 start_soundcloud() {
-    # start_soundcloud <ctx> <cid> <order> [start_idx]; 列表取不到 → return 1 (调用方决定)
+    # start_soundcloud <ctx> <cid> <order> [start_idx]; 列表取不到 → return 1 (不杀当前音源)
     local ctx="$1" cid="${2:-}" ord="$3" start="${4:-0}"
     case "$ctx" in
         search)
@@ -558,6 +836,9 @@ start_soundcloud() {
 
     sc_load_list "$ctx" "$cid" || { log "soundcloud: 取 '$ctx' 列表失败"; return 1; }
 
+    stop_source
+    FAIL_COUNT=0
+    PLAYLIST=("${_SC_NEW_LIST[@]}")
     if [ "$ord" = "shuffle" ]; then
         mapfile -t PLAYLIST < <(printf '%s\n' "${PLAYLIST[@]}" | shuf)
         start=0
@@ -567,10 +848,12 @@ start_soundcloud() {
     if [ "$start" -gt 0 ] 2>/dev/null && [ "$start" -lt "${#PLAYLIST[@]}" ]; then
         PLAY_IDX="$start"
     fi
+    apply_startup_resume_idx || true
     start_soundcloud_track
 }
 
 advance_soundcloud() {
+    clear_resume_checkpoint
     # 单曲循环: 重播当前曲目 (若收到 skip 信号则前进到下一首)
     if [ "$PLAY_ORDER" = "repeat" ]; then
         if [ "$SKIP_PENDING" = 1 ]; then
@@ -579,10 +862,17 @@ advance_soundcloud() {
             log "soundcloud 跳曲: 切换至 $((PLAY_IDX + 1))/${#PLAYLIST[@]}"
         else
             if [ "${FAIL_COUNT:-0}" -ge 3 ]; then
-                log "soundcloud 单曲连续失败 3 次 (不可播/下架), 延时 5 秒重试"
-                sleep 5
+                if [ "${#PLAYLIST[@]}" -gt 1 ]; then
+                    PLAY_IDX=$(( (PLAY_IDX + 1) % ${#PLAYLIST[@]} ))
+                    FAIL_COUNT=0
+                    log "soundcloud 当前单曲连续失败 3 次 (不可播/下架), 自动跳至下一首 $((PLAY_IDX + 1))/${#PLAYLIST[@]}"
+                else
+                    log "soundcloud 单曲连续失败 3 次 (不可播/下架), 延时 5 秒重试"
+                    sleep 5
+                fi
+            else
+                log "soundcloud 单曲循环: 重播当前曲目"
             fi
-            log "soundcloud 单曲循环: 重播当前曲目"
         fi
         start_soundcloud_track
         return
@@ -600,6 +890,7 @@ advance_soundcloud() {
         local ctx="$SC_CTX" cid=""
         case "$ctx" in likes|playlist|track) cid="${PLAY_DIR#*:}" ;; esac
         if sc_load_list "$ctx" "$cid"; then
+            PLAYLIST=("${_SC_NEW_LIST[@]}")
             if [ "$PLAY_ORDER" = "shuffle" ]; then
                 mapfile -t PLAYLIST < <(printf '%s\n' "${PLAYLIST[@]}" | shuf)
             fi
@@ -629,8 +920,22 @@ bili_load_list() {
 start_bilibili_track() {
     local ss="${1:-}"
     local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
+    if [ -z "$ss" ] && [ -n "${STARTUP_SS:-}" ]; then
+        consume_startup_ss "$entry"
+        ss="$STARTUP_SS_MATCHED"
+    fi
     SRC_NAME="bilibili"; SRC_FILE="$entry"
-    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}")
+    if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+        PAUSED_SS="$TRACK_START_SS"; TRACK_START_TS=0; SRC_PID=""
+        reset_ffmpeg_progress
+        touch "$IDLE_FLAG" 2>/dev/null || true
+        write_state; write_last; save_resume_checkpoint "$PAUSED_SS" 1
+        log "bilibili[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) [0听众待机, 听众接入后即播]"
+        return 0
+    fi
+    TRACK_START_TS=$(date +%s); PAUSED_SS=0
+    reset_ffmpeg_progress
     local helper_cmd=("$BILIBILI_HELPER" stream "$id" "$AUDIO_FIFO")
     [ -n "$ss" ] && helper_cmd+=("$ss")
     "${helper_cmd[@]}" &
@@ -662,10 +967,12 @@ start_bilibili() {
     if [ "$start" -gt 0 ] 2>/dev/null && [ "$start" -lt "${#PLAYLIST[@]}" ]; then
         PLAY_IDX="$start"
     fi
+    apply_startup_resume_idx || true
     start_bilibili_track
 }
 
 advance_bilibili() {
+    clear_resume_checkpoint
     if [ "$PLAY_ORDER" = "repeat" ]; then
         if [ "$SKIP_PENDING" = 1 ]; then
             SKIP_PENDING=0
@@ -723,8 +1030,22 @@ yt_load_list() {
 start_youtube_track() {
     local ss="${1:-}"
     local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
+    if [ -z "$ss" ] && [ -n "${STARTUP_SS:-}" ]; then
+        consume_startup_ss "$entry"
+        ss="$STARTUP_SS_MATCHED"
+    fi
     SRC_NAME="youtube"; SRC_FILE="$entry"
-    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}")
+    if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+        PAUSED_SS="$TRACK_START_SS"; TRACK_START_TS=0; SRC_PID=""
+        reset_ffmpeg_progress
+        touch "$IDLE_FLAG" 2>/dev/null || true
+        write_state; write_last; save_resume_checkpoint "$PAUSED_SS" 1
+        log "youtube[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) [0听众待机, 听众接入后即播]"
+        return 0
+    fi
+    TRACK_START_TS=$(date +%s); PAUSED_SS=0
+    reset_ffmpeg_progress
     local helper_cmd=("$YOUTUBE_HELPER" stream "$id" "$AUDIO_FIFO")
     [ -n "$ss" ] && helper_cmd+=("$ss")
     "${helper_cmd[@]}" &
@@ -756,10 +1077,12 @@ start_youtube() {
     if [ "$start" -gt 0 ] 2>/dev/null && [ "$start" -lt "${#PLAYLIST[@]}" ]; then
         PLAY_IDX="$start"
     fi
+    apply_startup_resume_idx || true
     start_youtube_track
 }
 
 advance_youtube() {
+    clear_resume_checkpoint
     if [ "$PLAY_ORDER" = "repeat" ]; then
         if [ "$SKIP_PENDING" = 1 ]; then
             SKIP_PENDING=0
@@ -820,8 +1143,22 @@ bc_load_list() {
 start_bandcamp_track() {
     local ss="${1:-}"
     local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
+    if [ -z "$ss" ] && [ -n "${STARTUP_SS:-}" ]; then
+        consume_startup_ss "$entry"
+        ss="$STARTUP_SS_MATCHED"
+    fi
     SRC_NAME="bandcamp"; SRC_FILE="$entry"
-    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}")
+    if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+        PAUSED_SS="$TRACK_START_SS"; TRACK_START_TS=0; SRC_PID=""
+        reset_ffmpeg_progress
+        touch "$IDLE_FLAG" 2>/dev/null || true
+        write_state; write_last; save_resume_checkpoint "$PAUSED_SS" 1
+        log "bandcamp[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) [0听众待机, 听众接入后即播]"
+        return 0
+    fi
+    TRACK_START_TS=$(date +%s); PAUSED_SS=0
+    reset_ffmpeg_progress
     local helper_cmd=("$BANDCAMP_HELPER" stream "$id" "$AUDIO_FIFO")
     [ -n "$ss" ] && helper_cmd+=("$ss")
     "${helper_cmd[@]}" &
@@ -853,10 +1190,12 @@ start_bandcamp() {
     if [ "$start" -gt 0 ] 2>/dev/null && [ "$start" -lt "${#PLAYLIST[@]}" ]; then
         PLAY_IDX="$start"
     fi
+    apply_startup_resume_idx || true
     start_bandcamp_track
 }
 
 advance_bandcamp() {
+    clear_resume_checkpoint
     if [ "$PLAY_ORDER" = "repeat" ]; then
         if [ "$SKIP_PENDING" = 1 ]; then
             SKIP_PENDING=0
@@ -917,8 +1256,22 @@ xyz_load_list() {
 start_xiaoyuzhou_track() {
     local ss="${1:-}"
     local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
+    if [ -z "$ss" ] && [ -n "${STARTUP_SS:-}" ]; then
+        consume_startup_ss "$entry"
+        ss="$STARTUP_SS_MATCHED"
+    fi
     SRC_NAME="xiaoyuzhou"; SRC_FILE="$entry"
-    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}"); TRACK_START_TS=$(date +%s)
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}")
+    if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+        PAUSED_SS="$TRACK_START_SS"; TRACK_START_TS=0; SRC_PID=""
+        reset_ffmpeg_progress
+        touch "$IDLE_FLAG" 2>/dev/null || true
+        write_state; write_last; save_resume_checkpoint "$PAUSED_SS" 1
+        log "xiaoyuzhou[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) [0听众待机, 听众接入后即播]"
+        return 0
+    fi
+    TRACK_START_TS=$(date +%s); PAUSED_SS=0
+    reset_ffmpeg_progress
     local helper_cmd=("$XIAOYUZHOU_HELPER" stream "$id" "$AUDIO_FIFO")
     [ -n "$ss" ] && helper_cmd+=("$ss")
     "${helper_cmd[@]}" &
@@ -950,10 +1303,12 @@ start_xiaoyuzhou() {
     if [ "$start" -gt 0 ] 2>/dev/null && [ "$start" -lt "${#PLAYLIST[@]}" ]; then
         PLAY_IDX="$start"
     fi
+    apply_startup_resume_idx || true
     start_xiaoyuzhou_track
 }
 
 advance_xiaoyuzhou() {
+    clear_resume_checkpoint
     if [ "$PLAY_ORDER" = "repeat" ]; then
         if [ "$SKIP_PENDING" = 1 ]; then
             SKIP_PENDING=0
@@ -1002,10 +1357,24 @@ handle_cmd() {
     [ "$cmd" != "$line" ] && rest=${line#* }
     case "$cmd" in
         switch-to-spotify)
-            stop_source
-            start_spotify
+            clear_resume_checkpoint
+            if [ "$SRC_NAME" = "spotify" ] && [ -n "${SPOTIFY_ROUTER_PID:-}" ] && kill -0 "$SPOTIFY_ROUTER_PID" 2>/dev/null; then
+                rm -f "$SPOTIFY_DEACT_FILE" 2>/dev/null || true
+                touch "$SPOTIFY_ACTIVE_FLAG" 2>/dev/null || true
+                if [ -z "$SRC_FILE" ] && [ -s "$SPOTIFY_LAST_TRACK_FILE" ]; then
+                    IFS= read -r SRC_FILE < "$SPOTIFY_LAST_TRACK_FILE" || SRC_FILE=""
+                fi
+                write_state; write_last
+                log "source=spotify (router_pid=$SPOTIFY_ROUTER_PID)"
+            else
+                [ "$SRC_NAME" = "spotify" ] && SKIP_SPOTIFY_PAUSE_ON_STOP=1
+                stop_source
+                start_spotify
+            fi
             ;;
         spotify-track)
+            INTERNAL_CMD=1
+            printf '%s\n' "$rest" > "$SPOTIFY_LAST_TRACK_FILE" 2>/dev/null || true
             if [ "$SRC_NAME" = "spotify" ]; then
                 SRC_FILE="$rest"
                 write_state
@@ -1013,12 +1382,84 @@ handle_cmd() {
                 log "spotify: $SRC_FILE"
             fi
             ;;
+        spotify-playing)
+            INTERNAL_CMD=1
+            local _deact_ts=0 _now_sp
+            if [ -s "$SPOTIFY_DEACT_FILE" ]; then
+                _deact_ts=$(tr -d '[:space:]' < "$SPOTIFY_DEACT_FILE" 2>/dev/null || echo 0)
+            fi
+            _now_sp=$(date +%s)
+            if [ "$SRC_NAME" != "spotify" ]; then
+                if [ $((_now_sp - ${_deact_ts:-0})) -ge 5 ]; then
+                    log "检测到 Spotify Connect (VPS Radio) 开始播放, 自动切换至 Spotify 音源"
+                    stop_source
+                    drain_audio_fifo
+                    start_spotify
+                fi
+            else
+                touch "$SPOTIFY_ACTIVE_FLAG" 2>/dev/null || true
+                if [ -z "$SRC_FILE" ] && [ -s "$SPOTIFY_LAST_TRACK_FILE" ]; then
+                    IFS= read -r SRC_FILE < "$SPOTIFY_LAST_TRACK_FILE" || SRC_FILE=""
+                    [ -n "$SRC_FILE" ] && { write_state; write_last; }
+                fi
+            fi
+            ;;
         spotify-stop)
+            INTERNAL_CMD=1
+            rm -f "$SPOTIFY_LAST_TRACK_FILE" 2>/dev/null || true
             if [ "$SRC_NAME" = "spotify" ]; then
                 SRC_FILE=""
                 write_state
                 write_last
                 log "spotify: stopped"
+                local _stop_now
+                _stop_now=$(date +%s)
+                if [ "${PAUSED_BY_IDLE:-0}" = 0 ] && [ ! -e "$IDLE_FLAG" ] \
+                   && [ "${SPOTIFY_RESUME_RETRIED:-0}" = 0 ] \
+                   && [ $((_stop_now - ${LAST_SPOTIFY_RESUME_TS:-0})) -le 20 ]; then
+                    SPOTIFY_RESUME_RETRIED=1
+                    log "检测到唤醒后 librespot 会话闪断, 3s 后按快照重建播放..."
+                    touch "$GAP_FLAG" 2>/dev/null || true
+                    if [ -x "$SPOTIFY_HELPER" ]; then
+                        (
+                            sleep 3
+                            if [ ! -e "$IDLE_FLAG" ]; then
+                                out=$("$SPOTIFY_HELPER" idle-resume --force-snapshot 2>&1)
+                                rc=$?
+                                [ -n "$out" ] && echo "radiod: [spotify-spirc-recover rc=$rc] $out"
+                                if [ "$rc" -eq 25 ] && [ ! -e "$IDLE_FLAG" ] && [ -p "$CMD_FIFO" ]; then
+                                    printf 'spotify-reconnect\n' > "$CMD_FIFO" 2>/dev/null || true
+                                fi
+                            fi
+                        ) 3>&- 4>&- &
+                    fi
+                fi
+            fi
+            ;;
+        spotify-reconnect)
+            INTERNAL_CMD=1
+            local now_ts
+            now_ts=$(date +%s)
+            if [ "$SRC_NAME" = "spotify" ] && [ "${PAUSED_BY_IDLE:-0}" = 0 ] && [ -z "$SRC_FILE" ] && [ $((now_ts - ${LAST_SPOTIFY_RECONNECT_TS:-0})) -ge 60 ]; then
+                LAST_SPOTIFY_RECONNECT_TS="$now_ts"
+                log "librespot 离线, 自动重连 Spotify Connect..."
+                touch "$GAP_FLAG" 2>/dev/null || true
+                if [ -n "${SPOTIFY_ROUTER_PID:-}" ] && kill -0 "$SPOTIFY_ROUTER_PID" 2>/dev/null; then
+                    touch "$SPOTIFY_RESTART_FLAG" 2>/dev/null || true
+                else
+                    term_kill "$SRC_PID"
+                    start_spotify
+                fi
+                if [ -x "$SPOTIFY_HELPER" ]; then
+                    (
+                        sleep 4
+                        if [ ! -e "$IDLE_FLAG" ]; then
+                            out=$("$SPOTIFY_HELPER" idle-resume 2>&1)
+                            rc=$?
+                            [ -n "$out" ] && echo "radiod: [spotify-reconnect-resume rc=$rc] $out"
+                        fi
+                    ) 3>&- 4>&- &
+                fi
             fi
             ;;
         spotify-prev)
@@ -1049,6 +1490,7 @@ handle_cmd() {
                 fail "switch-to-file: 文件不可读 '$rest', 保持当前音源"
                 return 1
             fi
+            clear_resume_checkpoint
             stop_source
             start_file "$f" "$ss"
             ;;
@@ -1064,6 +1506,7 @@ handle_cmd() {
                 fail "switch-to-folder: 目录不存在 '$d', 保持当前音源"
                 return 1
             fi
+            clear_resume_checkpoint
             stop_source
             start_folder "$d" "$ord" || { fail "目录无音频文件/启动失败, 回落 spotify"; start_spotify; }
             ;;
@@ -1087,6 +1530,7 @@ handle_cmd() {
                 fm|daily) ;;
                 *) fail "switch-to-netease: 未知上下文 '$ctx', 忽略"; return 1 ;;
             esac
+            clear_resume_checkpoint
             stop_source
             start_netease "$ctx" "$([ "$ctx" = search ] && echo "" || echo "$cid")" "$ord" "$start" \
                 || { fail "取 '$ctx' 列表失败, 回落 spotify"; start_spotify; }
@@ -1115,9 +1559,10 @@ handle_cmd() {
                 search) start="$cid" ;;
                 *) fail "switch-to-soundcloud: 未知上下文 '$ctx', 忽略"; return 1 ;;
             esac
-            stop_source
+            STARTUP_SS=""; STARTUP_RESUME_FILE=""
             start_soundcloud "$ctx" "$cid" "$ord" "$start" \
                 || { fail "soundcloud 切换失败 (取列表失败), 保持之前的音源"; return 1; }
+            [ "${PAUSED_BY_IDLE:-0}" = 0 ] && rm -f "$RESUME_STATE_FILE" "$RESUME_CHECKPOINT_FILE" 2>/dev/null || true
             ;;
         switch-to-bilibili)
             # 协议: switch-to-bilibili <ctx> <cid> [repeat|loop|seq|shuffle]
@@ -1137,6 +1582,7 @@ handle_cmd() {
                 search) start="$cid" ;;
                 *) fail "switch-to-bilibili: 未知上下文 '$ctx', 忽略"; return 1 ;;
             esac
+            clear_resume_checkpoint
             stop_source
             start_bilibili "$ctx" "$cid" "$ord" "$start" \
                 || { fail "bilibili 切换失败 (取列表失败), 保持之前的音源"; return 1; }
@@ -1159,6 +1605,7 @@ handle_cmd() {
                 search) start="$cid" ;;
                 *) fail "switch-to-youtube: 未知上下文 '$ctx', 忽略"; return 1 ;;
             esac
+            clear_resume_checkpoint
             stop_source
             start_youtube "$ctx" "$cid" "$ord" "$start" \
                 || { fail "youtube 切换失败 (取列表失败), 保持之前的音源"; return 1; }
@@ -1181,6 +1628,7 @@ handle_cmd() {
                 search) start=0 ;;
                 *) fail "switch-to-bandcamp: 未知上下文 '$ctx', 忽略"; return 1 ;;
             esac
+            clear_resume_checkpoint
             stop_source
             start_bandcamp "$ctx" "$cid" "$ord" "$start" \
                 || { fail "bandcamp 切换失败 (取列表失败), 保持之前的音源"; return 1; }
@@ -1203,6 +1651,7 @@ handle_cmd() {
                 search) start=0 ;;
                 *) fail "switch-to-xiaoyuzhou: 未知上下文 '$ctx', 忽略"; return 1 ;;
             esac
+            clear_resume_checkpoint
             stop_source
             start_xiaoyuzhou "$ctx" "$cid" "$ord" "$start" \
                 || { fail "xiaoyuzhou 切换失败 (取列表失败或为付费内容), 保持之前的音源"; return 1; }
@@ -1234,13 +1683,20 @@ handle_cmd() {
                 return 0
             fi
             LAST_SKIP_TS="$now_ts"
+            clear_resume_checkpoint
             case "$SRC_NAME" in
                 folder|netease|soundcloud|bilibili|youtube|bandcamp|xiaoyuzhou)
                     # 立即置位静音垫, 避免杀进程到主循环检测之间的空窗断流
                     touch "$GAP_FLAG" 2>/dev/null
                     SKIP_PENDING=1
-                    term_kill "$SRC_PID"
-                    note "skip: 已发送跳曲信号 (下一首由主循环衔接)"
+                    if [ -n "$SRC_PID" ]; then
+                        term_kill "$SRC_PID"
+                        note "skip: 已发送跳曲信号 (下一首由主循环衔接)"
+                    else
+                        "advance_${SRC_NAME}"
+                        SKIP_PENDING=0
+                        note "skip: 已切至下一首 ($SRC_NAME $((PLAY_IDX + 1))/${#PLAYLIST[@]})"
+                    fi
                     ;;
                 file)
                     f="$SRC_FILE"
@@ -1283,6 +1739,8 @@ handle_cmd() {
             drain_audio_fifo
             IN_SEEK=1
             SEEK_TIME=$(date +%s)
+            SEEK_RETRY_SS="$ss"
+            SEEK_RETRIED_ONCE=0
 
             case "$SRC_NAME" in
                 file)
@@ -1337,6 +1795,7 @@ handle_cmd() {
                     return 1
                     ;;
             esac
+            [ "${PAUSED_BY_IDLE:-0}" = 1 ] && save_resume_checkpoint "$PAUSED_SS" 1
             FAIL_COUNT=0
             LAST_START=$(date +%s)
             ;;
@@ -1362,16 +1821,8 @@ handle_cmd() {
                 return 1
             fi
 
-            local now_ts; now_ts=$(date +%s)
-            local elapsed=0
-            if [ "${TRACK_START_TS:-0}" -gt 0 ]; then
-                elapsed=$((now_ts - TRACK_START_TS))
-                [ "$elapsed" -lt 0 ] && elapsed=0
-            fi
-            local cur_sp; cur_sp=$(get_play_speed)
-            local scaled_elapsed
-            scaled_elapsed=$(awk -v e="$elapsed" -v s="$cur_sp" 'BEGIN { printf "%d", int(e * s) }' 2>/dev/null || echo "$elapsed")
-            local cur_pos=$(( ${TRACK_START_SS:-0} + scaled_elapsed ))
+            local cur_pos
+            cur_pos=$(get_cur_pos_sec)
             local target_sec=$((cur_pos + step))
             [ "$target_sec" -lt 0 ] && target_sec=0
             local ss
@@ -1381,6 +1832,8 @@ handle_cmd() {
             drain_audio_fifo
             IN_SEEK=1
             SEEK_TIME=$(date +%s)
+            SEEK_RETRY_SS="$ss"
+            SEEK_RETRIED_ONCE=0
 
             case "$SRC_NAME" in
                 file)
@@ -1435,6 +1888,7 @@ handle_cmd() {
                     return 1
                     ;;
             esac
+            [ "${PAUSED_BY_IDLE:-0}" = 1 ] && save_resume_checkpoint "$PAUSED_SS" 1
             FAIL_COUNT=0
             LAST_START=$(date +%s)
             ;;
@@ -1456,15 +1910,20 @@ handle_cmd() {
                 return 0
             fi
 
-            local now_ts; now_ts=$(date +%s)
-            local elapsed=0
-            if [ "${TRACK_START_TS:-0}" -gt 0 ]; then
-                elapsed=$((now_ts - TRACK_START_TS))
-                [ "$elapsed" -lt 0 ] && elapsed=0
+            local cur_pos
+            if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+                cur_pos="${PAUSED_SS:-0}"
+            else
+                local now_ts; now_ts=$(date +%s)
+                local elapsed=0
+                if [ "${TRACK_START_TS:-0}" -gt 0 ]; then
+                    elapsed=$((now_ts - TRACK_START_TS))
+                    [ "$elapsed" -lt 0 ] && elapsed=0
+                fi
+                local scaled_elapsed
+                scaled_elapsed=$(awk -v e="$elapsed" -v s="$old_sp" 'BEGIN { printf "%d", int(e * s) }' 2>/dev/null || echo "$elapsed")
+                cur_pos=$(( ${TRACK_START_SS:-0} + scaled_elapsed ))
             fi
-            local scaled_elapsed
-            scaled_elapsed=$(awk -v e="$elapsed" -v s="$old_sp" 'BEGIN { printf "%d", int(e * s) }' 2>/dev/null || echo "$elapsed")
-            local cur_pos=$(( ${TRACK_START_SS:-0} + scaled_elapsed ))
             [ "$cur_pos" -lt 0 ] && cur_pos=0
             local ss
             ss=$(format_hms "$cur_pos")
@@ -1473,6 +1932,8 @@ handle_cmd() {
             drain_audio_fifo
             IN_SEEK=1
             SEEK_TIME=$(date +%s)
+            SEEK_RETRY_SS="$ss"
+            SEEK_RETRIED_ONCE=0
 
             case "$SRC_NAME" in
                 file)
@@ -1501,6 +1962,7 @@ handle_cmd() {
                     [ "${#PLAYLIST[@]}" -gt 0 ] && start_xiaoyuzhou_track "$ss"
                     ;;
             esac
+            [ "${PAUSED_BY_IDLE:-0}" = 1 ] && save_resume_checkpoint "$PAUSED_SS" 1
             note "播放倍速已调整为 ${sp}x (从 $ss 续播)"
             FAIL_COUNT=0
             LAST_START=$(date +%s)
@@ -1522,6 +1984,117 @@ handle_cmd() {
                 return 1
             fi
             ;;
+        idle-pause)
+            # 在线听众 0 人 → 停止播放并记录当前进度, 待 >0 人时立即恢复
+            INTERNAL_CMD=1
+            if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+                touch "$IDLE_FLAG" 2>/dev/null || true
+                return 0
+            fi
+            if [ "$SRC_NAME" = "spotify" ]; then
+                PAUSED_BY_IDLE=1
+                touch "$IDLE_FLAG" 2>/dev/null || true
+                if [ -x "$SPOTIFY_HELPER" ]; then
+                    (
+                        out=$("$SPOTIFY_HELPER" idle-pause 2>&1)
+                        rc=$?
+                        [ -n "$out" ] && echo "radiod: [spotify-idle-pause rc=$rc] $out"
+                    ) 3>&- 4>&- &
+                    SPOTIFY_IDLE_PAUSED=1
+                fi
+                write_state
+                log "在线听众 0 人, Spotify 已暂停待机"
+                return 0
+            fi
+            if [ -n "$SRC_NAME" ] && [ "$SRC_NAME" != "none" ]; then
+                local _live_sec _wall_elapsed=0 _rew
+                _live_sec=$(calc_live_pos_sec)
+                if [ "${TRACK_START_TS:-0}" -gt 0 ]; then
+                    _wall_elapsed=$(( $(date +%s) - TRACK_START_TS ))
+                    if [ "$_wall_elapsed" -ge 6 ]; then
+                        _rew=$((_live_sec - 2))
+                        [ "$_rew" -lt "${TRACK_START_SS:-0}" ] && _rew="${TRACK_START_SS:-0}"
+                        [ "$_rew" -lt 0 ] && _rew=0
+                        _live_sec="$_rew"
+                    fi
+                fi
+                PAUSED_SS="$_live_sec"
+                PAUSED_BY_IDLE=1
+                TRACK_START_SS="$PAUSED_SS"
+                TRACK_START_TS=0
+                touch "$IDLE_FLAG" 2>/dev/null || true
+                write_state
+                save_resume_checkpoint "$PAUSED_SS" 1
+                if [ -n "$SRC_PID" ]; then
+                    term_kill "$SRC_PID"
+                    SRC_PID=""
+                fi
+                reset_ffmpeg_progress
+                log "在线听众 0 人, 停止播放并挂起于 $(format_hms "$PAUSED_SS") ($SRC_NAME: ${SRC_FILE:-无})"
+            else
+                PAUSED_BY_IDLE=1
+                touch "$IDLE_FLAG" 2>/dev/null || true
+            fi
+            ;;
+        idle-resume)
+            # 在线听众 >0 人 → 立即从挂起进度恢复播放
+            INTERNAL_CMD=1
+            if [ "${PAUSED_BY_IDLE:-0}" = 0 ] && [ ! -e "$IDLE_FLAG" ]; then
+                if { [ "$SRC_NAME" = "spotify" ] && [ -e "$SPOTIFY_ACTIVE_FLAG" ]; } || { [ -n "$SRC_PID" ] && kill -0 "$SRC_PID" 2>/dev/null; }; then
+                    return 0
+                fi
+            fi
+            PAUSED_BY_IDLE=0
+            rm -f "$IDLE_FLAG" 2>/dev/null || true
+            if [ "$SRC_NAME" != "spotify" ] || [ ! -e "$SPOTIFY_STREAMING_FLAG" ]; then
+                touch "$GAP_FLAG" 2>/dev/null || true
+            fi
+            if [ "$SRC_NAME" = "spotify" ]; then
+                touch "$SPOTIFY_ACTIVE_FLAG" 2>/dev/null || true
+                LAST_SPOTIFY_RESUME_TS=$(date +%s)
+                SPOTIFY_RESUME_RETRIED=0
+                if [ -x "$SPOTIFY_HELPER" ]; then
+                    (
+                        out=$("$SPOTIFY_HELPER" idle-resume 2>&1)
+                        rc=$?
+                        [ -n "$out" ] && echo "radiod: [spotify-idle-resume rc=$rc] $out"
+                        if [ "$rc" -eq 25 ] && [ ! -e "$IDLE_FLAG" ] && [ -p "$CMD_FIFO" ]; then
+                            printf 'spotify-reconnect\n' > "$CMD_FIFO" 2>/dev/null || true
+                        fi
+                    ) 3>&- 4>&- &
+                    SPOTIFY_IDLE_PAUSED=0
+                fi
+                write_state
+                log "在线听众 >0 人, Spotify 立即恢复播放"
+                return 0
+            fi
+            if [ -n "$SRC_NAME" ] && [ "$SRC_NAME" != "none" ]; then
+                if [ -z "$SRC_PID" ] || ! kill -0 "$SRC_PID" 2>/dev/null; then
+                    local resume_sec="${PAUSED_SS:-${TRACK_START_SS:-0}}"
+                    local ss=""
+                    [ "${resume_sec:-0}" -gt 0 ] 2>/dev/null && ss=$(format_hms "$resume_sec")
+                    drain_audio_fifo
+                    IN_SEEK=1
+                    SEEK_TIME=$(date +%s)
+                    SEEK_RETRY_SS="$ss"
+                    SEEK_RETRIED_ONCE=0
+                    FAIL_COUNT=0
+                    LAST_START=$(date +%s)
+                    case "$SRC_NAME" in
+                        file)       [ -n "$SRC_FILE" ] && [ -r "$SRC_FILE" ] && start_file "$SRC_FILE" "$ss" ;;
+                        folder)     [ "${#PLAYLIST[@]}" -gt 0 ] && start_track "$ss" ;;
+                        netease)    [ "${#PLAYLIST[@]}" -gt 0 ] && start_netease_track "$ss" ;;
+                        soundcloud) [ "${#PLAYLIST[@]}" -gt 0 ] && start_soundcloud_track "$ss" ;;
+                        bilibili)   [ "${#PLAYLIST[@]}" -gt 0 ] && start_bilibili_track "$ss" ;;
+                        youtube)    [ "${#PLAYLIST[@]}" -gt 0 ] && start_youtube_track "$ss" ;;
+                        bandcamp)   [ "${#PLAYLIST[@]}" -gt 0 ] && start_bandcamp_track "$ss" ;;
+                        xiaoyuzhou) [ "${#PLAYLIST[@]}" -gt 0 ] && start_xiaoyuzhou_track "$ss" ;;
+                    esac
+                    rm -f "$RESUME_STATE_FILE" "$RESUME_CHECKPOINT_FILE" 2>/dev/null || true
+                    log "在线听众 >0 人, 立即从 $(format_hms "${resume_sec:-0}") 恢复播放 ($SRC_NAME: ${SRC_FILE:-无})"
+                fi
+            fi
+            ;;
         *)
             fail "unknown command: $line"
             ;;
@@ -1530,18 +2103,61 @@ handle_cmd() {
 
 # ---------- 主循环 ----------
 cleanup() {
-    # 先杀静音垫 (它也持 fd 3 副本, 不杀会挡住下面"关 fd 3 → 总线读 EOF"的退出路径)
+    # 重启/停机前保存当前曲目播放进度, 以便服务重启时秒级无缝续播原位置
+    if [ -n "$SRC_NAME" ] && [ "$SRC_NAME" != "none" ] && [ "$SRC_NAME" != "spotify" ]; then
+        local _save_sec
+        _save_sec=$(get_cur_pos_sec)
+        save_resume_checkpoint "${_save_sec:-0}" "${PAUSED_BY_IDLE:-0}"
+    fi
+    reset_ffmpeg_progress
+    SKIP_SPOTIFY_PAUSE_ON_STOP=1
+    # 先杀静音垫与常驻 Spotify 路由守护 (它们持有或打开了音频 FIFO, 不杀会挡住下面"关 fd 3 → 总线读 EOF"的退出路径)
     [ -n "$FILL_PID" ] && term_kill "$FILL_PID"
-    rm -f "$GAP_FLAG"
-    # 先关自己持有的 FIFO fd: 这是唯一写者时, 总线 ffmpeg 立即读到 EOF 退出
-    # (TERM 常被 ffmpeg 的 SA_RESTART 吞掉, EOF 才是可靠的退出路径)
-    exec 3>&- 4>&- 2>/dev/null || true
+    [ -n "${SPOTIFY_ROUTER_PID:-}" ] && term_kill "$SPOTIFY_ROUTER_PID"
+    rm -f "$GAP_FLAG" "$IDLE_FLAG" "$SPOTIFY_ACTIVE_FLAG" "$SPOTIFY_RESTART_FLAG" "$SPOTIFY_STREAMING_FLAG"
+    # 先关音频 FIFO fd: 这是唯一写者时, 总线 ffmpeg 立即读到 EOF 退出 (不关闭 fd 4 以免 SIGTERM 打断 read -u 4 时触发 Bash 5.2 释放 buffered_fds 崩溃)
+    exec 3>&- 2>/dev/null || true
     stop_source
     term_kill "$BUS_PID"
     rm -f "$AUDIO_FIFO"
 }
 trap cleanup EXIT
 trap 'exit 143' TERM INT
+
+# 启动时检查当前在线听众数及是否有保存的断点进度
+if [ -r "$LISTENERS_FILE" ]; then
+    _init_listeners=$(tr -d '[:space:]' < "$LISTENERS_FILE" 2>/dev/null || echo "")
+    if [ "$_init_listeners" = "0" ]; then
+        PAUSED_BY_IDLE=1
+        touch "$IDLE_FLAG" 2>/dev/null || true
+        log "启动检测: 当前在线听众 0 人, 进入待机暂停模式 (有人收听立即恢复)"
+    fi
+fi
+_rsrc=""
+if [ -s "$RESUME_STATE_FILE" ]; then
+    _rsrc="$RESUME_STATE_FILE"
+elif [ -s "$RESUME_CHECKPOINT_FILE" ]; then
+    _rsrc="$RESUME_CHECKPOINT_FILE"
+fi
+if [ -n "$_rsrc" ]; then
+    IFS='|' read -r _f1 _f2 _f3 _f4 _f5 _f6 _f7 < "$_rsrc"
+    rm -f "$RESUME_STATE_FILE" "$RESUME_CHECKPOINT_FILE" 2>/dev/null || true
+    _rname=""; _rfile=""; _rsec=0; _rts=0; _rpaused=0
+    if [ -n "${_f5:-}" ]; then
+        _rname="$_f1"; _rfile="$_f3"; _rsec="${_f5:-0}"; _rts="${_f6:-0}"; _rpaused="${_f7:-0}"
+    else
+        _rname="$_f1"; _rfile="$_f2"; _rsec="${_f3:-0}"; _rts="${_f4:-0}"; _rpaused=0
+    fi
+    _now_ts=$(date +%s)
+    if [ -n "${_rsec:-}" ] && [ "${_rsec:-0}" -gt 0 ] 2>/dev/null; then
+        if [ "$_rpaused" = "1" ] || [ $((_now_ts - ${_rts:-0})) -le 600 ] 2>/dev/null; then
+            STARTUP_SS=$(format_hms "$_rsec")
+            PAUSED_SS="$_rsec"
+            STARTUP_RESUME_FILE="$_rfile"
+            log "启动断点恢复: 检测到 ${_rname} 断点 $(format_hms "$_rsec") (paused=$_rpaused)"
+        fi
+    fi
+fi
 
 # 启动默认音源: 上次关机前的音源 (文件已不可读 / 首次运行 → spotify)
 START_MODE="spotify"; START_ARG=""; START_ORDER="shuffle"; START_IDX=0
@@ -1628,6 +2244,12 @@ while true; do
     # 总线死 → 整链退出 (空闲 300s 被 MediaMTX 断开也走此路, 同旧设计)
     kill -0 "$BUS_PID" 2>/dev/null || exit 0
 
+    if [ -x /usr/local/bin/radio-spotify-router ]; then
+        if [ -z "${SPOTIFY_ROUTER_PID:-}" ] || ! kill -0 "$SPOTIFY_ROUTER_PID" 2>/dev/null; then
+            start_spotify_router
+        fi
+    fi
+
     # 音源退出 → folder 前进下一首; 其他回落 spotify
     if [ -n "$SRC_PID" ] && ! kill -0 "$SRC_PID" 2>/dev/null; then
         wait "$SRC_PID"; rc=$?
@@ -1646,28 +2268,53 @@ while true; do
             FAIL_COUNT=0
         fi
 
-        # 快进保护: 若是在快进启动 8 秒内退出，说明指定时点拉流遇到异常，优先回退重试当前曲目原进度，严禁跳下一曲！
-        if [ "${IN_SEEK:-0}" = 1 ] && [ $(( $(date +%s) - ${SEEK_TIME:-0} )) -le 8 ]; then
-            IN_SEEK=0
-            log "音源 ($SRC_NAME) 快进启动异常 (<8s 退出), 回退重试当前曲目而非跳曲"
+        # 快进/断点续播保护: 仅当非自然播完(rc!=0)、非切歌(SKIP_PENDING=0)且非待机挂起、
+        # 且在 8 秒内退出时触发; 优先携带原断点重试一次防瞬时网络抖动，二次仍失败再回退重头播当前曲目。
+        if [ "${IN_SEEK:-0}" = 1 ] && [ "$SKIP_PENDING" = 0 ] && [ "${PAUSED_BY_IDLE:-0}" = 0 ] && [ "$rc" -ne 0 ] && [ $(( $(date +%s) - ${SEEK_TIME:-0} )) -le 8 ]; then
+            _retry_ss=""
+            if [ -n "${SEEK_RETRY_SS:-}" ] && [ "${SEEK_RETRIED_ONCE:-0}" = 0 ]; then
+                SEEK_RETRIED_ONCE=1
+                SEEK_TIME=$(date +%s)
+                _retry_ss="$SEEK_RETRY_SS"
+                log "音源 ($SRC_NAME) 断点/快进启动异常 (rc=$rc, <8s 退出), 0.5s 后携带原时点 $_retry_ss 重试一次"
+                sleep 0.5
+            else
+                IN_SEEK=0
+                SEEK_RETRY_SS=""
+                SEEK_RETRIED_ONCE=0
+                log "音源 ($SRC_NAME) 断点/快进重试仍失败 (rc=$rc), 回退从头播当前曲目而非跳曲"
+            fi
             FAIL_COUNT=0
             LAST_START=$(date +%s)
             case "$SRC_NAME" in
-                file) start_file "$SRC_FILE" ;;
-                folder) start_track ;;
-                netease) start_netease_track ;;
-                soundcloud) start_soundcloud_track ;;
-                bilibili) start_bilibili_track ;;
-                youtube) start_youtube_track ;;
-                bandcamp) start_bandcamp_track ;;
-                xiaoyuzhou) start_xiaoyuzhou_track ;;
+                file) start_file "$SRC_FILE" "$_retry_ss" ;;
+                folder) start_track "$_retry_ss" ;;
+                netease) start_netease_track "$_retry_ss" ;;
+                soundcloud) start_soundcloud_track "$_retry_ss" ;;
+                bilibili) start_bilibili_track "$_retry_ss" ;;
+                youtube) start_youtube_track "$_retry_ss" ;;
+                bandcamp) start_bandcamp_track "$_retry_ss" ;;
+                xiaoyuzhou) start_xiaoyuzhou_track "$_retry_ss" ;;
             esac
             SKIP_PENDING=0
             continue
         fi
         IN_SEEK=0
+        SEEK_RETRY_SS=""
+        SEEK_RETRIED_ONCE=0
 
-        if [ "$SRC_NAME" = "folder" ]; then
+        if [ "$SRC_NAME" = "file" ]; then
+            clear_resume_checkpoint
+            if [ "$FAIL_COUNT" -ge 3 ]; then
+                log "file 连续 3 次 <10s 崩溃 ($SRC_FILE), 回落 spotify"
+                FAIL_COUNT=0
+                LAST_START=$(date +%s)
+                start_spotify
+            else
+                LAST_START=$(date +%s)
+                start_file "$SRC_FILE"
+            fi
+        elif [ "$SRC_NAME" = "folder" ]; then
             if [ "$FAIL_COUNT" -ge 3 ]; then
                 # 连续 3 首 <10s 崩溃: 目录内容疑似损坏, 回落 spotify (不动总线, 听众无感)
                 log "folder 连续 3 首曲目 <10s 崩溃, 目录内容疑似损坏, 回落 spotify"
@@ -1738,22 +2385,41 @@ while true; do
     # 命令轮询, 0.3s 节拍 (缩短曲目切换检测延迟, 保证 FIFO 缓冲能盖住间隙)
     if [ "$HAVE_CMD" = 1 ]; then
         if IFS= read -r -t 0.3 -u 4 line; then
-            CMD_NOTE=""; LOG_LAST=""
+            CMD_NOTE=""; LOG_LAST=""; INTERNAL_CMD=0
             if handle_cmd "$line"; then
-                # 成功: 结果文本 = 本次命令触发的最后一条日志 (start_* 的 source=.. / [..] n/m: ..),
-                # 无新日志 (skip 等) → 用内存变量附当前状态
-                if [ -n "$LOG_LAST" ]; then
-                    write_cmd_result OK "$LOG_LAST"
-                else
-                    write_cmd_result OK "已受理 ($SRC_NAME $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${SRC_FILE:-无})"
+                if [ "${INTERNAL_CMD:-0}" = 0 ]; then
+                    # 成功: 结果文本 = 本次命令触发的最后一条日志 (start_* 的 source=.. / [..] n/m: ..),
+                    # 无新日志 (skip 等) → 用内存变量附当前状态
+                    if [ -n "$LOG_LAST" ]; then
+                        write_cmd_result OK "$LOG_LAST"
+                    else
+                        write_cmd_result OK "已受理 ($SRC_NAME $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${SRC_FILE:-无})"
+                    fi
+                    LAST_START=$(date +%s)
                 fi
             else
-                write_cmd_result FAIL "${CMD_NOTE:-$line}"
+                if [ "${INTERNAL_CMD:-0}" = 0 ]; then
+                    write_cmd_result FAIL "${CMD_NOTE:-$line}"
+                    LAST_START=$(date +%s)
+                fi
             fi
-            LAST_START=$(date +%s)
         fi
     else
         sleep 0.3
+    fi
+
+    # 在线听众状态水平校验兜底 (配合 cmd.fifo 边沿触发): 0 人即停, >0 人即复
+    _loop_now=$(date +%s)
+    if [ "${_loop_now:-0}" != "${_LAST_IDLE_CHK_TS:-0}" ]; then
+        _LAST_IDLE_CHK_TS="$_loop_now"
+        if [ -s "$LISTENERS_FILE" ]; then
+            _lcnt=$(tr -d '[:space:]' < "$LISTENERS_FILE" 2>/dev/null || echo "")
+            if [ "$_lcnt" = "0" ] && [ "${PAUSED_BY_IDLE:-0}" = 0 ]; then
+                handle_cmd "idle-pause" || true
+            elif [ -n "$_lcnt" ] && [ "$_lcnt" != "0" ] && [ "$_lcnt" -gt 0 ] 2>/dev/null && [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+                handle_cmd "idle-resume" || true
+            fi
+        fi
     fi
 done
 

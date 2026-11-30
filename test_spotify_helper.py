@@ -22,11 +22,31 @@ sp = loader.load_module()
 class TestSpotifyHelper(unittest.TestCase):
     def setUp(self):
         self.test_cfg_path = os.path.abspath(f"test_spotify_auth_{os.getpid()}.json")
+        self.test_resume_path = os.path.abspath(f"test_spotify_resume_{os.getpid()}.json")
+        self.test_idle_flag_path = os.path.abspath(f"test_idle_on_{os.getpid()}")
+        self.test_idle_lock_path = os.path.abspath(f"test_idle_lock_{os.getpid()}")
         sp.CONFIG_PATH = self.test_cfg_path
+        sp.RESUME_STATE_PATH = self.test_resume_path
+        sp.IDLE_FLAG_PATH = self.test_idle_flag_path
+        sp.IDLE_LOCK_PATH = self.test_idle_lock_path
 
     def tearDown(self):
-        if os.path.exists(self.test_cfg_path):
-            os.remove(self.test_cfg_path)
+        for p in (self.test_cfg_path, self.test_resume_path, self.test_idle_flag_path, self.test_idle_lock_path):
+            if os.path.exists(p):
+                os.remove(p)
+
+    def _touch_idle_flag(self):
+        with open(self.test_idle_flag_path, "w", encoding="utf-8") as f:
+            f.write("")
+
+    def _write_valid_cfg(self):
+        sp.save_config({
+            "client_id": "cid",
+            "client_secret": "sec",
+            "refresh_token": "ref",
+            "access_token": "valid_token",
+            "expires_at": int(time.time()) + 3600,
+        })
 
     def test_save_and_load_config(self):
         sample = {
@@ -190,6 +210,366 @@ class TestSpotifyHelper(unittest.TestCase):
         sp.cmd_forward(30)
         mock_next.assert_called_once()
 
+    @patch("spotify_helper._spotify_request")
+    def test_idle_pause_on_vps_radio_saves_snapshot_and_pauses(self, mock_req):
+        self._touch_idle_flag()
+        mock_req.side_effect = [
+            {
+                "is_playing": True,
+                "progress_ms": 123456,
+                "shuffle_state": True,
+                "repeat_state": "context",
+                "device": {"id": "vps_dev_1", "name": "VPS Radio", "is_active": True},
+                "context": {"uri": "spotify:playlist:37i9dQZF1EIcsbNiUZ9qV7"},
+                "item": {"uri": "spotify:track:0KeSPafjXtQ43hQe9E5FOQ", "name": "Water Wave Stone 水波石"},
+            },
+            {},
+        ]
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_pause(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+
+        snap = sp.load_resume_state()
+        self.assertTrue(snap["paused_by_idle"])
+        self.assertEqual(snap["device_id"], "vps_dev_1")
+        self.assertEqual(snap["context_uri"], "spotify:playlist:37i9dQZF1EIcsbNiUZ9qV7")
+        self.assertEqual(snap["track_uri"], "spotify:track:0KeSPafjXtQ43hQe9E5FOQ")
+        self.assertEqual(snap["position_ms"], 123456)
+        self.assertTrue(snap["shuffle_state"])
+        mock_req.assert_any_call("PUT", "/me/player/pause", params={"device_id": "vps_dev_1"})
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_pause_other_device_does_not_pause_or_overwrite_snapshot(self, mock_req):
+        self._touch_idle_flag()
+        existing = {
+            "device_id": "vps_dev_1",
+            "context_uri": "spotify:playlist:abc",
+            "track_uri": "spotify:track:xyz",
+            "position_ms": 50000,
+            "paused_by_idle": True,
+        }
+        sp.save_resume_state(existing)
+        mock_req.return_value = {
+            "is_playing": True,
+            "device": {"id": "phone_1", "name": "iPhone", "is_active": True},
+            "item": {"uri": "spotify:track:other", "name": "Other"},
+        }
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_pause(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(mock_req.call_count, 1)
+        self.assertEqual(sp.load_resume_state(), existing)
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_pause_skips_when_idle_flag_absent(self, mock_req):
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_pause(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+        mock_req.assert_not_called()
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_resume_fast_path_when_vps_radio_active(self, mock_req):
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "context_uri": "spotify:playlist:abc",
+            "track_uri": "spotify:track:xyz",
+            "position_ms": 42000,
+            "paused_by_idle": True,
+        })
+        mock_req.side_effect = [
+            {
+                "is_playing": False,
+                "device": {"id": "vps_dev_1", "name": "VPS Radio", "is_active": True},
+            },
+            {"devices": [{"id": "vps_dev_1", "name": "VPS Radio", "is_active": True}]},
+            {},
+        ]
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+        mock_req.assert_any_call("PUT", "/me/player/play", params={"device_id": "vps_dev_1"}, body=None)
+        self.assertFalse(sp.load_resume_state()["paused_by_idle"])
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_resume_after_session_deleted_replays_snapshot(self, mock_req):
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "context_uri": "spotify:playlist:37i9dQZF1EIcsbNiUZ9qV7",
+            "track_uri": "spotify:track:0KeSPafjXtQ43hQe9E5FOQ",
+            "track_name": "Water Wave Stone 水波石",
+            "position_ms": 91000,
+            "shuffle_state": True,
+            "paused_by_idle": True,
+        })
+        mock_req.side_effect = [
+            sp.SpotifyAPIError(404, "No active session"),
+            {"devices": [{"id": "vps_dev_1", "name": "VPS Radio", "is_active": False}]},
+            {},
+            {},
+        ]
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+        mock_req.assert_any_call(
+            "PUT",
+            "/me/player/play",
+            params={"device_id": "vps_dev_1"},
+            body={
+                "context_uri": "spotify:playlist:37i9dQZF1EIcsbNiUZ9qV7",
+                "offset": {"uri": "spotify:track:0KeSPafjXtQ43hQe9E5FOQ"},
+                "position_ms": 91000,
+            },
+        )
+        mock_req.assert_any_call(
+            "PUT",
+            "/me/player/shuffle",
+            params={"state": "true", "device_id": "vps_dev_1"},
+        )
+        self.assertFalse(sp.load_resume_state()["paused_by_idle"])
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_resume_fallback_chain_context_to_uris(self, mock_req):
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "context_uri": "spotify:playlist:pl1",
+            "track_uri": "spotify:track:tr1",
+            "position_ms": 15000,
+            "paused_by_idle": True,
+        })
+        mock_req.side_effect = [
+            {},
+            {"devices": [{"id": "vps_dev_1", "name": "VPS Radio", "is_active": False}]},
+            sp.SpotifyAPIError(400, "Invalid offset"),
+            {},
+        ]
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+        # 当 context+offset 报 400（如 Smart Shuffle 推荐曲不在歌单内），应优先命中带精确 position_ms 的 uris，而非回退到无进度的 context_uri
+        play_calls = [c for c in mock_req.call_args_list if c.args[:2] == ("PUT", "/me/player/play")]
+        self.assertEqual(len(play_calls), 2)
+        self.assertEqual(
+            play_calls[1].kwargs["body"],
+            {"uris": ["spotify:track:tr1"], "position_ms": 15000},
+        )
+        self.assertFalse(sp.load_resume_state()["paused_by_idle"])
+
+    @patch("spotify_helper._spotify_request")
+    def test_non_idle_pause_does_not_arm_paused_by_idle(self, mock_req):
+        mock_req.side_effect = [
+            {
+                "is_playing": True,
+                "progress_ms": 35000,
+                "device": {"id": "vps_dev_1", "name": "VPS Radio", "is_active": True},
+                "context": {"uri": "spotify:playlist:pl_switch"},
+                "item": {"uri": "spotify:track:tr_switch", "name": "Switch Away"},
+            },
+            {},
+        ]
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_pause(idle_mode=False)
+        self.assertEqual(cm.exception.code, 0)
+        snap = sp.load_resume_state()
+        self.assertFalse(snap["paused_by_idle"])
+        self.assertEqual(snap["position_ms"], 35000)
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_resume_skips_collection_context_uri(self, mock_req):
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "context_uri": "spotify:user:samse:collection",
+            "track_uri": "spotify:track:liked1",
+            "position_ms": 33000,
+            "paused_by_idle": True,
+        })
+        mock_req.side_effect = [
+            {},
+            {"devices": [{"id": "vps_dev_1", "name": "VPS Radio", "is_active": False}]},
+            {},
+        ]
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+        mock_req.assert_any_call(
+            "PUT",
+            "/me/player/play",
+            params={"device_id": "vps_dev_1"},
+            body={"uris": ["spotify:track:liked1"], "position_ms": 33000},
+        )
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_resume_does_not_hijack_other_active_device(self, mock_req):
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "track_uri": "spotify:track:tr1",
+            "paused_by_idle": True,
+        })
+        mock_req.return_value = {
+            "is_playing": True,
+            "device": {"id": "mac_1", "name": "MacBook", "is_active": True},
+        }
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(mock_req.call_count, 1)
+        self.assertFalse(sp.load_resume_state()["paused_by_idle"])
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_resume_exits_25_when_vps_radio_missing_and_keeps_snapshot(self, mock_req):
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "track_uri": "spotify:track:tr1",
+            "paused_by_idle": True,
+        })
+        mock_req.side_effect = [
+            {},
+            {"devices": [{"id": "phone_1", "name": "iPhone", "is_active": False}]},
+        ]
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=True)
+        self.assertEqual(cm.exception.code, 25)
+        self.assertTrue(sp.load_resume_state()["paused_by_idle"])
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_resume_noops_when_paused_by_idle_false(self, mock_req):
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "track_uri": "spotify:track:tr1",
+            "paused_by_idle": False,
+        })
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+        mock_req.assert_not_called()
+
+    @patch("spotify_helper._spotify_request")
+    def test_legacy_play_recovers_from_snapshot_after_session_deleted(self, mock_req):
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "context_uri": "spotify:album:alb1",
+            "track_uri": "spotify:track:tr9",
+            "position_ms": 5000,
+            "paused_by_idle": True,
+        })
+        mock_req.side_effect = [
+            {},
+            {"devices": [{"id": "vps_dev_1", "name": "VPS Radio", "is_active": False}]},
+            {},
+        ]
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=False)
+        self.assertEqual(cm.exception.code, 0)
+        mock_req.assert_any_call(
+            "PUT",
+            "/me/player/play",
+            params={"device_id": "vps_dev_1"},
+            body={
+                "context_uri": "spotify:album:alb1",
+                "offset": {"uri": "spotify:track:tr9"},
+                "position_ms": 5000,
+            },
+        )
+        self.assertFalse(sp.load_resume_state()["paused_by_idle"])
+
+    @patch("urllib.request.urlopen")
+    def test_non_json_200_response_on_play(self, mock_urlopen):
+        self._write_valid_cfg()
+        mock_resp = MagicMock()
+        mock_resp.status = 200
+        mock_resp.read.return_value = b"OK"
+        mock_urlopen.return_value.__enter__.return_value = mock_resp
+        res = sp._spotify_request("PUT", "/me/player/play", params={"device_id": "vps_dev_1"})
+        self.assertEqual(res, {})
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_resume_force_snapshot_after_spirc_crash(self, mock_req):
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "context_uri": "spotify:playlist:pl_recover",
+            "track_uri": "spotify:track:tr_recover",
+            "track_name": "惜愛",
+            "position_ms": 31802,
+            "shuffle_state": True,
+            "paused_by_idle": True,
+        })
+        # 1. Normal idle-resume hits active fast-path, sets paused_by_idle=False and resumed_at
+        mock_req.side_effect = [
+            {
+                "is_playing": False,
+                "device": {"id": "vps_dev_1", "name": "VPS Radio", "is_active": True},
+            },
+            {"devices": [{"id": "vps_dev_1", "name": "VPS Radio", "is_active": True}]},
+            {},
+        ]
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+        snap = sp.load_resume_state()
+        self.assertFalse(snap["paused_by_idle"])
+        self.assertIn("resumed_at", snap)
+
+        # 2. Spirc crashed after empty-body play; force_snapshot within 60s bypasses empty-body even if is_active=True
+        mock_req.reset_mock()
+        mock_req.side_effect = [
+            {},
+            {"devices": [{"id": "vps_dev_1", "name": "VPS Radio", "is_active": True}]},
+            {},
+            {},
+        ]
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=True, force_snapshot=True)
+        self.assertEqual(cm.exception.code, 0)
+        mock_req.assert_any_call(
+            "PUT",
+            "/me/player/play",
+            params={"device_id": "vps_dev_1"},
+            body={
+                "context_uri": "spotify:playlist:pl_recover",
+                "offset": {"uri": "spotify:track:tr_recover"},
+                "position_ms": 31802,
+            },
+        )
+        mock_req.assert_any_call(
+            "PUT",
+            "/me/player/shuffle",
+            params={"state": "true", "device_id": "vps_dev_1"},
+        )
+
+        # 3. Stale snapshot (resumed_at > 60s ago) safely no-ops
+        snap = sp.load_resume_state()
+        snap["resumed_at"] = int(time.time()) - 120
+        sp.save_resume_state(snap)
+        mock_req.reset_mock()
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=True, force_snapshot=True)
+        self.assertEqual(cm.exception.code, 0)
+        mock_req.assert_not_called()
+
+    @patch("spotify_helper._spotify_request")
+    def test_check_device_online_offline_and_api_error(self, mock_req):
+        self._write_valid_cfg()
+
+        # 1. 找到 VPS Radio → 退出码 0
+        mock_req.return_value = {
+            "devices": [{"id": "vps_dev_1", "name": "VPS Radio", "is_active": False}]
+        }
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_check_device()
+        self.assertEqual(cm.exception.code, 0)
+
+        # 2. 未找到 VPS Radio → 退出码 25
+        mock_req.return_value = {
+            "devices": [{"id": "phone_1", "name": "iPhone", "is_active": True}]
+        }
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_check_device()
+        self.assertEqual(cm.exception.code, 25)
+
+        # 3. API 异常 → 退出码 23
+        mock_req.side_effect = sp.SpotifyAPIError(502, "Bad Gateway")
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_check_device()
+        self.assertEqual(cm.exception.code, 23)
 
 
 if __name__ == "__main__":

@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""radio-silence-fill — 换曲/切源空窗给音频 FIFO 垫静音
+"""radio-silence-fill — 换曲/切源空窗及总线饥饿保护给音频 FIFO 垫静音
 
 radiod.sh 启动本脚本 (继承 fd 3 = 音频 FIFO 的 O_RDWR 描述符)。
 总线 ffmpeg (-re) 只按实时速率读: 空窗里没人写 → 它断粮 → HLS 不产段
-→ 听众缓冲被耗尽 (卡顿/贴边追赶)。本脚本在 gap 期间持续垫 50ms 静音块,
+→ 听众缓冲被耗尽 (卡顿/贴边追赶), 连续无帧 300s 后更会触发 MediaMTX readTimeout
+断开 RTSP 发布导致总线 Broken pipe 崩溃。本脚本在 gap/idle/持续饥饿期间维持静音垫,
 让总线永远有料、时间轴不停走。
 
 gap 协议 (与 radiod.sh 约定):
   radiod.sh 在音源死亡/切换时 touch /run/radiod/gap.on
-  本脚本在 真实源出声 (FIFO 水位 ≥HIGH) 或 30s 超时 (spotify 空闲) 时清掉它
+  本脚本在 真实源出声 (FIFO 水位 ≥HIGH) 或 30s 超时后清掉 gap.on；
+  当 gap.on 与 idle.on 均不存在但 FIFO 连续 ≥0.4s 彻底排空 (n == 0) 时,
+  自动切入超浅饥饿保活水位 (IDLE_LOW, ~100ms), 保活总线与 MediaMTX 且不阻塞切歌。
 
 水位探测 FIONREAD: 管道内待读字节数。正常播放时真实源把管道写满
 (文件靠背压、CDN 靠突发), filler 全程只 sleep 不写, 零干扰。
@@ -21,36 +24,77 @@ import time
 fd = 3                                    # 继承的音频 FIFO (radiod.sh exec 3<>)
 FIONREAD = 0x541B                         # ioctl: 管道内待读字节数
 GAP_FLAG = "/run/radiod/gap.on"
-GAP_TIMEOUT = 30                          # s: 源迟迟无声 (spotify 空闲) → 收垫回归旧行为
-CHUNK = b"\x00" * 8820                    # 50ms 静音 (44.1kHz 立体声 s16le)
-REFILL_MS = 20                            # 每块写入后歇多久 (写太快只会堆到背压满)
+IDLE_FLAG = "/run/radiod/idle.on"         # 0 听众暂停待机标志: 维持浅静音保活总线与 HLS 切片，听众接入即刻恢复
+STREAMING_FLAG = "/run/radiod/spotify.streaming"  # Spotify router 正在写入非零 PCM 时由其刷新
+GAP_TIMEOUT = 30                          # s: 源迟迟无声 (spotify 空闲) → 退出高水位 gap.on, 转入超浅饥饿保活
+CHUNK = b"\x00" * 4096                    # <= POSIX PIPE_BUF 且严格 4 字节帧对齐 (~23.2ms 静音)
+REFILL_MS = 10                            # gap 期每块写入后歇多久 (~409 KB/s > 176.4 KB/s)
+IDLE_REFILL_SEC = 0.012                   # 待机浅缓冲低于 IDLE_LOW 时补水间隔 (~341 KB/s > 176.4 KB/s)
+IDLE_HOLD_SEC = 0.04                      # 浅缓冲达到 IDLE_LOW 后的保持巡检间隔
 
 capa = fcntl.fcntl(fd, fcntl.F_GETPIPE_SZ)   # 实际容量 (radiod.sh 扩容失败时为 64KB)
 HIGH = max(64 * 1024, capa - 32 * 1024)      # ≥HIGH: 真实源在流动
 LOW = min(64 * 1024, max(32 * 1024, capa // 8))  # <LOW: 维持约 64KB (~0.37s) 精简静音垫，避免 1.5s 冗长排队延时
+IDLE_LOW = 17640                             # ~100ms 超浅静音保活水位，恢复播放时毫秒级排空
+
+
+def is_spotify_streaming() -> bool:
+    """检查 Spotify router 是否正在活跃输出真实音频（1.5s 内刷新过即让路）。"""
+    try:
+        st = os.stat(STREAMING_FLAG)
+        return (time.time() - st.st_mtime) < 1.5
+    except OSError:
+        return False
+
+
+def unlink_silent(path: str):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
 
 gap_since = None
+starve_ticks = 0
+starve_mode = False
 while True:
-    if os.path.exists(GAP_FLAG):
+    if os.path.exists(IDLE_FLAG):
+        gap_since = None
+        starve_ticks = 0
+        starve_mode = False
+        if os.path.exists(GAP_FLAG):
+            unlink_silent(GAP_FLAG)
+        if is_spotify_streaming():
+            time.sleep(0.05)
+            continue
+        buf = bytearray(4)
+        fcntl.ioctl(fd, FIONREAD, buf, True)
+        n = struct.unpack("i", buf)[0]
+        if n < IDLE_LOW:
+            os.write(fd, CHUNK)
+            time.sleep(IDLE_REFILL_SEC)
+        else:
+            time.sleep(IDLE_HOLD_SEC)
+    elif os.path.exists(GAP_FLAG):
+        starve_ticks = 0
+        starve_mode = False
+        if is_spotify_streaming():
+            unlink_silent(GAP_FLAG)
+            gap_since = None
+            time.sleep(0.05)
+            continue
         if gap_since is None:
             gap_since = time.time()
         buf = bytearray(4)
         fcntl.ioctl(fd, FIONREAD, buf, True)
         n = struct.unpack("i", buf)[0]
         if n >= HIGH:
-            # 真实源已出声 → 退役本轮 gap (竞速最坏交错一块 50ms 静音, 听感一次极轻 click)
-            try:
-                os.unlink(GAP_FLAG)
-            except FileNotFoundError:
-                pass
+            # 真实源已出声 → 退役本轮 gap
+            unlink_silent(GAP_FLAG)
             gap_since = None
         elif time.time() - gap_since > GAP_TIMEOUT:
-            # 源迟迟无声 (典型: spotify 空闲没人放歌) → 收垫, 管道排空,
-            # 300s 后 mediamtx 断发布 → systemd 重启循环 (原设计, 不能被静音垫破坏)
-            try:
-                os.unlink(GAP_FLAG)
-            except FileNotFoundError:
-                pass
+            # 源迟迟无声 (典型: spotify 空闲没人放歌) → 清掉 gap.on, 后续由 starve_mode 超浅保活防 300s 断流
+            unlink_silent(GAP_FLAG)
             gap_since = None
         elif n < LOW:
             os.write(fd, CHUNK)
@@ -59,4 +103,33 @@ while True:
             time.sleep(0.05)
     else:
         gap_since = None
-        time.sleep(0.2)
+        if is_spotify_streaming():
+            starve_ticks = 0
+            starve_mode = False
+            time.sleep(0.2)
+            continue
+        buf = bytearray(4)
+        fcntl.ioctl(fd, FIONREAD, buf, True)
+        n = struct.unpack("i", buf)[0]
+        if n >= LOW:
+            starve_ticks = 0
+            starve_mode = False
+            time.sleep(0.2)
+        elif starve_mode:
+            if n < IDLE_LOW:
+                os.write(fd, CHUNK)
+                time.sleep(IDLE_REFILL_SEC)
+            else:
+                time.sleep(IDLE_HOLD_SEC)
+        elif n == 0:
+            starve_ticks += 1
+            if starve_ticks >= 3:
+                # FIFO 连续彻底排空: 进入超浅静音保活模式，持续维持 IDLE_LOW 浅垫直到真实源拉高水位
+                starve_mode = True
+                os.write(fd, CHUNK)
+                time.sleep(IDLE_REFILL_SEC)
+            else:
+                time.sleep(0.15)
+        else:
+            starve_ticks = 0
+            time.sleep(0.15)

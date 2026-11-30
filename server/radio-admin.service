@@ -1,6 +1,7 @@
 [Unit]
 Description=VPS Radio admin panel backend (python3, 127.0.0.1:8811, behind Caddy /admin basic_auth)
 After=network.target radiod.service
+Wants=radiod.service
 
 [Service]
 Type=simple
@@ -19,6 +20,8 @@ ProtectHome=true
 # 面板搜索缓存 (helper 写 /run/radiod/*_search.cache) 依赖此 rw 挂载。
 # 勿退回 ReadWritePaths=/run/radiod: ProtectSystem=strict 下该声明在 systemd 255 实测被
 # 静默跳过 (ns 内无 rw bind, 写缓存 EROFS), 2026-09-15 面板搜索点歌失败即此坑
+BindPaths=/run/radiod
+ReadWritePaths=/run/radiod /var/lib/radiod /run/cloudflare-warp
 RuntimeDirectory=radiod
 RuntimeDirectoryMode=0775
 # 停止时不删目录 (与 radiod 同款双保险): 覆盖"两 unit 同停"的维护窗口, 保住面板写入的缓存

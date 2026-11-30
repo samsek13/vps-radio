@@ -22,6 +22,15 @@
   }
   .card h2 { font-size: 13px; color: #b3a6d9; margin: 0 0 12px; font-weight: 600; letter-spacing: .06em; }
   .status-line { font-size: 15px; margin: 3px 0; }
+  .prog-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14px; margin: 6px 0 4px; font-variant-numeric: tabular-nums; }
+  .prog-time { color: #ffd97a; font-weight: 600; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 14.5px; }
+  .prog-cn { color: #c4b8e8; font-size: 12.5px; }
+  .prog-state-tag { display: inline-block; padding: 1px 7px; border-radius: 8px; font-size: 11px; }
+  .prog-state-tag.playing { background: #1d3a2a; color: #7fe0a8; }
+  .prog-state-tag.paused { background: #3a2f14; color: #ffd97a; }
+  .prog-state-tag.buffering { background: #26234a; color: #b7a8ff; }
+  .song-prog-bar { height: 5px; border-radius: 3px; background: #262140; overflow: hidden; margin: 4px 0 6px; max-width: 460px; }
+  .song-prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #7fe0a8, #8a63d2); transition: width .25s linear; }
   .dim { color: #9a8fb8; font-size: 12px; }
   .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; margin-left: 6px; vertical-align: middle; }
   .ok   { background: #1d3a2a; color: #7fe0a8; }
@@ -93,6 +102,19 @@
   .mode-btn:hover { background: #342c4c; color: #fff; }
   .mode-btn.active { background: #6441a5; border-color: #9b72cf; color: #fff; font-weight: bold; box-shadow: 0 0 10px rgba(155,114,207,.4); }
   .mode-btn:disabled { opacity: .35; cursor: not-allowed; background: #1c1829; border-color: #2a2440; color: #6d6682; box-shadow: none; pointer-events: none; }
+  .upload-zone {
+    border: 1px dashed #3d4870; border-radius: 8px; padding: 10px 12px;
+    background: #141222; transition: border-color .15s, background .15s;
+  }
+  .upload-zone.dragover { border-color: #5b9cf6; background: #1a2138; }
+  .upload-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .upload-prog { margin-top: 8px; }
+  .upload-prog-row { display: flex; align-items: center; gap: 8px; margin-bottom: 5px; }
+  .prog-track { height: 6px; border-radius: 3px; background: #262140; overflow: hidden; }
+  .prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #5b9cf6, #8a63d2); transition: width .12s linear; }
+  .list .item .actions { display: inline-flex; align-items: center; gap: 5px; flex: none; }
+  .list .item button.del { background: transparent; border-color: #462a3a; color: #c48a9c; padding: 2px 7px; }
+  .list .item button.del:hover { background: #4a1e2e; color: #ffb3c4; border-color: #8f2851; }
 </style>
 </head>
 <body>
@@ -105,7 +127,17 @@
     <h2>当前状态</h2>
     <div class="status-line" id="stSource">—</div>
     <div class="status-line" id="stTrack">—</div>
+    <div class="prog-line" id="stProgressRow">
+      <span>⏱ 已播放:</span>
+      <span class="prog-time" id="stProgClock">—</span>
+      <span class="prog-cn" id="stProgCn"></span>
+      <span class="prog-state-tag" id="stProgTag" style="display:none"></span>
+    </div>
+    <div class="song-prog-bar" id="stProgBarWrap" style="display:none">
+      <div class="song-prog-fill" id="stProgBarFill"></div>
+    </div>
     <div class="dim" id="stMeta">—</div>
+    <div class="status-line" id="stListeners" title="播放页每 12s 心跳一次, 60s 未心跳视为离线 (同一浏览器多标签只计 1 人)">🎧 在线听众: <b id="stListenersVal" style="color:#ffd97a">—</b></div>
     <div class="dim" id="stLastCmd"></div>
     <div class="row" style="margin-top:10px; align-items:center; flex-wrap:wrap; gap:8px;">
       <button id="forwardBtn" data-cmd="forward" data-args='[30]' class="primary">⏩ 快进 30 秒</button>
@@ -198,7 +230,26 @@
           <button data-cmd="folder" data-args='["/var/lib/radiod/media","seq"]'>按名顺序</button>
         </div>
         <hr class="divider">
-        <div class="lab">点击文件播放单曲 (上传仍走 scp → RUNBOOK §4)</div>
+        <div class="lab">上传本地音频文件 (mp3 / m4a / aac / flac / wav / ogg / opus / wma，单文件 ≤ 500 MB)</div>
+        <div class="upload-zone" id="libDropZone">
+          <input type="file" id="libFileInput" accept=".mp3,.m4a,.aac,.flac,.wav,.ogg,.opus,.wma,audio/*" multiple style="display:none">
+          <div class="upload-bar">
+            <button type="button" class="primary" id="libUploadBtn">📤 上传本地文件</button>
+            <label class="inline" style="font-size:12.5px; cursor:pointer;">
+              <input type="checkbox" id="libPlayAfterUpload"> 上传后立即播放
+            </label>
+          </div>
+          <div class="dim" style="margin-top:6px; font-size:11.5px;">点击选择或直接拖拽音频文件到此处（支持多选，自动校验音频流）</div>
+          <div class="upload-prog" id="libUploadProg" style="display:none">
+            <div class="upload-prog-row">
+              <span class="dim" id="libUploadStatus" style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">准备上传…</span>
+              <button type="button" id="libUploadCancel" style="padding:2px 8px; font-size:11px;">取消</button>
+            </div>
+            <div class="prog-track"><div class="prog-fill" id="libUploadFill"></div></div>
+          </div>
+        </div>
+        <hr class="divider">
+        <div class="lab">点击文件播放单曲 <span id="libCount" class="dim"></span></div>
         <div class="row" style="margin-top:6px; margin-bottom:8px; align-items:center; gap:8px;">
           <label class="inline" style="font-size:13px;">起始时点:
             <input type="text" id="libStartTime" placeholder="如 01:30 (选填)" style="width:130px; padding:5px 8px; font-size:12.5px;">
@@ -476,11 +527,14 @@ async function cmd(cmd, args) {
   try {
     const r = await api("/admin/api/command", { cmd, args: args || [] });
     toast("已发送 ✓ (" + r.sent.slice(0, 40) + "…)");
+    if (["seek", "forward", "ffwd", "speed", "skip"].includes(cmd)) {
+      setTimeout(refreshStatus, 500);
+    }
     setTimeout(refreshStatus, 1500);
   } catch (e) { toast("失败: " + e.message, true); }
 }
 
-// ---------- 状态 ----------
+// ---------- 状态 & 真实曲目进度 ----------
 const CTX_PRETTY = { "playlist:": "网易歌单 #", "album:": "网易专辑 #", "podcast:": "网易播客 #", "program:": "网易节目 #", "song:": "网易单曲 #", "fm": "私人FM", "daily": "每日推荐", "search": "搜索结果" };
 const SC_CTX_PRETTY = { "likes:": "Likes @", "playlist:": "SC歌单 #", "track:": "SC单曲 #", "search": "搜索点歌" };
 const BILI_CTX_PRETTY = { "video:": "B站视频 ", "fav:": "B站收藏夹 #", "season:": "B站合集 ", "search": "搜索点播" };
@@ -488,10 +542,124 @@ const YT_CTX_PRETTY = { "video:": "YouTube 视频 #", "playlist:": "YouTube 歌�
 const BC_CTX_PRETTY = { "album:": "Bandcamp 专辑 #", "track:": "Bandcamp 单曲 #", "artist:": "Bandcamp 艺人 #", "search": "搜索点播" };
 const XYZ_CTX_PRETTY = { "podcast:": "小宇宙播客 #", "episode:": "小宇宙单集 #", "search:": "小宇宙搜索点播 #", "search": "搜索点播" };
 const ORDER_PRETTY = { repeat: "🔂 单曲", loop: "🔁 循环", seq: "▶ 顺序", shuffle: "🔀 随机" };
+
+function fmtClock(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0
+    ? `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`
+    : `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+}
+
+function fmtCnMinSec(sec) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}小时${String(m).padStart(2, "0")}分${String(r).padStart(2, "0")}秒`;
+  return `${m}分${String(r).padStart(2, "0")}秒`;
+}
+
+let progState = {
+  posSec: null,
+  durationSec: null,
+  playing: false,
+  buffering: false,
+  paused: false,
+  speed: 1.0,
+  sourceType: "none",
+  syncMs: 0,
+};
+let lastProgRenderKey = "";
+
+function renderTrackProgress(force) {
+  const clockEl = $("#stProgClock");
+  const cnEl = $("#stProgCn");
+  const tagEl = $("#stProgTag");
+  const barWrap = $("#stProgBarWrap");
+  const barFill = $("#stProgBarFill");
+  if (!clockEl) return;
+
+  if (progState.posSec === null || progState.posSec === undefined || isNaN(progState.posSec)) {
+    const k = "none";
+    if (!force && lastProgRenderKey === k) return;
+    lastProgRenderKey = k;
+    clockEl.textContent = "—";
+    cnEl.textContent = "";
+    tagEl.style.display = "none";
+    barWrap.style.display = "none";
+    return;
+  }
+
+  let cur = progState.posSec;
+  if (progState.playing && progState.syncMs > 0) {
+    const dt = Math.max(0, (Date.now() - progState.syncMs) / 1000);
+    cur = progState.posSec + dt * (progState.speed || 1.0);
+  }
+  const dur = (typeof progState.durationSec === "number" && progState.durationSec > 0) ? progState.durationSec : null;
+  if (dur !== null && cur > dur) cur = dur;
+  if (cur < 0) cur = 0;
+
+  const curInt = Math.floor(cur);
+  const durInt = dur !== null ? Math.floor(dur) : -1;
+  const tagKind = progState.buffering ? "buffering" : (progState.playing ? "playing" : "paused");
+  const renderKey = `${curInt}|${durInt}|${tagKind}|${progState.paused ? 1 : 0}`;
+  if (!force && lastProgRenderKey === renderKey) return;
+  lastProgRenderKey = renderKey;
+
+  if (dur !== null) {
+    clockEl.textContent = `${fmtClock(curInt)} / ${fmtClock(durInt)}`;
+    cnEl.textContent = `（已播 ${fmtCnMinSec(curInt)} · 共 ${fmtCnMinSec(durInt)}）`;
+    const pct = Math.max(0, Math.min(100, (cur / dur) * 100));
+    barWrap.style.display = "block";
+    barFill.style.width = pct.toFixed(2) + "%";
+  } else {
+    clockEl.textContent = fmtClock(curInt);
+    cnEl.textContent = `（已播 ${fmtCnMinSec(curInt)}）`;
+    barWrap.style.display = "none";
+  }
+
+  tagEl.style.display = "inline-block";
+  if (progState.buffering) {
+    tagEl.className = "prog-state-tag buffering";
+    tagEl.textContent = "⏳ 解析缓冲中…";
+  } else if (progState.playing) {
+    tagEl.className = "prog-state-tag playing";
+    tagEl.textContent = "▶ 实时播放";
+  } else if (progState.paused) {
+    tagEl.className = "prog-state-tag paused";
+    tagEl.textContent = "⏸ 待机暂停";
+  } else {
+    tagEl.className = "prog-state-tag paused";
+    tagEl.textContent = "⏸ 已暂停";
+  }
+}
+
+setInterval(() => renderTrackProgress(false), 250);
+
 async function refreshStatus() {
   try {
     const s = await api("/admin/api/status");
     const src = s.source;
+    const p = s.progress || null;
+    if (p && typeof p.pos_sec === "number") {
+      progState = {
+        posSec: p.pos_sec,
+        durationSec: typeof p.duration_sec === "number" ? p.duration_sec : null,
+        playing: !!p.playing,
+        buffering: !!p.buffering,
+        paused: !!s.paused,
+        speed: typeof p.speed === "number" && p.speed > 0 ? p.speed : (s.speed || 1.0),
+        sourceType: p.source_type || "none",
+        syncMs: Date.now(),
+      };
+    } else {
+      progState = { posSec: null, durationSec: null, playing: false, buffering: false, paused: !!s.paused, speed: 1.0, sourceType: "none", syncMs: Date.now() };
+    }
+    renderTrackProgress(true);
+
     if (src) {
       const name = { spotify: "Spotify", file: "本地文件", folder: "文件夹", netease: "网易云", soundcloud: "SoundCloud", bilibili: "哔哩哔哩", youtube: "YouTube", bandcamp: "Bandcamp", xiaoyuzhou: "小宇宙" }[src.name] || src.name;
       const ctxMap = src.name === "soundcloud" ? SC_CTX_PRETTY : (src.name === "bilibili" ? BILI_CTX_PRETTY : (src.name === "youtube" ? YT_CTX_PRETTY : (src.name === "bandcamp" ? BC_CTX_PRETTY : (src.name === "xiaoyuzhou" ? XYZ_CTX_PRETTY : CTX_PRETTY))));
@@ -505,8 +673,14 @@ async function refreshStatus() {
       else if (src.name === "spotify") track = "(手机 Spotify 里选 \"VPS Radio\" 放歌)";
       const ordTxt = ORDER_PRETTY[src.order] || src.order;
       $("#stTrack").textContent = src.total > 0 ? `曲目: ${track}  [${src.idx + 1}/${src.total} ${ordTxt}]` : `曲目: ${track}`;
-      const ago = s._now ? Math.max(0, Math.floor(s._now - src.ts)) : "?";
-      $("#stMeta").textContent = `更新于 ${ago}s 前`;
+      if (s.paused) {
+        const pSec = (p && typeof p.pos_sec === "number") ? p.pos_sec : (typeof s.paused_sec === "number" ? s.paused_sec : 0);
+        $("#stMeta").textContent = `⏸ 0听众待机中（断点挂起于 ${fmtClock(pSec)} / ${fmtCnMinSec(pSec)}，有听众在线立即续播）`;
+      } else if (p && p.buffering) {
+        $("#stMeta").textContent = "⏳ 正在解析音频流或等待缓冲…";
+      } else {
+        $("#stMeta").textContent = "";
+      }
       // 当前音源子模块高亮 ("当前" 徽章 + 品牌色边框)
       const srcMap = { spotify: "srcSpotify", folder: "srcMedia", file: "srcMedia", netease: "srcNetease", soundcloud: "srcSoundcloud", bilibili: "srcBilibili", youtube: "srcYoutube", bandcamp: "srcBandcamp", xiaoyuzhou: "srcXiaoyuzhou" };
       document.querySelectorAll(".src").forEach((el) => el.classList.remove("active"));
@@ -579,6 +753,7 @@ async function refreshStatus() {
     if (typeof s.speed === "number") {
       updateSpeedUI(s.speed);
     }
+    $("#stListenersVal").textContent = typeof s.listeners === "number" ? (s.paused ? `${s.listeners} 人 (待机暂停)` : `${s.listeners} 人`) : "—";
     // 最近操作 (radiod cmd.result): 点播后 3s 轮询内可见 OK/FAIL 与原因; 10min 前的不再显示
     const lc = s.last_cmd;
     const lcAge = lc && s._now ? s._now - lc.ts : 1e9;
@@ -618,7 +793,8 @@ async function setPlaySpeed(sp) {
     const r = await api("/admin/api/speed", { speed: sp });
     toast((r.message || ("播放倍速已调整为 " + r.speed + "x")) + " ✓");
     updateSpeedUI(r.speed);
-    setTimeout(refreshStatus, 1000);
+    setTimeout(refreshStatus, 500);
+    setTimeout(refreshStatus, 1500);
   } catch (e) {
     toast("倍速设置失败: " + e.message, true);
   }
@@ -798,17 +974,66 @@ $("#seekInput").addEventListener("keydown", (e) => {
 });
 
 // ---------- 媒体库 ----------
+const ALLOWED_AUDIO_EXT_RE = /\.(mp3|m4a|aac|flac|wav|ogg|opus|wma)$/i;
+const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+let uploadBusy = false;
+let uploadCancelled = false;
+let activeUploadXhr = null;
+
+function fmtBytes(n) {
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
+  return Math.max(1, Math.ceil(n / 1024)) + " KB";
+}
+
+function fmtDur(sec) {
+  if (typeof sec !== "number" || !isFinite(sec) || sec < 0) return "";
+  const s = Math.round(sec);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}` : `${m}:${String(r).padStart(2, "0")}`;
+}
+
 async function refreshLib() {
   try {
     const l = await api("/admin/api/library");
     const box = $("#libList");
-    if (!l.files.length) { box.innerHTML = `<div class="dim">媒体库空 (上传方法见 RUNBOOK §4)</div>`; return; }
+    const cntEl = $("#libCount");
+    const totalBytes = l.files.reduce((acc, f) => acc + (f.size || 0), 0);
+    if (cntEl) cntEl.textContent = l.files.length ? `(${l.files.length} 首 · ${fmtBytes(totalBytes)})` : "(空)";
+    if (!l.files.length) {
+      box.innerHTML = `<div class="dim">媒体库空，点击上方「上传本地文件」或拖拽音频文件即可添加</div>`;
+      return;
+    }
     box.innerHTML = "";
     for (const f of l.files) {
       const div = document.createElement("div");
       div.className = "item";
-      const sz = f.size > 1048576 ? (f.size / 1048576).toFixed(1) + " MB" : Math.ceil(f.size / 1024) + " KB";
-      div.innerHTML = `<span class="nm" title="${f.path}" style="cursor:pointer">${f.name}</span><span>${sz} <button>▶</button></span>`;
+
+      const nm = document.createElement("span");
+      nm.className = "nm";
+      nm.title = f.path;
+      nm.style.cursor = "pointer";
+      nm.textContent = f.name;
+
+      const actions = document.createElement("span");
+      actions.className = "actions";
+
+      const szSpan = document.createElement("span");
+      szSpan.className = "dim";
+      szSpan.textContent = fmtBytes(f.size);
+
+      const playBtn = document.createElement("button");
+      playBtn.type = "button";
+      playBtn.title = "播放此文件";
+      playBtn.textContent = "▶";
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "del";
+      delBtn.title = "从媒体库删除";
+      delBtn.textContent = "✕";
+
       const playFile = () => {
         const ss = $("#libStartTime").value.trim();
         if (ss) {
@@ -818,13 +1043,184 @@ async function refreshLib() {
           cmd("file", [f.path]);
         }
       };
-      div.querySelector("button").addEventListener("click", playFile);
-      div.querySelector(".nm").addEventListener("click", playFile);
+      playBtn.addEventListener("click", playFile);
+      nm.addEventListener("click", playFile);
+      delBtn.addEventListener("click", async () => {
+        if (!confirm(`确定从 VPS 媒体库删除「${f.name}」？`)) return;
+        delBtn.disabled = true;
+        try {
+          await api("/admin/api/library/delete", { path: f.path });
+          toast("已删除 " + f.name + " ✓");
+          refreshLib();
+        } catch (e) {
+          delBtn.disabled = false;
+          toast("删除失败: " + e.message, true);
+        }
+      });
+
+      actions.appendChild(szSpan);
+      actions.appendChild(playBtn);
+      actions.appendChild(delBtn);
+      div.appendChild(nm);
+      div.appendChild(actions);
       box.appendChild(div);
     }
   } catch (e) { $("#libList").innerHTML = `<div class="dim">读取失败: ${e.message}</div>`; }
 }
 refreshLib();
+
+function uploadSingleFile(file, idx, total) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    activeUploadXhr = xhr;
+    const prefix = total > 1 ? `[${idx + 1}/${total}] ` : "";
+    const statusEl = $("#libUploadStatus");
+    const fillEl = $("#libUploadFill");
+    statusEl.textContent = `${prefix}上传中 0% — ${file.name}`;
+    fillEl.style.width = "0%";
+
+    xhr.open("POST", "/admin/api/library/upload?filename=" + encodeURIComponent(file.name), true);
+    xhr.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+        fillEl.style.width = pct + "%";
+        if (pct >= 100) {
+          statusEl.textContent = `${prefix}服务器校验音频中… — ${file.name}`;
+        } else {
+          statusEl.textContent = `${prefix}上传中 ${pct}% (${fmtBytes(ev.loaded)} / ${fmtBytes(ev.total)}) — ${file.name}`;
+        }
+      }
+    };
+    xhr.onload = () => {
+      activeUploadXhr = null;
+      let j = {};
+      try { j = JSON.parse(xhr.responseText || "{}"); } catch {}
+      if (xhr.status >= 200 && xhr.status < 300 && j.ok) {
+        fillEl.style.width = "100%";
+        resolve(j.file);
+      } else {
+        reject(new Error(j.error || `HTTP ${xhr.status}`));
+      }
+    };
+    xhr.onerror = () => {
+      activeUploadXhr = null;
+      reject(new Error("网络错误，上传中断"));
+    };
+    xhr.onabort = () => {
+      activeUploadXhr = null;
+      reject(new Error("已取消上传"));
+    };
+    xhr.send(file);
+  });
+}
+
+async function handleUploadFiles(fileList) {
+  if (!fileList || !fileList.length) return;
+  if (uploadBusy) {
+    toast("已有上传任务进行中，请稍候", true);
+    return;
+  }
+  const files = Array.from(fileList);
+  for (const f of files) {
+    if (!ALLOWED_AUDIO_EXT_RE.test(f.name)) {
+      return toast(`不支持的文件格式: ${f.name} (仅支持 mp3/m4a/aac/flac/wav/ogg/opus/wma)`, true);
+    }
+    if (f.size <= 0) {
+      return toast(`文件为空: ${f.name}`, true);
+    }
+    if (f.size > MAX_UPLOAD_BYTES) {
+      return toast(`文件过大: ${f.name} (${fmtBytes(f.size)}，上限 500 MB)`, true);
+    }
+  }
+
+  uploadBusy = true;
+  uploadCancelled = false;
+  const uploadBtn = $("#libUploadBtn");
+  const progBox = $("#libUploadProg");
+  const fillEl = $("#libUploadFill");
+  uploadBtn.disabled = true;
+  progBox.style.display = "block";
+
+  const uploaded = [];
+  const errors = [];
+  try {
+    for (let i = 0; i < files.length; i++) {
+      if (uploadCancelled) break;
+      try {
+        const res = await uploadSingleFile(files[i], i, files.length);
+        uploaded.push(res);
+      } catch (err) {
+        if (uploadCancelled) break;
+        errors.push(`${files[i].name}: ${err.message}`);
+      }
+    }
+  } finally {
+    uploadBusy = false;
+    activeUploadXhr = null;
+    uploadBtn.disabled = false;
+    $("#libFileInput").value = "";
+    setTimeout(() => {
+      if (!uploadBusy) {
+        progBox.style.display = "none";
+        fillEl.style.width = "0%";
+      }
+    }, 800);
+  }
+
+  if (uploaded.length > 0) {
+    await refreshLib();
+    const first = uploaded[0];
+    const dur = fmtDur(first.duration);
+    if (uploaded.length === 1 && errors.length === 0) {
+      const suffix = (dur ? ` (${dur})` : "") + (first.renamed ? " [重名自动改名]" : "");
+      toast(`已上传 ${first.name}${suffix} ✓`);
+    } else if (errors.length === 0) {
+      toast(`已上传 ${uploaded.length} 个文件 ✓`);
+    } else {
+      toast(`成功 ${uploaded.length} 个，失败 ${errors.length} 个 (${errors[0]})`, true);
+    }
+    if ($("#libPlayAfterUpload").checked) {
+      cmd("file", [first.path]);
+    }
+  } else if (uploadCancelled) {
+    toast("已取消上传");
+  } else if (errors.length > 0) {
+    toast("上传失败: " + errors[0], true);
+  }
+}
+
+$("#libUploadBtn").addEventListener("click", () => {
+  if (!uploadBusy) $("#libFileInput").click();
+});
+$("#libFileInput").addEventListener("change", (e) => {
+  handleUploadFiles(e.target.files);
+});
+$("#libUploadCancel").addEventListener("click", () => {
+  uploadCancelled = true;
+  if (activeUploadXhr) activeUploadXhr.abort();
+});
+
+const libDropZone = $("#libDropZone");
+["dragenter", "dragover"].forEach((evName) => {
+  libDropZone.addEventListener(evName, (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    libDropZone.classList.add("dragover");
+  });
+});
+["dragleave", "drop"].forEach((evName) => {
+  libDropZone.addEventListener(evName, (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    libDropZone.classList.remove("dragover");
+  });
+});
+libDropZone.addEventListener("drop", (e) => {
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+    handleUploadFiles(e.dataTransfer.files);
+  }
+});
 
 // ---------- 网易搜索 ----------
 let nSearchMode = "song";

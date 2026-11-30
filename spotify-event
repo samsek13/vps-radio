@@ -4,9 +4,69 @@
 set -euo pipefail
 
 CMD_FIFO="/run/radiod/cmd.fifo"
+LAST_TRACK_FILE="/run/radiod/spotify_last_track"
+POS_FILE="${RADIOD_SPOTIFY_POS_FILE:-/run/radiod/spotify_pos.json}"
 [ -p "$CMD_FIFO" ] || exit 0
 
 event="${PLAYER_EVENT:-}"
+
+write_sp_pos() {
+    # write_sp_pos <playing:true|false|keep> [pos_ms_raw] [dur_ms_raw] [track_id_raw]
+    local play_mode="${1:-keep}"
+    local pos_raw="${2:-}"
+    local dur_raw="${3:-}"
+    local tid_raw="${4:-}"
+    python3 -c '
+import json, os, sys, time
+p, mode, pos_s, dur_s, tid = sys.argv[1:6]
+prev = {}
+try:
+    with open(p, "r", encoding="utf-8") as f:
+        prev = json.load(f) or {}
+except Exception:
+    prev = {}
+
+out_tid = tid.strip() or str(prev.get("track_id") or "")
+same_track = (not tid.strip()) or (tid.strip() == str(prev.get("track_id") or ""))
+
+if pos_s.strip().isdigit():
+    pos_ms = int(pos_s.strip())
+elif same_track and isinstance(prev.get("pos_ms"), (int, float)):
+    pos_ms = int(prev["pos_ms"])
+else:
+    pos_ms = 0
+
+if dur_s.strip().isdigit() and int(dur_s.strip()) > 0:
+    dur_ms = int(dur_s.strip())
+elif same_track and isinstance(prev.get("duration_ms"), (int, float)) and int(prev["duration_ms"]) > 0:
+    dur_ms = int(prev["duration_ms"])
+else:
+    dur_ms = 0
+
+if mode == "true":
+    playing = True
+elif mode == "false":
+    playing = False
+else:
+    playing = bool(prev.get("playing", True))
+
+data = {
+    "track_id": out_tid,
+    "pos_ms": max(0, pos_ms),
+    "duration_ms": max(0, dur_ms),
+    "playing": playing,
+    "ts": time.time(),
+}
+tmp = f"{p}.tmp.{os.getpid()}"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f)
+try:
+    os.chmod(tmp, 0o644)
+except OSError:
+    pass
+os.replace(tmp, p)
+' "$POS_FILE" "$play_mode" "$pos_raw" "$dur_raw" "$tid_raw" 2>/dev/null || true
+}
 
 case "$event" in
     track_changed)
@@ -41,9 +101,29 @@ case "$event" in
             entry="spotify ${title}"
         fi
 
+        write_sp_pos "false" "${POSITION_MS:-0}" "${DURATION_MS:-0}" "$track_id"
+        printf '%s\n' "$entry" > "$LAST_TRACK_FILE" 2>/dev/null || true
         printf 'spotify-track %s\n' "$entry" > "$CMD_FIFO" 2>/dev/null || true
         ;;
-    stopped|session_disconnected)
+    playing)
+        write_sp_pos "true" "${POSITION_MS:-}" "${DURATION_MS:-}" "${TRACK_ID:-}"
+        printf 'spotify-playing\n' > "$CMD_FIFO" 2>/dev/null || true
+        ;;
+    paused)
+        write_sp_pos "false" "${POSITION_MS:-}" "${DURATION_MS:-}" "${TRACK_ID:-}"
+        ;;
+    seeked|position_correction)
+        write_sp_pos "keep" "${POSITION_MS:-}" "${DURATION_MS:-}" "${TRACK_ID:-}"
+        ;;
+    end_of_track)
+        rm -f "$POS_FILE" 2>/dev/null || true
+        ;;
+    stopped)
+        rm -f "$LAST_TRACK_FILE" "$POS_FILE" 2>/dev/null || true
+        printf 'spotify-stop\n' > "$CMD_FIFO" 2>/dev/null || true
+        ;;
+    session_disconnected)
+        rm -f "$POS_FILE" 2>/dev/null || true
         printf 'spotify-stop\n' > "$CMD_FIFO" 2>/dev/null || true
         ;;
     *)

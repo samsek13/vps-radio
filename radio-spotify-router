@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""radio-spotify-router — librespot 24/7 常驻守护、AP 断线自愈与 PCM 路由
+
+职责:
+1. 全天候托管 librespot 后台常驻运行，确保 "VPS Radio" 无论电台当前处于何种音源，
+   在手机/电脑 Spotify Connect 设备列表中始终在线可见。
+2. 按阀门文件 /run/radiod/spotify.active 控制 PCM 流向 (严格保持 4 字节立体声帧对齐):
+   - 存在时: 立即清理 gap.on 并写入预缓冲与当前 4 字节对齐 PCM (按 PIPE_ATOMIC<=4096 原子写)。
+   - 不存在时: 保留短时非零预缓冲并用 rem 跨切换保留余数字节，按 176400 B/s 匀速排空；
+     检测到有效音频且已过冷却窗口时向 /run/radiod/cmd.fifo 发送 spotify-playing 触发切回 Spotify。
+3. 双层断线自愈守护:
+   - 实时解析 librespot stderr，发现 AP 断开/Spirc 关闭超 6s 未自行重连即立即重启；
+   - 空闲期每 120s 调用 spotify-helper check-device 巡检设备列表，掉线即复检并重启。
+"""
+import os
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+AUDIO_FIFO = os.environ.get("AUDIO_FIFO", "")
+LIBRESPOT_NAME = os.environ.get("LIBRESPOT_NAME", "VPS Radio")
+SPOTIFY_BITRATE = os.environ.get("SPOTIFY_BITRATE", "320")
+CACHE_DIR = os.environ.get("CACHE_DIR", "/var/lib/radiod")
+SPOTIFY_EVENT_HELPER = os.environ.get("SPOTIFY_EVENT_HELPER", "/usr/local/bin/spotify-event")
+SPOTIFY_HELPER = os.environ.get("SPOTIFY_HELPER", "/usr/local/bin/spotify-helper")
+
+RUN_DIR = "/run/radiod"
+ACTIVE_FLAG = f"{RUN_DIR}/spotify.active"
+RESTART_FLAG = f"{RUN_DIR}/spotify.restart"
+STREAMING_FLAG = f"{RUN_DIR}/spotify.streaming"
+GAP_FLAG = f"{RUN_DIR}/gap.on"
+DEACT_FILE = f"{RUN_DIR}/spotify.deactivated_ts"
+CMD_FIFO = f"{RUN_DIR}/cmd.fifo"
+
+BYTES_PER_SEC = 176400  # 44100 * 2ch * 2bytes (s16le)
+READ_SIZE = 16384       # 单次从 librespot stdout 读取上限
+PIPE_ATOMIC = 4096      # <= POSIX PIPE_BUF (4096) 且为 4 字节立体声帧整数倍
+ZERO_ATOMIC = b"\x00" * PIPE_ATOMIC
+MAX_PREBUF = 11025 * 4  # 44100 字节 (~0.25s, 严格 4 字节整数倍)
+
+shutting_down = False
+state_lock = threading.Lock()
+current_proc = None
+proc_start_ts = 0.0
+disconnect_since = None
+last_audio_ts = 0.0
+audio_fd = None
+
+
+def log(msg: str):
+    sys.stderr.write(f"radiod: [spotify-router] {msg}\n")
+    sys.stderr.flush()
+
+
+def is_nonzero_pcm(chunk: bytes) -> bool:
+    return bool(chunk.strip(b"\x00"))
+
+
+def set_streaming_flag(active: bool):
+    """在活跃写入真实音频期间创建/刷新标志，避免静音垫或 idle-resume 写入零块。"""
+    if active:
+        try:
+            os.utime(STREAMING_FLAG, None)
+        except FileNotFoundError:
+            try:
+                with open(STREAMING_FLAG, "wb"):
+                    pass
+            except OSError:
+                pass
+        except OSError:
+            pass
+    else:
+        try:
+            os.unlink(STREAMING_FLAG)
+        except OSError:
+            pass
+
+
+def read_deactivated_ts() -> float:
+    try:
+        with open(DEACT_FILE, "r", encoding="utf-8") as f:
+            return float(f.read().strip() or 0.0)
+    except Exception:
+        return 0.0
+
+
+def send_cmd_nonblock(line: str) -> bool:
+    if not os.path.exists(CMD_FIFO):
+        return False
+    try:
+        fd = os.open(CMD_FIFO, os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            os.write(fd, (line.strip() + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
+def terminate_proc(proc: subprocess.Popen | None):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+    except OSError:
+        return
+    deadline = time.time() + 1.5
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.1)
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def stderr_reader_thread(proc: subprocess.Popen):
+    global disconnect_since
+    if proc.stderr is None:
+        return
+    try:
+        for raw_line in iter(proc.stderr.readline, b""):
+            text = raw_line.decode("utf-8", errors="replace")
+            try:
+                sys.stderr.write(text)
+                sys.stderr.flush()
+            except Exception:
+                pass
+            with state_lock:
+                if proc is not current_proc:
+                    continue
+                if "Authenticated as" in text or "active device is" in text:
+                    disconnect_since = None
+                elif (
+                    "Connection to server closed" in text
+                    or "Spirc shut down unexpectedly" in text
+                    or "Session died" in text
+                ):
+                    if disconnect_since is None:
+                        disconnect_since = time.time()
+    except Exception:
+        pass
+
+
+def watchdog_thread():
+    global disconnect_since
+    last_api_check = 0.0
+    while not shutting_down:
+        time.sleep(2.0)
+        if shutting_down:
+            break
+
+        need_restart_reason = None
+        proc_to_check = None
+
+        if os.path.exists(RESTART_FLAG):
+            try:
+                os.unlink(RESTART_FLAG)
+            except OSError:
+                pass
+            need_restart_reason = "收到重启标志，刷新 librespot 会话..."
+
+        now = time.time()
+        with state_lock:
+            proc_to_check = current_proc
+            ds = disconnect_since
+            pstart = proc_start_ts
+            laudio = last_audio_ts
+
+        if proc_to_check is None or proc_to_check.poll() is not None:
+            continue
+
+        if need_restart_reason is None and ds is not None and (now - ds) >= 6.0:
+            need_restart_reason = "检测到 librespot 会话断开超 6s 未自愈, 立即重启重连..."
+
+        if need_restart_reason:
+            log(need_restart_reason)
+            with state_lock:
+                disconnect_since = None
+            terminate_proc(proc_to_check)
+            continue
+
+        if (
+            os.path.exists(SPOTIFY_HELPER)
+            and os.access(SPOTIFY_HELPER, os.X_OK)
+            and (now - last_api_check) >= 120.0
+            and (now - pstart) >= 45.0
+            and (now - laudio) >= 15.0
+        ):
+            last_api_check = now
+            try:
+                res = subprocess.run(
+                    [SPOTIFY_HELPER, "check-device"],
+                    capture_output=True,
+                    text=True,
+                    timeout=12,
+                )
+                rc = res.returncode
+            except Exception:
+                rc = -1
+
+            if rc == 25 and not shutting_down:
+                time.sleep(15.0)
+                if shutting_down:
+                    break
+                with state_lock:
+                    same_proc = (current_proc is proc_to_check) and (proc_to_check.poll() is None)
+                    recent_audio = (time.time() - last_audio_ts) < 15.0
+                if same_proc and not recent_audio:
+                    try:
+                        res2 = subprocess.run(
+                            [SPOTIFY_HELPER, "check-device"],
+                            capture_output=True,
+                            text=True,
+                            timeout=12,
+                        )
+                        rc2 = res2.returncode
+                    except Exception:
+                        rc2 = -1
+                    if rc2 == 25 and not shutting_down:
+                        log("巡检发现 'VPS Radio' 从 Spotify Connect 设备列表掉线, 立即重启 librespot 恢复...")
+                        with state_lock:
+                            disconnect_since = None
+                        terminate_proc(proc_to_check)
+
+
+def write_pcm_to_audio_fifo(fd: int, chunk: bytes):
+    aligned = len(chunk) & ~3
+    if aligned <= 0:
+        return
+    view = memoryview(chunk)[:aligned]
+    pos = 0
+    while pos < aligned and not shutting_down:
+        part = view[pos:pos + PIPE_ATOMIC]
+        part_len = len(part)
+        part_off = 0
+        while part_off < part_len:
+            if part_off == 0:
+                if shutting_down or not os.path.exists(ACTIVE_FLAG):
+                    return
+                try:
+                    _, writable, _ = select.select([], [fd], [], 0.1)
+                except (OSError, ValueError):
+                    return
+                if not writable:
+                    if shutting_down or not os.path.exists(ACTIVE_FLAG):
+                        return
+                    continue
+            try:
+                written = os.write(fd, part[part_off:])
+                if written <= 0:
+                    return
+                part_off += written
+            except InterruptedError:
+                continue
+            except BlockingIOError:
+                time.sleep(0.01)
+            except OSError:
+                return
+        pos += PIPE_ATOMIC
+
+
+def handle_sig(signum, frame):
+    global shutting_down
+    shutting_down = True
+    with state_lock:
+        proc = current_proc
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+def build_librespot_cmd() -> list[str]:
+    cmd = [
+        "librespot",
+        "--name", LIBRESPOT_NAME,
+        "--backend", "pipe",
+        "--bitrate", SPOTIFY_BITRATE,
+        "--disable-audio-cache",
+        "--volume-ctrl", "fixed",
+        "--cache", CACHE_DIR,
+    ]
+    if SPOTIFY_EVENT_HELPER and os.path.exists(SPOTIFY_EVENT_HELPER) and os.access(SPOTIFY_EVENT_HELPER, os.X_OK):
+        cmd.extend(["--onevent", SPOTIFY_EVENT_HELPER])
+    return cmd
+
+
+def main():
+    global current_proc, proc_start_ts, disconnect_since, last_audio_ts, audio_fd, shutting_down
+
+    if not AUDIO_FIFO:
+        log("缺少 AUDIO_FIFO 环境变量，退出")
+        sys.exit(1)
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    try:
+        audio_fd = os.open(AUDIO_FIFO, os.O_RDWR)
+    except OSError as e:
+        log(f"无法打开 AUDIO_FIFO ({AUDIO_FIFO}): {e}")
+        sys.exit(1)
+
+    threading.Thread(target=watchdog_thread, daemon=True).start()
+
+    try:
+        while not shutting_down:
+            cmd = build_librespot_cmd()
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                    close_fds=True,
+                )
+            except OSError as e:
+                log(f"启动 librespot 失败: {e}")
+                time.sleep(3.0)
+                continue
+
+            with state_lock:
+                current_proc = proc
+                proc_start_ts = time.time()
+                disconnect_since = None
+
+            t_err = threading.Thread(target=stderr_reader_thread, args=(proc,), daemon=True)
+            t_err.start()
+
+            rem = b""
+            prebuf = bytearray()
+            was_active = False
+            nonzero_accum = 0
+            last_trigger_ts = 0.0
+            last_stream_touch = 0.0
+            stdout_fd = proc.stdout.fileno() if proc.stdout else -1
+
+            while not shutting_down and stdout_fd >= 0:
+                try:
+                    raw = os.read(stdout_fd, READ_SIZE)
+                except InterruptedError:
+                    continue
+                except OSError:
+                    break
+                if not raw:
+                    break
+
+                buf = rem + raw
+                aligned_len = len(buf) & ~3
+                if aligned_len == 0:
+                    rem = buf
+                    continue
+                chunk = buf[:aligned_len]
+                rem = buf[aligned_len:]
+
+                nonzero = is_nonzero_pcm(chunk)
+                now = time.time()
+                if nonzero:
+                    with state_lock:
+                        last_audio_ts = now
+
+                if os.path.exists(ACTIVE_FLAG):
+                    nonzero_accum = 0
+                    if nonzero:
+                        if (now - last_stream_touch) >= 0.5:
+                            set_streaming_flag(True)
+                            last_stream_touch = now
+                        if os.path.exists(GAP_FLAG):
+                            try:
+                                os.unlink(GAP_FLAG)
+                            except OSError:
+                                pass
+                    elif last_stream_touch > 0.0:
+                        set_streaming_flag(False)
+                        last_stream_touch = 0.0
+                    if not was_active and len(prebuf) > 0:
+                        write_pcm_to_audio_fifo(audio_fd, bytes(prebuf))
+                        prebuf.clear()
+                    write_pcm_to_audio_fifo(audio_fd, chunk)
+                    was_active = True
+                else:
+                    was_active = False
+                    if last_stream_touch > 0.0:
+                        set_streaming_flag(False)
+                        last_stream_touch = 0.0
+                    if nonzero:
+                        prebuf.extend(chunk)
+                        if len(prebuf) > MAX_PREBUF:
+                            del prebuf[:len(prebuf) - MAX_PREBUF]
+                    else:
+                        prebuf.clear()
+                    # 非 Spotify 音源时按 1:1 实时速率排空 stdout，防止 librespot 快进整首歌
+                    time.sleep(len(chunk) / BYTES_PER_SEC)
+                    if nonzero:
+                        deact_ts = read_deactivated_ts()
+                        if (now - deact_ts) > 5.0 and (now - last_trigger_ts) > 5.0:
+                            nonzero_accum += len(chunk)
+                            if nonzero_accum >= 35280:  # ~0.2s 有效音频
+                                if send_cmd_nonblock("spotify-playing"):
+                                    log("检测到非静音 PCM 输出，已发送 spotify-playing 自动切回 Spotify")
+                                last_trigger_ts = now
+                                nonzero_accum = 0
+                    else:
+                        nonzero_accum = 0
+
+            set_streaming_flag(False)
+            terminate_proc(proc)
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
+            except OSError:
+                pass
+            t_err.join(timeout=0.5)
+
+            with state_lock:
+                if current_proc is proc:
+                    current_proc = None
+                    disconnect_since = None
+
+            if not shutting_down:
+                time.sleep(1.0)
+    finally:
+        shutting_down = True
+        set_streaming_flag(False)
+        with state_lock:
+            proc = current_proc
+        terminate_proc(proc)
+        if audio_fd is not None:
+            try:
+                os.close(audio_fd)
+            except OSError:
+                pass
+
+
+if __name__ == "__main__":
+    main()

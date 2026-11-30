@@ -20,6 +20,12 @@ import base64
 import urllib.parse
 import urllib.request
 import urllib.error
+from contextlib import contextmanager
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -27,9 +33,20 @@ if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 CONFIG_PATH = os.environ.get("SPOTIFY_AUTH_FILE", "/var/lib/radiod/spotify_auth.json")
+RESUME_STATE_PATH = os.environ.get("SPOTIFY_RESUME_FILE", "/var/lib/radiod/spotify_resume.json")
+IDLE_FLAG_PATH = os.environ.get("RADIOD_IDLE_FLAG", "/run/radiod/idle.on")
+IDLE_LOCK_PATH = os.environ.get("SPOTIFY_IDLE_LOCK", "/run/radiod/spotify_idle.lock")
+TARGET_DEVICE_NAME = os.environ.get("SPOTIFY_DEVICE_NAME", "VPS Radio")
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:3000/api/spotify/callback"
 DEFAULT_SCOPES = "user-modify-playback-state user-read-playback-state"
 HTTP_TIMEOUT = 10
+
+
+class SpotifyAPIError(Exception):
+    def __init__(self, status, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
 
 
 def log_err(msg: str):
@@ -133,7 +150,7 @@ def get_access_token(force_refresh: bool = False) -> str:
     return access_token
 
 
-def call_spotify_api(method: str, path: str, params: dict = None, body: dict = None):
+def _spotify_request(method: str, path: str, params: dict = None, body: dict = None) -> dict:
     token = get_access_token()
     base_url = "https://api.spotify.com/v1"
     url = f"{base_url}{path}"
@@ -153,13 +170,16 @@ def call_spotify_api(method: str, path: str, params: dict = None, body: dict = N
 
     try:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
-            status = resp.status
+            status = getattr(resp, "status", 200)
             if status == 204:
                 return {}
-            resp_data = resp.read().decode("utf-8")
+            resp_data = resp.read().decode("utf-8", errors="replace")
             if not resp_data:
                 return {}
-            return json.loads(resp_data)
+            try:
+                return json.loads(resp_data)
+            except json.JSONDecodeError:
+                return {}
     except urllib.error.HTTPError as e:
         # 如果是 401 可能是 token 临时失效，强制刷新一次重试
         if e.code == 401:
@@ -168,10 +188,15 @@ def call_spotify_api(method: str, path: str, params: dict = None, body: dict = N
             retry_req = urllib.request.Request(url, data=payload, headers=headers, method=method)
             try:
                 with urllib.request.urlopen(retry_req, timeout=HTTP_TIMEOUT) as resp:
-                    if resp.status == 204:
+                    if getattr(resp, "status", 200) == 204:
                         return {}
-                    resp_data = resp.read().decode("utf-8")
-                    return json.loads(resp_data) if resp_data else {}
+                    resp_data = resp.read().decode("utf-8", errors="replace")
+                    if not resp_data:
+                        return {}
+                    try:
+                        return json.loads(resp_data)
+                    except json.JSONDecodeError:
+                        return {}
             except urllib.error.HTTPError as e2:
                 e = e2
 
@@ -181,19 +206,109 @@ def call_spotify_api(method: str, path: str, params: dict = None, body: dict = N
             msg = err_json.get("error", {}).get("message", err_body)
         except Exception:
             msg = err_body
+        raise SpotifyAPIError(e.code, msg)
+    except Exception as e:
+        raise SpotifyAPIError(None, str(e))
 
-        if e.code == 404:
-            log_err(f"Spotify 暂无活跃播放设备或当前无播放中的会话 ({msg})")
+
+def call_spotify_api(method: str, path: str, params: dict = None, body: dict = None):
+    try:
+        return _spotify_request(method, path, params=params, body=body)
+    except SpotifyAPIError as e:
+        if e.status == 404:
+            log_err(f"Spotify 暂无活跃播放设备或当前无播放中的会话 ({e.message})")
             sys.exit(22)
-        elif e.code == 403:
-            log_err(f"操作受限 (需 Spotify Premium 账号或缺少对应权限: {msg})")
+        elif e.status == 403:
+            log_err(f"操作受限 (需 Spotify Premium 账号或缺少对应权限: {e.message})")
+            sys.exit(23)
+        elif e.status is None:
+            log_err(f"网络通信失败: {e.message}")
             sys.exit(23)
         else:
-            log_err(f"Spotify API 请求失败 (HTTP {e.code}): {msg}")
+            log_err(f"Spotify API 请求失败 (HTTP {e.status}): {e.message}")
             sys.exit(23)
-    except Exception as e:
-        log_err(f"网络通信失败: {e}")
-        sys.exit(23)
+
+
+def load_resume_state() -> dict:
+    if not os.path.exists(RESUME_STATE_PATH):
+        return {}
+    try:
+        with open(RESUME_STATE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_resume_state(state: dict):
+    dir_name = os.path.dirname(RESUME_STATE_PATH)
+    if dir_name and not os.path.exists(dir_name):
+        os.makedirs(dir_name, exist_ok=True)
+    temp_path = f"{RESUME_STATE_PATH}.tmp.{os.getpid()}"
+    with open(temp_path, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(temp_path, RESUME_STATE_PATH)
+    try:
+        os.chmod(RESUME_STATE_PATH, 0o600)
+    except OSError:
+        pass
+
+
+@contextmanager
+def idle_lock():
+    if fcntl is None:
+        yield
+        return
+    lock_file = None
+    for path in (IDLE_LOCK_PATH, "/tmp/spotify_idle.lock"):
+        try:
+            lock_dir = os.path.dirname(path)
+            if lock_dir and not os.path.exists(lock_dir):
+                os.makedirs(lock_dir, exist_ok=True)
+            lock_file = open(path, "a+")
+            break
+        except OSError:
+            lock_file = None
+    if lock_file is None:
+        yield
+        return
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_file, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            lock_file.close()
+        except OSError:
+            pass
+
+
+def find_target_device(target_name: str = TARGET_DEVICE_NAME):
+    data = _spotify_request("GET", "/me/player/devices")
+    devices = (data or {}).get("devices") or []
+    for d in devices:
+        if d.get("name") == target_name:
+            return d
+    target_lower = target_name.strip().lower()
+    for d in devices:
+        if (d.get("name") or "").strip().lower() == target_lower:
+            return d
+    return None
+
+
+def _get_current_player() -> dict:
+    try:
+        data = _spotify_request("GET", "/me/player", params={"additional_types": "track,episode"})
+        return data if isinstance(data, dict) else {}
+    except SpotifyAPIError as e:
+        if e.status == 404:
+            return {}
+        raise
 
 
 def cmd_next():
@@ -208,20 +323,212 @@ def cmd_prev():
     sys.exit(0)
 
 
-def cmd_pause():
-    call_spotify_api("PUT", "/me/player/pause")
-    print("OK: Spotify 已暂停")
-    sys.exit(0)
+def cmd_pause(idle_mode: bool = False):
+    with idle_lock():
+        if idle_mode and not os.path.exists(IDLE_FLAG_PATH):
+            print("OK: 听众已恢复 (idle.on 不存在), 跳过待机暂停")
+            sys.exit(0)
+        try:
+            player = _get_current_player()
+        except SpotifyAPIError as e:
+            log_err(f"获取 Spotify 播放状态失败 (HTTP {e.status}): {e.message}")
+            sys.exit(23)
+
+        dev = player.get("device") or {}
+        dev_name = (dev.get("name") or "").strip()
+        if not player or dev_name.lower() != TARGET_DEVICE_NAME.lower():
+            print(f"OK: 当前活跃设备非 {TARGET_DEVICE_NAME} ({dev_name or '无'}), 跳过暂停")
+            sys.exit(0)
+
+        dev_id = dev.get("id") or ""
+        is_playing = bool(player.get("is_playing"))
+        item = player.get("item") or {}
+        ctx = player.get("context") or {}
+        track_uri = item.get("uri") or ""
+        track_name = item.get("name") or ""
+        ctx_uri = ctx.get("uri") or ""
+        pos_ms = int(player.get("progress_ms") or 0)
+
+        if is_playing:
+            snap = {
+                "device_id": dev_id,
+                "device_name": dev_name,
+                "context_uri": ctx_uri,
+                "track_uri": track_uri,
+                "track_name": track_name,
+                "position_ms": pos_ms,
+                "shuffle_state": player.get("shuffle_state"),
+                "repeat_state": player.get("repeat_state"),
+                "paused_by_idle": bool(idle_mode),
+                "paused_at": int(time.time()),
+            }
+            save_resume_state(snap)
+            try:
+                _spotify_request("PUT", "/me/player/pause", params={"device_id": dev_id} if dev_id else None)
+            except SpotifyAPIError as e:
+                msg_low = e.message.lower()
+                if e.status == 403 and ("restriction" in msg_low or "paused" in msg_low):
+                    pass
+                else:
+                    log_err(f"暂停 Spotify 播放失败 (HTTP {e.status}): {e.message}")
+                    sys.exit(22 if e.status == 404 else 23)
+            print(f"OK: Spotify 已暂停待机并保存断点 ({track_name or track_uri or 'unknown'} @ {pos_ms // 1000}s)")
+            sys.exit(0)
+        else:
+            prev = load_resume_state()
+            if prev.get("paused_by_idle") and prev.get("track_uri"):
+                pass
+            print(f"OK: {TARGET_DEVICE_NAME} 已处于暂停状态")
+            sys.exit(0)
 
 
-def cmd_play():
-    call_spotify_api("PUT", "/me/player/play")
-    print("OK: Spotify 已继续播放")
-    sys.exit(0)
+def cmd_play(idle_mode: bool = False, force_snapshot: bool = False):
+    with idle_lock():
+        if idle_mode and os.path.exists(IDLE_FLAG_PATH):
+            print("OK: 当前仍为 0 听众待机 (idle.on 存在), 跳过恢复")
+            sys.exit(0)
+
+        snap = load_resume_state()
+        if idle_mode:
+            if force_snapshot:
+                resumed_at = int(snap.get("resumed_at") or 0)
+                has_target = bool(snap.get("track_uri") or snap.get("context_uri"))
+                if not has_target or (not snap.get("paused_by_idle") and (time.time() - resumed_at) > 60):
+                    print("OK: 无近期可重建的待机断点, 跳过恢复")
+                    sys.exit(0)
+            elif not snap.get("paused_by_idle"):
+                print("OK: 无待机暂停断点, 跳过自动恢复")
+                sys.exit(0)
+
+        try:
+            player = _get_current_player()
+        except SpotifyAPIError as e:
+            log_err(f"获取 Spotify 播放状态失败 (HTTP {e.status}): {e.message}")
+            sys.exit(23)
+
+        cur_dev = player.get("device") or {}
+        cur_dev_name = (cur_dev.get("name") or "").strip()
+        cur_is_vps = cur_dev_name.lower() == TARGET_DEVICE_NAME.lower()
+        cur_playing = bool(player.get("is_playing"))
+
+        if cur_is_vps and cur_playing:
+            if snap.get("paused_by_idle"):
+                snap["paused_by_idle"] = False
+                snap["resumed_at"] = int(time.time())
+                save_resume_state(snap)
+            print(f"OK: {TARGET_DEVICE_NAME} 已在播放中")
+            sys.exit(0)
+
+        if cur_playing and not cur_is_vps:
+            if snap.get("paused_by_idle"):
+                snap["paused_by_idle"] = False
+                snap["resumed_at"] = int(time.time())
+                save_resume_state(snap)
+            print(f"OK: 跳过恢复，账号正在其他设备 ({cur_dev_name}) 播放")
+            sys.exit(0)
+
+        try:
+            dev = find_target_device(TARGET_DEVICE_NAME)
+        except SpotifyAPIError as e:
+            log_err(f"查询 Spotify Connect 设备失败 (HTTP {e.status}): {e.message}")
+            sys.exit(23)
+
+        if dev is None:
+            log_err(f"未在 Spotify Connect 设备列表找到 '{TARGET_DEVICE_NAME}' (librespot 可能离线)")
+            sys.exit(25)
+
+        vps_id = dev.get("id") or ""
+        vps_active = bool(dev.get("is_active"))
+
+        def _try_play(payload=None):
+            try:
+                _spotify_request(
+                    "PUT",
+                    "/me/player/play",
+                    params={"device_id": vps_id} if vps_id else None,
+                    body=payload,
+                )
+                return True, None
+            except SpotifyAPIError as err:
+                return False, err
+
+        last_err = None
+        if vps_active and not force_snapshot:
+            ok, err = _try_play(None)
+            if ok:
+                if snap:
+                    snap["paused_by_idle"] = False
+                    snap["resumed_at"] = int(time.time())
+                    save_resume_state(snap)
+                print("OK: Spotify 已恢复播放 (活跃会话)")
+                sys.exit(0)
+            last_err = err
+
+        ctx_uri = snap.get("context_uri") or ""
+        track_uri = snap.get("track_uri") or ""
+        pos_ms = int(snap.get("position_ms") or 0)
+        usable_ctx = bool(ctx_uri) and not ctx_uri.endswith(":collection")
+
+        candidates = []
+        if usable_ctx and track_uri:
+            p1 = {"context_uri": ctx_uri, "offset": {"uri": track_uri}}
+            if pos_ms > 0:
+                p1["position_ms"] = pos_ms
+            candidates.append((p1, True))
+        if track_uri:
+            p3 = {"uris": [track_uri]}
+            if pos_ms > 0:
+                p3["position_ms"] = pos_ms
+            candidates.append((p3, False))
+        if usable_ctx:
+            candidates.append(({"context_uri": ctx_uri}, True))
+        candidates.append((None, False))
+
+        for payload, used_context in candidates:
+            ok, err = _try_play(payload)
+            if ok:
+                if used_context and snap.get("shuffle_state") is not None:
+                    try:
+                        _spotify_request(
+                            "PUT",
+                            "/me/player/shuffle",
+                            params={
+                                "state": "true" if snap["shuffle_state"] else "false",
+                                **({"device_id": vps_id} if vps_id else {}),
+                            },
+                        )
+                    except SpotifyAPIError:
+                        pass
+                if snap:
+                    snap["paused_by_idle"] = False
+                    snap["resumed_at"] = int(time.time())
+                    save_resume_state(snap)
+                print(f"OK: Spotify 已恢复播放 (断点重建: {snap.get('track_name') or track_uri or ctx_uri or vps_id})")
+                sys.exit(0)
+            last_err = err
+            if err.status in (400, 403, 404):
+                continue
+            break
+
+        if vps_id:
+            try:
+                _spotify_request("PUT", "/me/player", body={"device_ids": [vps_id], "play": True})
+                if snap:
+                    snap["paused_by_idle"] = False
+                    snap["resumed_at"] = int(time.time())
+                    save_resume_state(snap)
+                print("OK: Spotify 已通过设备转移恢复播放")
+                sys.exit(0)
+            except SpotifyAPIError as err:
+                last_err = err
+
+        err_desc = f"HTTP {last_err.status}: {last_err.message}" if last_err else "未知错误"
+        log_err(f"恢复 Spotify 播放失败: {err_desc}")
+        sys.exit(22 if (last_err and last_err.status == 404) else 23)
 
 
 def cmd_forward(seconds: int = 30):
-    player_info = call_spotify_api("GET", "/me/player")
+    player_info = call_spotify_api("GET", "/me/player", params={"additional_types": "track,episode"})
     if not player_info or not player_info.get("is_playing"):
         log_err("当前 Spotify 未处于播放状态")
         sys.exit(22)
@@ -253,7 +560,7 @@ def cmd_status():
         sys.exit(0)
 
     try:
-        player_info = call_spotify_api("GET", "/me/player")
+        player_info = call_spotify_api("GET", "/me/player", params={"additional_types": "track,episode"})
         if player_info:
             dev = player_info.get("device", {})
             item = player_info.get("item", {})
@@ -265,7 +572,9 @@ def cmd_status():
                     "is_active": dev.get("is_active"),
                 }
             if item:
-                artists = ", ".join([a.get("name", "") for a in item.get("artists", [])])
+                artists = ", ".join([a.get("name", "") for a in (item.get("artists") or [])])
+                if not artists and isinstance(item.get("show"), dict):
+                    artists = item["show"].get("name", "")
                 res["track"] = {
                     "id": item.get("id"),
                     "name": item.get("name"),
@@ -276,6 +585,25 @@ def cmd_status():
         pass
 
     print(json.dumps(res, ensure_ascii=False))
+    sys.exit(0)
+
+
+def cmd_check_device():
+    cfg = load_config()
+    if not (cfg.get("client_id") and cfg.get("refresh_token")):
+        sys.exit(24)
+    try:
+        dev = find_target_device(TARGET_DEVICE_NAME)
+    except SpotifyAPIError as e:
+        log_err(f"查询 Spotify Connect 设备失败 (HTTP {e.status}): {e.message}")
+        sys.exit(23)
+    if dev is None:
+        sys.exit(25)
+    print(json.dumps({
+        "id": dev.get("id"),
+        "name": dev.get("name"),
+        "is_active": bool(dev.get("is_active")),
+    }, ensure_ascii=False))
     sys.exit(0)
 
 
@@ -374,6 +702,9 @@ def print_usage():
   forward | ffwd [秒数]     快进指定秒数 (默认 30 秒, PUT /v1/me/player/seek)
   pause                     暂停播放 (PUT /v1/me/player/pause)
   play                      恢复播放 (PUT /v1/me/player/play)
+  idle-pause                无听众待机暂停并记录断点快照
+  idle-resume               从待机断点恢复播放 (支持 SESSION_DELETED 重建)
+  check-device              探测目标 Spotify Connect 设备是否在线 (0=在线, 25=离线)
   status                    输出当前凭据与播放状态 JSON
 
 授权配置命令:
@@ -400,9 +731,16 @@ def main():
         sec = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 30
         cmd_forward(sec)
     elif cmd == "pause":
-        cmd_pause()
+        cmd_pause(idle_mode=False)
     elif cmd == "play":
-        cmd_play()
+        cmd_play(idle_mode=False)
+    elif cmd == "idle-pause":
+        cmd_pause(idle_mode=True)
+    elif cmd == "idle-resume":
+        force_snap = "--force-snapshot" in sys.argv[2:]
+        cmd_play(idle_mode=True, force_snapshot=force_snap)
+    elif cmd == "check-device":
+        cmd_check_device()
     elif cmd == "status":
         cmd_status()
     elif cmd == "auth-url":

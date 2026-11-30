@@ -7,6 +7,8 @@
   GET  /                  → 管理面板页 (admin-panel.html, 与本文件同目录部署)
   GET  /api/status        → 放播状态 (source.state 解析) + 服务活性 + 网易登录布尔
   GET  /api/library       → 媒体库文件列表
+  POST /api/library/upload→ 流式上传本地音频文件至媒体库 (支持 raw binary 与 multipart/form-data)
+  POST /api/library/delete→ 删除媒体库内指定音频文件
   GET  /api/netease-status→ 网易云登录态原文
   GET  /api/netease-login-qr      → qrencode PNG 二维码 (X-QR-Key 头带 unikey)
   GET  /api/netease-login-check?key= → 单次扫码状态轮询 {code}
@@ -14,13 +16,16 @@
   POST /api/netease-search→ {q} 代理 netease-helper search
 """
 import json
+import os
 import re
 import shlex
+import shutil
 import subprocess
 import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -29,6 +34,17 @@ CMD_FIFO = Path("/run/radiod/cmd.fifo")
 STATE_FILE = Path("/run/radiod/source.state")
 CMD_RESULT_FILE = Path("/run/radiod/cmd.result")
 SEEK_OFFSET_FILE = Path("/run/radiod/seek_offset")
+FFMPEG_PROGRESS_FILE = Path("/run/radiod/ffmpeg.progress")
+FFMPEG_DURATION_FILE = Path("/run/radiod/ffmpeg.duration")
+FFMPEG_RELAY_OFFSET_FILE = Path("/run/radiod/ffmpeg.relay_offset")
+SPOTIFY_POS_FILE = Path("/run/radiod/spotify_pos.json")
+SPOTIFY_RESUME_FILE = Path("/var/lib/radiod/spotify_resume.json")
+XYZ_META_CACHE_FILE = Path("/run/radiod/xiaoyuzhou_meta_cache.json")
+YT_CACHE_DIR = Path("/run/radiod/yt_cache")
+FIFO_BUF_SEC = (512 * 1024) / 176400.0  # 512KB s16le 44.1kHz stereo (~2.972s)
+IDLE_FLAG = Path("/run/radiod/idle.on")
+LISTENERS_FILE = Path("/run/radiod/listeners")
+LISTENERS_JSON = Path("/run/radiod/listeners.json")
 NETEASE_CACHE = Path("/run/radiod/netease_search.cache")
 NETEASE_PODCAST_CACHE = Path("/run/radiod/netease_podcast_search.cache")
 SC_CACHE = Path("/run/radiod/soundcloud_search.cache")
@@ -41,6 +57,12 @@ BC_HELPER = Path("/usr/local/bin/bandcamp-helper")
 XYZ_CACHE = Path("/run/radiod/xiaoyuzhou_search.cache")
 XYZ_HELPER = Path("/usr/local/bin/xiaoyuzhou-helper")
 MEDIA_DIR = Path("/var/lib/radiod/media")
+ALLOWED_AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma"}
+MAX_UPLOAD_BYTES = 500 * 1024 * 1024       # 单文件上限 500 MB
+MIN_FREE_DISK_BYTES = 512 * 1024 * 1024    # 预留至少 512 MB 磁盘余量
+UPLOAD_CHUNK_SIZE = 64 * 1024              # 64 KB 流式块大小
+FFPROBE_BIN = shutil.which("ffprobe") or "/usr/bin/ffprobe"
+_upload_alloc_lock = threading.Lock()
 NETEASE_COOKIE = Path("/var/lib/radiod/netease_cookie")
 HELPER = "/usr/local/bin/netease-helper"
 SC_HELPER = "/usr/local/bin/soundcloud-helper"
@@ -55,6 +77,9 @@ PANEL_HTML = Path(__file__).with_name("admin-panel.html")
 LISTENER_TTL = 60          # 秒; 客户端轮询间隔 12s, 5 次未到即视为断线
 _listeners: dict[str, tuple[float, str]] = {}   # {key: (last_seen_ts, ip)}
 _listeners_lock = threading.Lock()
+_idle_sync_lock = threading.Lock()
+_last_written_count: int | None = None
+_last_idle_cmd: str | None = None
 
 # ---- 公开频道预设 ----
 # 播放页预设键可切: 白名单命令 (不含任意路径/id, 防滥用); 全局冷却防听众互抢
@@ -72,6 +97,8 @@ _np_cmd_lock = threading.Lock()
 
 # ---- 曲目封面缓存 ("<src>:<id>" → url | None已查过) ----
 _cover_cache: dict = {}
+_local_dur_cache: dict[str, tuple[int, float | None]] = {}
+_net_dur_cache: dict[str, float] = {}
 NCM_DETAIL = "https://music.163.com/api/song/detail/"
 # 与 netease-helper 同款伪装头 (海外 VPS 走明文 api 必需)
 NCM_HEADERS = {
@@ -234,6 +261,9 @@ def netease_cover(song_id: str) -> str | None:
     def f():
         j = _get_json(f"{NCM_DETAIL}?id={song_id}&ids=[{song_id}]", NCM_HEADERS)
         s = (j.get("songs") or [{}])[0]
+        dt_ms = s.get("dt") or s.get("duration")
+        if isinstance(dt_ms, (int, float)) and dt_ms > 0:
+            _net_dur_cache[f"netease:{song_id}"] = round(float(dt_ms) / 1000.0, 1)
         al = s.get("al") or s.get("album") or {}
         return al.get("picUrl")
     return _cover(f"ne:{song_id}", f)
@@ -244,6 +274,9 @@ def soundcloud_cover(track_id: str) -> str | None:
         return None
     def f():
         j = _get_json(f"https://api-v2.soundcloud.com/tracks/{track_id}?client_id={get_soundcloud_cid()}")
+        dur_ms = j.get("duration")
+        if isinstance(dur_ms, (int, float)) and dur_ms > 0:
+            _net_dur_cache[f"soundcloud:{track_id}"] = round(float(dur_ms) / 1000.0, 1)
         art = j.get("artwork_url") or (j.get("user") or {}).get("avatar_url")
         return art.replace("-large", "-t500x500") if art else None
     return _cover(f"sc:{track_id}", f)
@@ -386,8 +419,8 @@ def resolve_netease_input(raw: str) -> tuple[str, str]:
 
 def resolve_soundcloud_input(raw: str) -> tuple[str, str]:
     """解析 SoundCloud 输入：支持纯数字 ID、直接完整链接、移动端 m. 链接、短链 (on.soundcloud.com)、
-    以及从分享嵌入代码 (iframe/api.soundcloud.com/playlists/xxx 或 tracks/xxx) 中提取 ID。
-    返回 (numeric_id, inferred_kind)，inferred_kind 可为 'playlist'/'track'/''。
+    用户主页或 /likes 链接、以及从分享嵌入代码 (iframe/api.soundcloud.com/playlists/xxx 或 tracks/xxx) 中提取 ID。
+    返回 (resolved_target, inferred_kind)，inferred_kind 可为 'playlist'/'track'/'likes'/''。
     """
     text = raw.strip()
     if re.fullmatch(r"\d+", text):
@@ -418,7 +451,7 @@ def resolve_soundcloud_input(raw: str) -> tuple[str, str]:
         except Exception as e:
             raise ValueError(f"解析 SoundCloud 短链失败: {e}")
 
-    url = url.replace("m.soundcloud.com", "soundcloud.com")
+    url = url.replace("m.soundcloud.com", "soundcloud.com").replace("www.soundcloud.com", "soundcloud.com")
 
     m_pl = re.search(r"(?:playlists[:/]|playlists%2F)(\d+)", url)
     if m_pl:
@@ -426,6 +459,11 @@ def resolve_soundcloud_input(raw: str) -> tuple[str, str]:
     m_tr = re.search(r"(?:tracks[:/]|tracks%2F)(\d+)", url)
     if m_tr:
         return m_tr.group(1), "track"
+
+    # 若是明确的用户主页或 /likes 链接 (如 https://soundcloud.com/gabrielananda/likes)
+    m_likes = re.match(r"^https?://soundcloud\.com/([A-Za-z0-9_-]+)(?:/(?:likes|tracks|popular-tracks|sets|albums|reposts))?/?(?:\?.*)?$", url)
+    if m_likes and m_likes.group(1).lower() not in ("discover", "stream", "search", "you", "pages", "charts", "messages", "notifications", "settings"):
+        return m_likes.group(1), "likes"
 
     # 优先调用 SoundCloud API /resolve 端点
     cid = get_soundcloud_cid()
@@ -438,6 +476,8 @@ def resolve_soundcloud_input(raw: str) -> tuple[str, str]:
             data = json.loads(resp.read().decode())
             pid = data.get("id")
             kind = data.get("kind", "")
+            if kind == "user" and data.get("permalink"):
+                return str(data["permalink"]), "likes"
             if pid:
                 return str(pid), kind
     except Exception as e:
@@ -464,8 +504,8 @@ def resolve_soundcloud_id(raw: str) -> str:
 
 
 def resolve_soundcloud_user(raw: str) -> str:
-    """提取 SoundCloud 用户名：支持直接用户名或完整主页链接。"""
-    text = raw.strip()
+    """提取 SoundCloud 用户名：支持直接用户名或完整主页/likes链接。"""
+    text = raw.strip().lstrip("@")
     if re.fullmatch(r"[A-Za-z0-9_-]+", text):
         return text
     m = re.search(r"soundcloud\.com/([A-Za-z0-9_-]+)/?", text)
@@ -677,31 +717,41 @@ def execute_forward(seconds: int = 30) -> tuple[bool, str]:
         except Exception as e:
             return False, f"Spotify 快进失败: {e}"
 
-    # 非 Spotify 音源: 计算 seek 目标并写入 cmd.fifo
+    # 非 Spotify 音源: 优先使用真实解码进度计算 seek 目标并写入 cmd.fifo
     now = time.time()
     cur_speed = get_speed()
-    offset_data = {}
-    if SEEK_OFFSET_FILE.exists():
-        try:
-            offset_data = json.loads(SEEK_OFFSET_FILE.read_text())
-        except Exception:
-            offset_data = {}
-
-    is_same_track = (
-        offset_data.get("track") == src_file
-        and bool(src_file)
-        and track_ts <= offset_data.get("base_ts", 0) + 10
-    )
-
-    if is_same_track:
-        base_sec = float(offset_data.get("base_sec", 0))
-        base_ts = float(offset_data.get("base_ts", now))
-        old_speed = float(offset_data.get("speed") or cur_speed or 1.0)
-        elapsed = max(0.0, now - base_ts) * old_speed
-        cur_pos = int(base_sec + elapsed)
+    prog = st.get("progress") or {}
+    if prog.get("pos_sec") is not None:
+        cur_pos = int(prog["pos_sec"])
     else:
-        elapsed = max(0.0, now - track_ts) * cur_speed if track_ts > 0 else 0.0
-        cur_pos = int(elapsed)
+        offset_data = {}
+        if SEEK_OFFSET_FILE.exists():
+            try:
+                offset_data = json.loads(SEEK_OFFSET_FILE.read_text())
+            except Exception:
+                offset_data = {}
+
+        is_same_track = (
+            offset_data.get("track") == src_file
+            and bool(src_file)
+            and (
+                offset_data.get("state_ts") == track_ts
+                or track_ts <= offset_data.get("base_ts", 0) + 10
+            )
+        )
+
+        if is_same_track:
+            base_sec = float(offset_data.get("base_sec", 0))
+            base_ts = float(offset_data.get("base_ts", now))
+            if offset_data.get("paused") or IDLE_FLAG.exists():
+                elapsed = 0.0
+            else:
+                old_speed = float(offset_data.get("speed") or cur_speed or 1.0)
+                elapsed = max(0.0, now - base_ts) * old_speed
+            cur_pos = int(base_sec + elapsed)
+        else:
+            elapsed = 0.0 if IDLE_FLAG.exists() else (max(0.0, now - track_ts) * cur_speed if track_ts > 0 else 0.0)
+            cur_pos = int(elapsed)
 
     target_pos = max(0, cur_pos + seconds)
     h = target_pos // 3600
@@ -709,12 +759,20 @@ def execute_forward(seconds: int = 30) -> tuple[bool, str]:
     s = target_pos % 60
     target_hms = f"{h:02d}:{m:02d}:{s:02d}"
 
+    for pf in (FFMPEG_PROGRESS_FILE, FFMPEG_RELAY_OFFSET_FILE):
+        try:
+            pf.unlink(missing_ok=True)
+        except OSError:
+            pass
+
     try:
         SEEK_OFFSET_FILE.write_text(json.dumps({
             "track": src_file,
             "base_sec": target_pos,
             "base_ts": int(now),
             "speed": cur_speed,
+            "paused": IDLE_FLAG.exists(),
+            "state_ts": track_ts,
         }))
         try:
             SEEK_OFFSET_FILE.chmod(0o666)
@@ -741,9 +799,8 @@ def execute_speed(new_speed: float) -> tuple[bool, str]:
         return False, "播放倍速需在 0.5 ~ 3.0 之间"
 
     old_speed = get_speed()
-    set_speed_files(new_speed)
-
     st = radio_status()
+    set_speed_files(new_speed)
     src = st.get("source") or {}
     src_name = src.get("name") or "none"
     src_file = src.get("file") or ""
@@ -753,33 +810,49 @@ def execute_speed(new_speed: float) -> tuple[bool, str]:
         return True, f"播放倍速已存为 {new_speed}x (对非 Spotify 音源生效)"
 
     now = time.time()
-    offset_data = {}
-    if SEEK_OFFSET_FILE.exists():
-        try:
-            offset_data = json.loads(SEEK_OFFSET_FILE.read_text())
-        except Exception:
-            offset_data = {}
-
-    is_same_track = (
-        offset_data.get("track") == src_file
-        and bool(src_file)
-        and track_ts <= offset_data.get("base_ts", 0) + 10
-    )
-
-    if is_same_track:
-        base_sec = float(offset_data.get("base_sec", 0))
-        base_ts = float(offset_data.get("base_ts", now))
-        eff_old_speed = float(offset_data.get("speed") or old_speed or 1.0)
-        elapsed = max(0.0, now - base_ts) * eff_old_speed
-        cur_pos = max(0, int(base_sec + elapsed))
+    prog = st.get("progress") or {}
+    if prog.get("pos_sec") is not None:
+        cur_pos = max(0, int(prog["pos_sec"]))
     else:
-        elapsed = max(0.0, now - track_ts) * old_speed if track_ts > 0 else 0.0
-        cur_pos = max(0, int(elapsed))
+        offset_data = {}
+        if SEEK_OFFSET_FILE.exists():
+            try:
+                offset_data = json.loads(SEEK_OFFSET_FILE.read_text())
+            except Exception:
+                offset_data = {}
+
+        is_same_track = (
+            offset_data.get("track") == src_file
+            and bool(src_file)
+            and (
+                offset_data.get("state_ts") == track_ts
+                or track_ts <= offset_data.get("base_ts", 0) + 10
+            )
+        )
+
+        if is_same_track:
+            base_sec = float(offset_data.get("base_sec", 0))
+            base_ts = float(offset_data.get("base_ts", now))
+            if offset_data.get("paused") or IDLE_FLAG.exists():
+                elapsed = 0.0
+            else:
+                eff_old_speed = float(offset_data.get("speed") or old_speed or 1.0)
+                elapsed = max(0.0, now - base_ts) * eff_old_speed
+            cur_pos = max(0, int(base_sec + elapsed))
+        else:
+            elapsed = 0.0 if IDLE_FLAG.exists() else (max(0.0, now - track_ts) * old_speed if track_ts > 0 else 0.0)
+            cur_pos = max(0, int(elapsed))
 
     h = cur_pos // 3600
     m = (cur_pos % 3600) // 60
     s = cur_pos % 60
     target_hms = f"{h:02d}:{m:02d}:{s:02d}"
+
+    for pf in (FFMPEG_PROGRESS_FILE, FFMPEG_RELAY_OFFSET_FILE):
+        try:
+            pf.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     try:
         SEEK_OFFSET_FILE.write_text(json.dumps({
@@ -787,6 +860,8 @@ def execute_speed(new_speed: float) -> tuple[bool, str]:
             "base_sec": cur_pos,
             "base_ts": int(now),
             "speed": new_speed,
+            "paused": IDLE_FLAG.exists(),
+            "state_ts": track_ts,
         }))
         try:
             SEEK_OFFSET_FILE.chmod(0o666)
@@ -804,6 +879,295 @@ def execute_speed(new_speed: float) -> tuple[bool, str]:
         return False, f"fifo write failed: {e}"
 
     return True, f"播放倍速已调整为 {new_speed}x (从 {target_hms} 续播)"
+
+
+class UploadTooLargeError(Exception):
+    pass
+
+
+class UploadBadRequestError(Exception):
+    pass
+
+
+def sanitize_upload_filename(raw_name: str) -> str:
+    """清洗上传文件名: 剥离路径成分, 清除控制字符与管道符, 校验音频扩展名, 限长防文件系统越界。"""
+    if not isinstance(raw_name, str):
+        raise ValueError("缺少文件名")
+    name = re.split(r"[/\\]", raw_name.strip())[-1]
+    name = re.sub(r"[\x00-\x1f\x7f]", "", name)
+    name = name.replace("|", "／")
+    name = name.lstrip(".").strip()
+    if not name or name in (".", ".."):
+        raise ValueError("文件名无效")
+    stem, ext = os.path.splitext(name)
+    ext_low = ext.lower()
+    if ext_low not in ALLOWED_AUDIO_EXTS:
+        exts = " / ".join(sorted(e.lstrip(".") for e in ALLOWED_AUDIO_EXTS))
+        raise ValueError(f"不支持的音频格式 ({ext_low or '无扩展名'})，支持: {exts}")
+    stem = stem.strip().rstrip(".")
+    if not stem:
+        raise ValueError("文件名主体为空")
+    max_stem_bytes = 220 - len(ext_low.encode("utf-8"))
+    encoded = stem.encode("utf-8")
+    if len(encoded) > max_stem_bytes:
+        stem = encoded[:max_stem_bytes].decode("utf-8", errors="ignore").strip()
+        if not stem:
+            stem = "audio"
+    return stem + ext_low
+
+
+def allocate_media_path(clean_name: str, media_dir: Path | None = None) -> tuple[Path, bool]:
+    """在媒体库内分配不冲突的目标路径。返回 (target_path, was_renamed)。"""
+    root = (media_dir or MEDIA_DIR).resolve()
+    stem, ext = os.path.splitext(clean_name)
+    cand = root / clean_name
+    if cand.parent.resolve() != root:
+        raise ValueError("非法目标路径")
+    if not cand.exists():
+        return cand, False
+    for i in range(1, 10000):
+        alt = root / f"{stem} ({i}){ext}"
+        if not alt.exists():
+            return alt, True
+    raise ValueError("同名文件过多，请重命名后再上传")
+
+
+def commit_uploaded_file(tmp_path: Path, clean_name: str, media_dir: Path | None = None) -> tuple[Path, bool]:
+    """将暂存文件以 0644 权限原子提交至媒体库，遇同名文件自动追加 (1)/(2) 避免覆盖。"""
+    try:
+        os.chmod(tmp_path, 0o644)
+    except OSError:
+        pass
+    root = (media_dir or MEDIA_DIR).resolve()
+    with _upload_alloc_lock:
+        for _ in range(100):
+            target, renamed = allocate_media_path(clean_name, root)
+            try:
+                os.link(tmp_path, target)
+            except FileExistsError:
+                continue
+            except OSError:
+                # 回退: 不支持硬链接的文件系统
+                os.replace(tmp_path, target)
+                return target, renamed
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return target, renamed
+    raise OSError("无法分配唯一目标文件名")
+
+
+def probe_audio_file(path: Path) -> dict:
+    """使用 ffprobe 校验文件确为有效可解码音频，返回 {'codec': ..., 'duration': float|None}。"""
+    ffprobe = FFPROBE_BIN
+    if not ffprobe or not Path(ffprobe).exists():
+        return {"codec": "unknown", "duration": None}
+    try:
+        r = subprocess.run(
+            [
+                ffprobe, "-v", "error",
+                "-select_streams", "a:0",
+                "-show_entries", "stream=codec_type,codec_name",
+                "-show_entries", "format=duration",
+                "-of", "json",
+                str(path),
+            ],
+            capture_output=True, text=True, timeout=20,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError("音频检测超时，文件可能已损坏")
+    except OSError as e:
+        raise ValueError(f"无法调用 ffprobe 检测音频: {e}")
+    if r.returncode != 0:
+        raise ValueError("文件不是有效的音频文件或已损坏")
+    try:
+        info = json.loads(r.stdout or "{}")
+    except ValueError:
+        raise ValueError("音频元数据解析失败")
+    streams = info.get("streams") or []
+    audio_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+    if not audio_stream:
+        raise ValueError("文件中未检测到有效音频流")
+    dur = None
+    raw_dur = (info.get("format") or {}).get("duration")
+    try:
+        if raw_dur is not None:
+            d = float(raw_dur)
+            if 0 <= d < 1e7:
+                dur = round(d, 2)
+    except (ValueError, TypeError):
+        pass
+    return {"codec": audio_stream.get("codec_name") or "audio", "duration": dur}
+
+
+def _iter_body_chunks(rfile, headers, max_bytes: int, chunk_size: int = UPLOAD_CHUNK_SIZE):
+    """按块流式读取 HTTP 请求体, 同时支持 Content-Length 与 Transfer-Encoding: chunked。"""
+    te = (headers.get("Transfer-Encoding") or "").lower()
+    total = 0
+    if "chunked" in te:
+        while True:
+            line = rfile.readline(65536)
+            if not line:
+                raise UploadBadRequestError("上传连接意外中断 (chunked EOF)")
+            semi = line.find(b";")
+            size_str = (line[:semi] if semi >= 0 else line).strip()
+            try:
+                csize = int(size_str, 16)
+            except ValueError:
+                raise UploadBadRequestError("无效的 chunked 长度头")
+            if csize < 0:
+                raise UploadBadRequestError("无效的 chunked 长度")
+            if csize == 0:
+                while True:
+                    trailer = rfile.readline(65536)
+                    if not trailer or trailer in (b"\r\n", b"\n"):
+                        break
+                break
+            if total + csize > max_bytes:
+                raise UploadTooLargeError(f"文件超过大小上限 ({max_bytes // (1024 * 1024)} MB)")
+            rem = csize
+            while rem > 0:
+                buf = rfile.read(min(rem, chunk_size))
+                if not buf:
+                    raise UploadBadRequestError("上传连接意外中断")
+                total += len(buf)
+                rem -= len(buf)
+                yield buf
+            crlf = rfile.read(2)
+            if crlf != b"\r\n":
+                raise UploadBadRequestError("无效的 chunked 结束符")
+    else:
+        cl_raw = headers.get("Content-Length")
+        if cl_raw is None:
+            raise UploadBadRequestError("缺少 Content-Length 头")
+        try:
+            cl = int(cl_raw)
+        except ValueError:
+            raise UploadBadRequestError("无效的 Content-Length")
+        if cl <= 0:
+            raise UploadBadRequestError("上传文件为空")
+        if cl > max_bytes:
+            raise UploadTooLargeError(f"文件超过大小上限 ({max_bytes // (1024 * 1024)} MB)")
+        rem = cl
+        while rem > 0:
+            buf = rfile.read(min(rem, chunk_size))
+            if not buf:
+                raise UploadBadRequestError("上传连接意外中断")
+            total += len(buf)
+            rem -= len(buf)
+            yield buf
+
+
+def _parse_disposition_filename(header_block: str) -> str | None:
+    """从 multipart 分段头提取 filename (优先 RFC 5987 filename*=UTF-8''...)。"""
+    disp = ""
+    for line in header_block.split("\r\n"):
+        if line.lower().startswith("content-disposition:"):
+            disp = line.split(":", 1)[1].strip()
+            break
+    if not disp:
+        return None
+    m_ext = re.search(r"filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\s]+)", disp)
+    if m_ext:
+        return urllib.parse.unquote(m_ext.group(1))
+    m_plain = re.search(r'filename\s*=\s*"((?:\\.|[^"\\])*)"', disp)
+    if m_plain:
+        return m_plain.group(1).replace('\\"', '"').replace("\\\\", "\\")
+    m_bare = re.search(r"filename\s*=\s*([^;\s]+)", disp)
+    if m_bare:
+        return m_bare.group(1)
+    return None
+
+
+def _stream_multipart_file(chunks_iter, boundary: str, tmp_fp, max_file_bytes: int) -> tuple[str, int]:
+    """流式解析 multipart/form-data 中的首个文件字段并写入 tmp_fp, 保持恒定低内存。
+    返回 (sanitized_filename, written_bytes)。"""
+    delim = b"--" + boundary.encode("latin-1")
+    end_marker = b"\r\n" + delim
+    buf = b""
+
+    def fill_until(needle: bytes, max_buf: int) -> int:
+        nonlocal buf
+        while True:
+            idx = buf.find(needle)
+            if idx >= 0:
+                return idx
+            if len(buf) > max_buf:
+                raise UploadBadRequestError("multipart 头过长或格式错误")
+            try:
+                nxt = next(chunks_iter)
+            except StopIteration:
+                return -1
+            buf += nxt
+
+    # 跳过前导并定位首个 boundary
+    idx = fill_until(delim, 128 * 1024)
+    if idx < 0:
+        raise UploadBadRequestError("multipart 格式无效 (未找到 boundary)")
+    buf = buf[idx + len(delim):]
+
+    while True:
+        while len(buf) < 2:
+            try:
+                buf += next(chunks_iter)
+            except StopIteration:
+                raise UploadBadRequestError("multipart 格式不完整")
+        if buf.startswith(b"--"):
+            raise UploadBadRequestError("表单中未包含上传文件")
+        if buf.startswith(b"\r\n"):
+            buf = buf[2:]
+        else:
+            raise UploadBadRequestError("multipart boundary 边界错误")
+
+        hdr_end = fill_until(b"\r\n\r\n", 64 * 1024)
+        if hdr_end < 0:
+            raise UploadBadRequestError("multipart 分段头不完整")
+        header_block = buf[:hdr_end].decode("utf-8", errors="replace")
+        buf = buf[hdr_end + 4:]
+        raw_filename = _parse_disposition_filename(header_block)
+
+        keep = len(end_marker)
+        if raw_filename is None:
+            # 跳过非文件表单字段
+            while True:
+                pos = buf.find(end_marker)
+                if pos >= 0:
+                    buf = buf[pos + len(end_marker):]
+                    break
+                if len(buf) > keep:
+                    buf = buf[-keep:]
+                try:
+                    buf += next(chunks_iter)
+                except StopIteration:
+                    raise UploadBadRequestError("multipart 非文件分段未正常结束")
+            continue
+
+        clean_name = sanitize_upload_filename(raw_filename)
+        written = 0
+        while True:
+            pos = buf.find(end_marker)
+            if pos >= 0:
+                if pos > 0:
+                    written += pos
+                    if written > max_file_bytes:
+                        raise UploadTooLargeError(f"文件超过大小上限 ({max_file_bytes // (1024 * 1024)} MB)")
+                    tmp_fp.write(buf[:pos])
+                # 消费剩余尾字节以保持 HTTP/1.1 keep-alive 同步
+                for _ in chunks_iter:
+                    pass
+                return clean_name, written
+            if len(buf) > keep:
+                flush_len = len(buf) - keep
+                written += flush_len
+                if written > max_file_bytes:
+                    raise UploadTooLargeError(f"文件超过大小上限 ({max_file_bytes // (1024 * 1024)} MB)")
+                tmp_fp.write(buf[:flush_len])
+                buf = buf[flush_len:]
+            try:
+                buf += next(chunks_iter)
+            except StopIteration:
+                raise UploadBadRequestError("multipart 文件体未正常结束")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -841,20 +1205,50 @@ class Handler(BaseHTTPRequestHandler):
         token = read_token()
         return bool(token) and auth == f"Bearer {token}"
 
+    def handle_listener_leave(self):
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        cid = (qs.get("cid") or [None])[0]
+        client_ip = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
+        now = time.time()
+        # 预留 4 秒宽限窗口: 页面 F5 刷新或多标签存活广播会在 <1s 内重新心跳续期,
+        # 真正关闭最后标签页则在 4 秒后到期并由后台线程触发 idle-pause 停止播放
+        grace_ts = now - LISTENER_TTL + 4.0
+        with _listeners_lock:
+            key = f"cid_{cid}" if cid else f"ip_{client_ip}"
+            if key in _listeners:
+                old_ts, old_ip = _listeners[key]
+                _listeners[key] = (min(old_ts, grace_ts), old_ip)
+                _save_listeners_unlocked()
+        self._json(200, {"ok": True})
+
     # ---- GET ----
     def do_GET(self):
+        if self.path == "/np/leave" or self.path.startswith("/np/leave?"):
+            return self.handle_listener_leave()
         # /np: 公开只读 now-playing (播放页音源/曲目显示用, 无敏感信息, 免 Bearer)
         # 输出与 /api/status 的 source 段一致但剥离其余 (服务活性/登录态不出公网)
         # ?cid=<uuid> 由客户端带来, 用于统计在线人数 (每 12s 轮询一次, TTL=60s)
         # 兼容旧客户端: 未刷新/未带 cid 时，以真实 IP (X-Forwarded-For) 自动兜底计入
         if self.path == "/np" or self.path.startswith("/np?"):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            if (qs.get("leave") or [None])[0] == "1":
+                return self.handle_listener_leave()
             cid = (qs.get("cid") or [None])[0]
+            listening = (qs.get("listening") or ["1"])[0]
             client_ip = (self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip()
             now = time.time()
             with _listeners_lock:
-                if cid:
+                if listening == "0":
+                    key = f"cid_{cid}" if cid else f"ip_{client_ip}"
+                    if key in _listeners:
+                        grace_ts = now - LISTENER_TTL + 4.0
+                        old_ts, old_ip = _listeners[key]
+                        if old_ts > grace_ts:
+                            _listeners[key] = (grace_ts, old_ip)
+                            _save_listeners_unlocked()
+                elif cid:
                     _listeners[f"cid_{cid}"] = (now, client_ip)
+                    _save_listeners_unlocked()
                 else:
                     # 旧版客户端（无 cid）：若该 IP 在 60s 内未关联过任何 cid，则按 IP 兜底计入
                     has_cid = any(
@@ -864,18 +1258,23 @@ class Handler(BaseHTTPRequestHandler):
                     )
                     if not has_cid:
                         _listeners[f"ip_{client_ip}"] = (now, client_ip)
-
-                # 清理超时条目
-                expired = [k for k, (ts, _) in _listeners.items() if now - ts > LISTENER_TTL]
-                for k in expired:
-                    del _listeners[k]
-                count = len(_listeners)
+                        _save_listeners_unlocked()
+            resumed, count = sync_listener_state()
+            if resumed:
+                for _ in range(8):
+                    if not IDLE_FLAG.exists():
+                        break
+                    time.sleep(0.02)
             st = radio_status()
             src = st.get("source")
             self._json(200, {
                 "source": src,
                 "listeners": count,
+                "paused": st.get("paused", False),
+                "paused_sec": st.get("paused_sec", 0),
+                "resumed": resumed,
                 "speed": st.get("speed", 1.0),
+                "progress": st.get("progress"),
                 "cover": np_cover(src) if src else None,
                 "preset": next((p for p, _, _ in PUBLIC_PRESETS if src and preset_active(p, src)), ""),
                 "presets": [{"id": p, "label": l} for p, l, _ in PUBLIC_PRESETS],
@@ -891,8 +1290,11 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 self._json(500, {"error": "panel html missing"})
         elif self.path == "/api/status":
+            _, count = sync_listener_state()
             st = radio_status()
             st["_now"] = int(time.time())
+            # 在线人数: 只读统计 (不计入管理员自身, 管理面板不走 /np)
+            st["listeners"] = count
             self._json(200, st)
         elif self.path == "/api/library":
             self._json(200, library())
@@ -909,33 +1311,44 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- POST ----
     def do_POST(self):
+        parsed_path = urllib.parse.urlparse(self.path).path
+        if parsed_path == "/np/leave":
+            return self.handle_listener_leave()
         # /np/preset, /np/skip 与 /np/forward: 公开点播控制 (白名单命令 + 全局冷却, 免 Bearer)
-        if self.path in ("/np/preset", "/np/skip", "/np/forward"):
+        if parsed_path in ("/np/preset", "/np/skip", "/np/forward"):
             return self.public_switch()
         if not self._authed():
-            self._json(401, {"error": "unauthorized"})
+            if self.headers.get("Content-Length") or self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+                self._json(401, {"error": "unauthorized"}, {"Connection": "close"})
+            else:
+                self._json(401, {"error": "unauthorized"})
             return
-        if self.path == "/api/command":
+        if parsed_path == "/api/command":
             self.api_command()
-        elif self.path == "/api/volume":
+        elif parsed_path == "/api/library/upload":
+            self.api_library_upload()
+        elif parsed_path == "/api/library/delete":
+            self.api_library_delete()
+        elif parsed_path == "/api/volume":
             self.api_volume()
-        elif self.path == "/api/speed":
+        elif parsed_path == "/api/speed":
             self.api_speed()
-        elif self.path == "/api/netease-search":
+        elif parsed_path == "/api/netease-search":
             self.api_netease_search()
-        elif self.path == "/api/netease-podcast-search":
+        elif parsed_path == "/api/netease-podcast-search":
             self.api_netease_podcast_search()
-        elif self.path == "/api/soundcloud-search":
+        elif parsed_path == "/api/soundcloud-search":
             self.api_soundcloud_search()
-        elif self.path == "/api/bilibili-search":
+        elif parsed_path == "/api/bilibili-search":
             self.api_bilibili_search()
-        elif self.path == "/api/youtube-search":
+        elif parsed_path == "/api/youtube-search":
             self.api_youtube_search()
-        elif self.path == "/api/bandcamp-search":
+        elif parsed_path == "/api/bandcamp-search":
             self.api_bandcamp_search()
-        elif self.path == "/api/xiaoyuzhou-search":
+        elif parsed_path == "/api/xiaoyuzhou-search":
             self.api_xiaoyuzhou_search()
-        elif self.path == "/api/spotify-auth":
+        elif parsed_path == "/api/spotify-auth":
             self.api_spotify_auth()
         else:
             self._json(404, {"error": "not found"})
@@ -1039,19 +1452,33 @@ class Handler(BaseHTTPRequestHandler):
             cmd = "netease-podcast"
             args = [pod_id, ord_choice]
 
-        elif cmd in ("soundcloud-playlist", "soundcloud-track") and args:
-            try:
-                resolved_id, inferred_kind = resolve_soundcloud_input(args[0])
-                args[0] = resolved_id
-                if inferred_kind in ("playlist", "track"):
-                    target_cmd = f"soundcloud-{inferred_kind}"
-                    if target_cmd in ALLOWED_COMMANDS:
-                        cmd = target_cmd
-            except ValueError as e:
-                return self._json(400, {"error": str(e)})
-
-        elif cmd == "soundcloud-likes" and args:
-            args[0] = resolve_soundcloud_user(args[0])
+        elif cmd in ("soundcloud-playlist", "soundcloud-track", "soundcloud-likes") and args:
+            raw_sc = args[0].strip()
+            if cmd == "soundcloud-likes" and re.fullmatch(r"@?[A-Za-z0-9_-]+", raw_sc):
+                args[0] = raw_sc.lstrip("@")
+            else:
+                try:
+                    resolved_id, inferred_kind = resolve_soundcloud_input(raw_sc)
+                    args[0] = resolved_id
+                    if inferred_kind in ("playlist", "track", "likes"):
+                        target_cmd = f"soundcloud-{inferred_kind}"
+                        if target_cmd in ALLOWED_COMMANDS:
+                            if target_cmd == "soundcloud-likes" and cmd == "soundcloud-track" and len(args) > 1 and args[1] == "repeat":
+                                args[1] = "loop"
+                            cmd = target_cmd
+                except ValueError as e:
+                    if cmd == "soundcloud-likes":
+                        args[0] = resolve_soundcloud_user(raw_sc)
+                    else:
+                        return self._json(400, {"error": str(e)})
+            # 单曲静默预检：若目标单曲不可播 (SNIP 30s 试听 / BLOCK 受限 / 无可用转码)，直接向前端报错，不中断当前播放
+            if cmd == "soundcloud-track" and args:
+                try:
+                    r_chk = subprocess.run([SC_HELPER, "resolve", args[0]], capture_output=True, text=True, timeout=10)
+                    if r_chk.returncode == 22:
+                        return self._json(400, {"error": f"该 SoundCloud 曲目暂不可播 (30s 试听片段或地区受限): ID #{args[0]}"})
+                except Exception:
+                    pass
 
         elif cmd == "bilibili-season" and args:
             # 兼容两个 id 的旧传参 [mid, sid, order]
@@ -1154,15 +1581,23 @@ class Handler(BaseHTTPRequestHandler):
                 st_fields = STATE_FILE.read_text().split("|")
                 cur_src = st_fields[0].strip() if st_fields else ""
                 cur_file = st_fields[2].strip() if len(st_fields) > 2 else ""
+                st_ts = int(st_fields[6].strip()) if len(st_fields) > 6 and st_fields[6].strip().isdigit() else int(time.time())
                 if cur_src == "spotify":
                     return self._json(400, {"error": "Spotify 模式不支持指定时点播放 (请在手机 Spotify 客户端中拖动进度条)"})
                 t_parts = [int(x) for x in norm_time.split(":")]
                 t_sec = t_parts[0] * 3600 + t_parts[1] * 60 + t_parts[2]
+                for pf in (FFMPEG_PROGRESS_FILE, FFMPEG_RELAY_OFFSET_FILE):
+                    try:
+                        pf.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 SEEK_OFFSET_FILE.write_text(json.dumps({
                     "track": cur_file,
                     "base_sec": t_sec,
                     "base_ts": int(time.time()),
                     "speed": get_speed(),
+                    "paused": IDLE_FLAG.exists(),
+                    "state_ts": st_ts,
                 }))
                 try:
                     SEEK_OFFSET_FILE.chmod(0o666)
@@ -1270,6 +1705,154 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(500, {"error": f"fifo write failed: {e}"})
         print(f"command ok: {cmd} {args}", flush=True)
         self._json(200, {"ok": True, "sent": line})
+
+    def api_library_upload(self):
+        """流式上传本地音频文件至 MEDIA_DIR。
+        支持两种方式:
+          1. Raw binary: POST /api/library/upload?filename=<urlencoded> (或 X-Filename 头), 请求体即文件字节
+          2. multipart/form-data: 标准表单上传 (curl -F file=@song.mp3)
+        先写入同目录隐藏暂存文件 .upload-<uuid>.tmp, 经 ffprobe 校验音频有效后再原子落盘。
+        """
+        def reject(code: int, msg: str):
+            self.close_connection = True
+            return self._json(code, {"error": msg}, {"Connection": "close"})
+
+        try:
+            MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            return reject(500, f"无法准备媒体库目录: {e}")
+
+        ctype = self.headers.get("Content-Type") or ""
+        is_multipart = ctype.lower().startswith("multipart/form-data")
+
+        # Content-Length 预检 (快速拒绝超大或空上传, 避免无谓写盘)
+        cl_raw = self.headers.get("Content-Length")
+        te = (self.headers.get("Transfer-Encoding") or "").lower()
+        expected_size = 0
+        if "chunked" not in te:
+            if cl_raw is None:
+                return reject(411, "缺少 Content-Length 头")
+            try:
+                expected_size = int(cl_raw)
+            except ValueError:
+                return reject(400, "无效的 Content-Length")
+            if expected_size <= 0:
+                return reject(400, "上传文件为空")
+            # multipart 存在少量表单头部开销 (+1 MB 宽容)
+            limit = MAX_UPLOAD_BYTES + (1024 * 1024 if is_multipart else 0)
+            if expected_size > limit:
+                return reject(413, f"文件超过大小上限 ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)")
+
+        # 磁盘余量预检
+        try:
+            free_bytes = shutil.disk_usage(MEDIA_DIR).free
+            if free_bytes < expected_size + MIN_FREE_DISK_BYTES:
+                return reject(507, "服务器磁盘剩余空间不足，无法上传")
+        except OSError:
+            pass
+
+        clean_name = None
+        boundary = None
+        if is_multipart:
+            m_b = re.search(r'boundary=(?:"([^"]+)"|([^;\s]+))', ctype, re.IGNORECASE)
+            if not m_b:
+                return reject(400, "multipart 请求缺少 boundary")
+            boundary = m_b.group(1) or m_b.group(2)
+        else:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            raw_name = (qs.get("filename") or [None])[0]
+            if not raw_name:
+                x_fn = self.headers.get("X-Filename")
+                if x_fn:
+                    raw_name = urllib.parse.unquote(x_fn)
+            if not raw_name:
+                return reject(400, "缺少 filename 参数")
+            try:
+                clean_name = sanitize_upload_filename(raw_name)
+            except ValueError as e:
+                return reject(400, str(e))
+
+        tmp_path = MEDIA_DIR / f".upload-{uuid.uuid4().hex}.tmp"
+        prev_timeout = self.connection.gettimeout()
+        self.connection.settimeout(60.0)
+        try:
+            max_stream = MAX_UPLOAD_BYTES + (1024 * 1024 if is_multipart else 0)
+            chunks_iter = _iter_body_chunks(self.rfile, self.headers, max_stream)
+            written = 0
+            with tmp_path.open("wb") as fp:
+                if is_multipart:
+                    clean_name, written = _stream_multipart_file(chunks_iter, boundary, fp, MAX_UPLOAD_BYTES)
+                else:
+                    for chunk in chunks_iter:
+                        written += len(chunk)
+                        if written > MAX_UPLOAD_BYTES:
+                            raise UploadTooLargeError(f"文件超过大小上限 ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)")
+                        fp.write(chunk)
+            if written <= 0:
+                return reject(400, "上传文件为空")
+
+            # 校验文件确为有效音频流
+            probe_info = probe_audio_file(tmp_path)
+
+            target, renamed = commit_uploaded_file(tmp_path, clean_name, MEDIA_DIR)
+            tmp_path = None  # 已提交成功, finally 不再删除
+            st = target.stat()
+            info = {
+                "name": target.name,
+                "path": str(target),
+                "size": st.st_size,
+                "mtime": int(st.st_mtime),
+                "duration": probe_info.get("duration"),
+                "codec": probe_info.get("codec"),
+                "renamed": renamed,
+            }
+            print(
+                f"library upload ok: {target.name} ({st.st_size} bytes, codec={info['codec']}, dur={info['duration']})",
+                flush=True,
+            )
+            self._json(200, {"ok": True, "file": info})
+        except UploadTooLargeError as e:
+            return reject(413, str(e))
+        except (UploadBadRequestError, ValueError) as e:
+            return reject(400, str(e))
+        except TimeoutError:
+            return reject(408, "上传超时，请检查网络后重试")
+        except OSError as e:
+            return reject(500, f"写入媒体库失败: {e}")
+        finally:
+            try:
+                self.connection.settimeout(prev_timeout)
+            except OSError:
+                pass
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def api_library_delete(self):
+        """删除媒体库内的指定音频文件 (严格校验路径位于 MEDIA_DIR 内且非隐藏/符号链接)。"""
+        req = self._read_json()
+        if not isinstance(req, dict) or not isinstance(req.get("path"), str) or not req["path"].strip():
+            return self._json(400, {"error": "缺少文件路径"})
+        raw_path = Path(req["path"].strip())
+        if raw_path.is_symlink():
+            return self._json(400, {"error": "不允许删除符号链接"})
+        try:
+            root = MEDIA_DIR.resolve(strict=True)
+            target = raw_path.resolve(strict=True)
+        except OSError:
+            return self._json(404, {"error": "文件不存在"})
+        if root not in target.parents or target == root:
+            return self._json(400, {"error": "路径不在媒体库目录内"})
+        if target.name.startswith(".") or not target.is_file():
+            return self._json(400, {"error": "目标不是可删除的媒体文件"})
+        try:
+            target.unlink()
+        except OSError as e:
+            return self._json(500, {"error": f"删除失败: {e}"})
+        print(f"library delete ok: {target.name}", flush=True)
+        self._json(200, {"ok": True, "deleted": target.name})
 
     def api_volume(self):
         req = self._read_json()
@@ -1496,14 +2079,405 @@ class Handler(BaseHTTPRequestHandler):
 
 
 # ---- 数据采集 ----
+def _load_listeners():
+    """启动时从 /run/radiod/listeners.json 恢复仍在有效期内的在线听众记录 (避免服务重启导致人数误归零)。"""
+    now = time.time()
+    if not LISTENERS_JSON.exists():
+        return
+    try:
+        raw = json.loads(LISTENERS_JSON.read_text())
+        if isinstance(raw, dict):
+            with _listeners_lock:
+                for k, val in raw.items():
+                    if isinstance(val, (list, tuple)) and len(val) == 2:
+                        ts, ip = float(val[0]), str(val[1])
+                        if now - ts <= LISTENER_TTL:
+                            _listeners[str(k)] = (ts, ip)
+    except Exception:
+        pass
+
+
+def _save_listeners_unlocked():
+    """在持有 _listeners_lock 时将活跃听众表原子持久化至 /run/radiod/listeners.json。"""
+    tmp = LISTENERS_JSON.parent / f".listeners.json.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        tmp.write_text(json.dumps({k: [ts, ip] for k, (ts, ip) in _listeners.items()}))
+        try:
+            tmp.chmod(0o666)
+        except OSError:
+            pass
+        tmp.replace(LISTENERS_JSON)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def listener_count() -> int:
+    """清理超时条目并返回当前在线人数 (播放页 /np 轮询心跳, TTL=LISTENER_TTL)。"""
+    now = time.time()
+    with _listeners_lock:
+        expired = [k for k, (ts, _) in _listeners.items() if now - ts > LISTENER_TTL]
+        for k in expired:
+            del _listeners[k]
+        if expired:
+            _save_listeners_unlocked()
+        return len(_listeners)
+
+
+def _send_fifo_cmd_nonblock(line: str) -> bool:
+    if not CMD_FIFO.exists():
+        return False
+    try:
+        fd = os.open(str(CMD_FIFO), os.O_WRONLY | os.O_NONBLOCK)
+        try:
+            os.write(fd, (line.strip() + "\n").encode())
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
+def sync_listener_state() -> tuple[bool, int]:
+    """同步在线人数至 /run/radiod/listeners，并在 0 人 / >0 人切换时立即通知 radiod 停止/恢复播放。
+    返回 (resumed, count)。"""
+    global _last_written_count, _last_idle_cmd
+    count = listener_count()
+    resumed = False
+    with _idle_sync_lock:
+        if _last_written_count != count or not LISTENERS_FILE.exists():
+            tmp = LISTENERS_FILE.parent / f".listeners.count.tmp.{os.getpid()}.{threading.get_ident()}"
+            try:
+                tmp.write_text(str(count))
+                try:
+                    tmp.chmod(0o666)
+                except OSError:
+                    pass
+                tmp.replace(LISTENERS_FILE)
+                _last_written_count = count
+            except OSError:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        is_idle_on = IDLE_FLAG.exists()
+        if count > 0:
+            if is_idle_on or _last_idle_cmd == "idle-pause":
+                if _send_fifo_cmd_nonblock("idle-resume"):
+                    print(f"[idle-ctl] 在线听众={count} (>0), 已发送 idle-resume 立即恢复播放", flush=True)
+                _last_idle_cmd = "idle-resume"
+                resumed = True
+            elif _last_idle_cmd is None:
+                _last_idle_cmd = "idle-resume"
+        else:
+            if not is_idle_on or _last_idle_cmd != "idle-pause":
+                if _send_fifo_cmd_nonblock("idle-pause"):
+                    print("[idle-ctl] 在线听众=0, 已发送 idle-pause 停止播放进入待机", flush=True)
+                _last_idle_cmd = "idle-pause"
+    return resumed, count
+
+
+def _listener_monitor_loop():
+    """后台每秒巡检在线听众 TTL 到期情况，无需等待外部 HTTP 请求即可在 0 人时自动停止播放。"""
+    while True:
+        try:
+            sync_listener_state()
+        except Exception as e:
+            print(f"[idle-ctl] monitor error: {e}", flush=True)
+        time.sleep(1.0)
+
+
+def _get_local_duration(file_path: str) -> float | None:
+    if not file_path:
+        return None
+    p = Path(file_path)
+    try:
+        st = p.stat()
+    except OSError:
+        return None
+    mtime_ns = getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))
+    cached = _local_dur_cache.get(file_path)
+    if cached and cached[0] == mtime_ns:
+        return cached[1]
+    dur = None
+    try:
+        info = probe_audio_file(p)
+        d = info.get("duration")
+        if isinstance(d, (int, float)) and d > 0:
+            dur = round(float(d), 1)
+    except Exception:
+        dur = None
+    _local_dur_cache[file_path] = (mtime_ns, dur)
+    return dur
+
+
+def resolve_track_duration(src: dict | None) -> float | None:
+    """无阻塞本地获取当前曲目总时长 (秒); 未知返回 None。"""
+    if not src:
+        return None
+    src_name = src.get("name") or ""
+    src_file = src.get("file") or ""
+    first_tok = src_file.split(" ", 1)[0].strip() if src_file else ""
+
+    # 1. 优先读取 helper/ffmpeg 写入的时长文件 (校验 key 与当前曲目一致)
+    if FFMPEG_DURATION_FILE.exists():
+        try:
+            d_obj = json.loads(FFMPEG_DURATION_FILE.read_text(encoding="utf-8"))
+            if isinstance(d_obj, dict):
+                k = str(d_obj.get("key") or "").strip()
+                d_val = float(d_obj.get("duration") or 0)
+                if d_val > 0 and k and (k == src_file or k == first_tok):
+                    return round(d_val, 1)
+        except Exception:
+            pass
+
+    # 2. 本地文件 / 文件夹: ffprobe 缓存
+    if src_name in ("file", "folder") and src_file:
+        return _get_local_duration(src_file)
+
+    # 3. 小宇宙本地元数据缓存
+    if src_name == "xiaoyuzhou" and first_tok:
+        if XYZ_META_CACHE_FILE.exists():
+            try:
+                data = json.loads(XYZ_META_CACHE_FILE.read_text(encoding="utf-8"))
+                d_val = float((data.get(first_tok.lower()) or {}).get("duration") or 0)
+                if d_val > 0:
+                    return round(d_val, 1)
+            except Exception:
+                pass
+
+    # 4. YouTube 本地直链缓存
+    if src_name == "youtube" and first_tok:
+        yt_f = YT_CACHE_DIR / f"{first_tok}.json"
+        if yt_f.exists():
+            try:
+                data = json.loads(yt_f.read_text(encoding="utf-8"))
+                d_val = float(data.get("duration") or 0)
+                if d_val > 0:
+                    return round(d_val, 1)
+            except Exception:
+                pass
+
+    # 5. 网易云 / SoundCloud 封面查询顺带缓存的时长
+    if src_name in ("netease", "soundcloud") and first_tok:
+        d_val = _net_dur_cache.get(f"{src_name}:{first_tok}")
+        if d_val and d_val > 0:
+            return round(float(d_val), 1)
+
+    return None
+
+
+def compute_track_progress(src: dict | None, is_paused: bool, speed: float, now: float | None = None) -> dict:
+    """计算当前曲目的真实音频播放进度 (非切歌后经过墙钟时间)。"""
+    if now is None:
+        now = time.time()
+    empty = {
+        "pos_sec": None,
+        "duration_sec": None,
+        "playing": False,
+        "buffering": False,
+        "speed": 1.0,
+        "source_type": "none",
+    }
+    if not src:
+        return empty
+    src_name = src.get("name") or ""
+    src_file = src.get("file") or ""
+    track_ts = int(src.get("ts") or 0)
+    if not src_name or src_name in ("none", "unknown"):
+        return empty
+
+    # ---- Spotify 真实进度 (librespot --onevent 实时上报 / 休眠快照回退) ----
+    if src_name == "spotify":
+        if not src_file:
+            return empty
+        cur_tid = src_file.split(" ", 1)[0].strip()
+        if SPOTIFY_POS_FILE.exists():
+            try:
+                sp_d = json.loads(SPOTIFY_POS_FILE.read_text(encoding="utf-8"))
+                sp_tid = str(sp_d.get("track_id") or "").strip()
+                if not sp_tid or sp_tid == cur_tid:
+                    pos_ms = float(sp_d.get("pos_ms") or 0)
+                    dur_ms = float(sp_d.get("duration_ms") or 0)
+                    ev_ts = float(sp_d.get("ts") or now)
+                    dur_sec = round(dur_ms / 1000.0, 1) if dur_ms > 0 else None
+                    sp_playing = bool(sp_d.get("playing")) and not is_paused
+                    pos_sec = (pos_ms / 1000.0) + (max(0.0, now - ev_ts) if sp_playing else 0.0)
+                    if dur_sec is not None:
+                        pos_sec = min(pos_sec, dur_sec)
+                    return {
+                        "pos_sec": round(max(0.0, pos_sec), 1),
+                        "duration_sec": dur_sec,
+                        "playing": sp_playing,
+                        "buffering": False,
+                        "speed": 1.0,
+                        "source_type": "spotify",
+                    }
+            except Exception:
+                pass
+        if SPOTIFY_RESUME_FILE.exists():
+            try:
+                rs = json.loads(SPOTIFY_RESUME_FILE.read_text(encoding="utf-8"))
+                if rs.get("track_uri") == f"spotify:track:{cur_tid}" and rs.get("position_ms") is not None:
+                    pos_sec = max(0.0, float(rs["position_ms"]) / 1000.0)
+                    return {
+                        "pos_sec": round(pos_sec, 1),
+                        "duration_sec": None,
+                        "playing": False,
+                        "buffering": False,
+                        "speed": 1.0,
+                        "source_type": "spotify",
+                    }
+            except Exception:
+                pass
+        return empty
+
+    # ---- 非 Spotify 音源 (FFmpeg 真实解码进度 -progress + FIFO 缓冲补偿) ----
+    duration_sec = resolve_track_duration(src)
+
+    offset_data = {}
+    if SEEK_OFFSET_FILE.exists():
+        try:
+            offset_data = json.loads(SEEK_OFFSET_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            offset_data = {}
+
+    is_same_track = (
+        offset_data.get("track") == src_file
+        and bool(src_file)
+        and (
+            offset_data.get("state_ts") == track_ts
+            or track_ts <= offset_data.get("base_ts", 0) + 10
+        )
+    )
+
+    if is_same_track:
+        base_sec = float(offset_data.get("base_sec", 0))
+        base_ts = float(offset_data.get("base_ts", now))
+        eff_speed = float(offset_data.get("speed") or speed or 1.0)
+        off_paused = bool(offset_data.get("paused"))
+    else:
+        base_sec = 0.0
+        base_ts = float(track_ts if track_ts > 0 else now)
+        eff_speed = float(speed or 1.0)
+        off_paused = False
+
+    # 超长播客/视频 >2h 接力续播偏移覆写
+    if FFMPEG_RELAY_OFFSET_FILE.exists():
+        try:
+            r_st = FFMPEG_RELAY_OFFSET_FILE.stat()
+            if r_st.st_mtime >= base_ts - 1.0:
+                r_val = float(FFMPEG_RELAY_OFFSET_FILE.read_text(encoding="utf-8").strip())
+                if r_val >= 0:
+                    base_sec = r_val
+        except Exception:
+            pass
+
+    if is_paused or off_paused:
+        pos_sec = max(0.0, base_sec)
+        if duration_sec and duration_sec > 0:
+            pos_sec = min(pos_sec, duration_sec)
+        return {
+            "pos_sec": round(pos_sec, 1),
+            "duration_sec": duration_sec,
+            "playing": False,
+            "buffering": False,
+            "speed": eff_speed,
+            "source_type": "paused",
+        }
+
+    # 读取 FFmpeg -stats_period 0.5 -progress 实时输出
+    if FFMPEG_PROGRESS_FILE.exists():
+        try:
+            p_st = FFMPEG_PROGRESS_FILE.stat()
+            if p_st.st_mtime >= base_ts - 1.5:
+                with FFMPEG_PROGRESS_FILE.open("rb") as pf:
+                    if p_st.st_size > 1024:
+                        pf.seek(p_st.st_size - 1024)
+                    tail = pf.read().decode("utf-8", errors="ignore")
+                us_matches = re.findall(r"out_time_us=(-?\d+)", tail)
+                st_matches = re.findall(r"progress=(\w+)", tail)
+                prog_state = st_matches[-1] if st_matches else "continue"
+                out_us = int(us_matches[-1]) if us_matches else None
+                if out_us is None or out_us <= 0:
+                    return {
+                        "pos_sec": round(max(0.0, base_sec), 1),
+                        "duration_sec": duration_sec,
+                        "playing": False,
+                        "buffering": True,
+                        "speed": eff_speed,
+                        "source_type": "buffering",
+                    }
+                decoded_out_sec = out_us / 1_000_000.0
+                age = max(0.0, now - p_st.st_mtime)
+                buf_cap = min(decoded_out_sec, FIFO_BUF_SEC)
+                fifo_rem = max(0.0, buf_cap - age)
+                played_out_sec = max(0.0, decoded_out_sec - fifo_rem)
+                pos_sec = base_sec + played_out_sec * eff_speed
+                if duration_sec and duration_sec > 0:
+                    pos_sec = min(pos_sec, duration_sec)
+                stalled = (prog_state != "end" and age > FIFO_BUF_SEC + 1.2)
+                return {
+                    "pos_sec": round(max(0.0, pos_sec), 1),
+                    "duration_sec": duration_sec,
+                    "playing": not stalled,
+                    "buffering": stalled,
+                    "speed": eff_speed,
+                    "source_type": "ffmpeg",
+                }
+        except Exception:
+            pass
+
+    # FFmpeg 尚未写出进度 (如 yt-dlp / API 正在解析直链): 15s 内标记解析缓冲中，绝不虚走时钟
+    wall_elapsed = max(0.0, now - base_ts)
+    if wall_elapsed <= 15.0:
+        return {
+            "pos_sec": round(max(0.0, base_sec), 1),
+            "duration_sec": duration_sec,
+            "playing": False,
+            "buffering": True,
+            "speed": eff_speed,
+            "source_type": "buffering",
+        }
+
+    # 极端兜底 (如旧版进程无 -progress 参数)
+    pos_sec = base_sec + wall_elapsed * eff_speed
+    if duration_sec and duration_sec > 0:
+        pos_sec = min(pos_sec, duration_sec)
+    return {
+        "pos_sec": round(max(0.0, pos_sec), 1),
+        "duration_sec": duration_sec,
+        "playing": True,
+        "buffering": False,
+        "speed": eff_speed,
+        "source_type": "fallback",
+    }
+
+
 def radio_status():
+    now = time.time()
+    is_paused = IDLE_FLAG.exists()
+    paused_sec = 0
+    if SEEK_OFFSET_FILE.exists():
+        try:
+            off_d = json.loads(SEEK_OFFSET_FILE.read_text())
+            if off_d.get("paused") or is_paused:
+                paused_sec = int(off_d.get("base_sec", 0))
+        except Exception:
+            pass
+    cur_speed = get_speed()
     st = {
         "radiod": service_active("radiod"),
         "mediamtx": service_active("mediamtx"),
         "caddy": service_active("caddy"),
         "ncm-api": service_active("ncm-api"),
         "volume": get_volume(),
-        "speed": get_speed(),
+        "speed": cur_speed,
+        "paused": is_paused,
+        "paused_sec": paused_sec,
     }
     try:
         fields = STATE_FILE.read_text().strip().split("|")
@@ -1518,6 +2492,10 @@ def radio_status():
         }
     except (OSError, ValueError):
         st["source"] = None
+    prog = compute_track_progress(st["source"], is_paused, cur_speed, now=now)
+    st["progress"] = prog
+    if is_paused and prog.get("pos_sec") is not None:
+        st["paused_sec"] = int(prog["pos_sec"])
     try:
         st["netease_logged_in"] = "MUSIC_U=" in NETEASE_COOKIE.read_text()
     except OSError:
@@ -1543,10 +2521,11 @@ def radio_status():
 
 def library():
     out = []
-    for p in sorted(MEDIA_DIR.rglob("*")):
-        if p.is_file():
-            stat = p.stat()
-            out.append({"name": p.name, "path": str(p), "size": stat.st_size, "mtime": int(stat.st_mtime)})
+    if MEDIA_DIR.exists():
+        for p in sorted(MEDIA_DIR.rglob("*")):
+            if p.is_file() and not p.name.startswith("."):
+                stat = p.stat()
+                out.append({"name": p.name, "path": str(p), "size": stat.st_size, "mtime": int(stat.st_mtime)})
     return {"files": out}
 
 
@@ -1574,6 +2553,11 @@ def service_active(name: str) -> bool:
         return False
 
 
+class RadioHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+    daemon_threads = True
+
+
 def main():
     token = read_token()
     if not token:
@@ -1584,7 +2568,12 @@ def main():
         )
     if not PANEL_HTML.exists():
         raise SystemExit(f"面板页缺失: {PANEL_HTML} (admin-panel.html 需与本文件同目录)")
-    srv = ThreadingHTTPServer(LISTEN, Handler)
+    _load_listeners()
+    global _last_written_count
+    _last_written_count = None
+    sync_listener_state()
+    threading.Thread(target=_listener_monitor_loop, daemon=True).start()
+    srv = RadioHTTPServer(LISTEN, Handler)
     print(f"radio-admin listening on {LISTEN[0]}:{LISTEN[1]}", flush=True)
     srv.serve_forever()
 
