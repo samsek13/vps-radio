@@ -1,0 +1,2482 @@
+#!/usr/bin/env python3
+"""
+xiaohongshu-helper — VPS Radio 小红书 (Xiaohongshu / RedNote) 视频音源辅助工具
+实现:
+  - 智能 URL/ID/App 分享文案解析 (explore / discovery/item / user/profile / rednote.com / xhslink.com / xhslink.cn / 24位Hex ID)
+  - 匿名免登录 (0 Cookie) 主路: Mobile Safari UA 请求 H5 SSR 提取 window.__INITIAL_STATE__ (noteData.data.noteData)
+  - 可选 Cookie 模式: 桌面 UA + /var/lib/radiod/xiaohongshu_cookie 提取桌面 SSR (note.noteDetailMap) 与真实博主视频列表
+  - 自动处理 xhslink 短链重定向并持久化 xsec_token 至本地元数据缓存 (/var/lib/radiod & /run/radiod)
+  - 音质优先策略: 优先 originVideoKey 高音质 AAC 原声 (193kbps, 多 CDN 候选)，不可达时自动回退最佳 stream.h264/h265/av1，并支持有声 livePhoto
+  - 纯图文笔记 / 失效笔记 / 匿名博主主页混淆 ID 严格检测并返回 exit 22
+  - ffmpeg 直推 s16le 44100Hz 双声道 PCM 进入 /run/radiod/audio.fifo (内置 >2h 断点接力守护与 0.5x~3.0x 倍速支持)
+  - 退出码语义: 0 成功 / 22 不可播(图文笔记/失效/混淆ID/需Cookie) / 23 网络或解析错误 / 24 参数错误
+"""
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import html as html_mod
+import http.client
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+AUDIO_FIFO = "/run/radiod/audio.fifo"
+COOKIE_FILE = "/var/lib/radiod/xiaohongshu_cookie"
+PROXY_FILE = "/var/lib/radiod/youtube_proxy"
+META_CACHE_CANDIDATES = [
+    "/var/lib/radiod/xiaohongshu_meta_cache.json",
+    "/run/radiod/xiaohongshu_meta_cache.json",
+    "/tmp/xiaohongshu_meta_cache.json",
+]
+YT_DLP = "/usr/local/bin/yt-dlp"
+
+UA_MOBILE = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) "
+    "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+)
+UA_DESKTOP = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+REFERER = "https://www.xiaohongshu.com/"
+HTTP_TIMEOUT = 12
+META_TTL_SEC = 900  # 15 分钟直链缓存有效期
+CACHE_MAX_ITEMS = 2000
+ORIGIN_CDN_HOSTS = (
+    "https://sns-v28.rednotecdn.com",
+    "https://sns-video-bd.xhscdn.com",
+    "https://sns-video-qc.xhscdn.com",
+)
+SUPPORTED_AUDIO_CODECS = {b"mp4a", b"Opus", b".mp3", b"fLaC", b"alac", b"ac-3", b"ec-3"}
+CLOUDFRONT_MAX_OFFSET = 2_000_000_000  # sns-v28 (CloudFront) 对 >2GB 文件尾偏移 Range 会超时
+MULTI_RANGE_UNSAFE_HOSTS = ("sns-video-qc.xhscdn.com", "sns-v11.rednotecdn.com")
+AUDIO_BATCH_MAX_RANGES = 40
+AUDIO_BATCH_MAX_BYTES = 262144
+AUDIO_BATCH_MERGE_GAP = 4096
+AUDIO_BATCH_MAX_HDR_LEN = 2048
+AUDIO_PREFETCH_WINDOW = 8
+AUDIO_FETCH_WORKERS = 4
+MOOV_MAX_BYTES = 32 * 1024 * 1024
+_SSL_CTX = ssl.create_default_context()
+HEX24_RE = re.compile(r"^[0-9a-fA-F]{24}$")
+TRAILING_PUNCT = ".,;:!?'\")）]】}》〉，。；！？、：”’`"
+
+_URL_EXTRACT_RE = re.compile(
+    r"(?:https?://)?(?:(?:www|m)\.)?(?:xiaohongshu\.com|rednote\.com|xhslink\.(?:com|cn))/[^\s\"'<>\\^`{|}，。；！？、【】《》（）)”’]+",
+    re.I,
+)
+
+
+def log(msg: str):
+    sys.stderr.write(f"xiaohongshu-helper: {msg}\n")
+    sys.stderr.flush()
+
+
+def die(msg: str, code: int = 23):
+    log(f"错误: {msg}")
+    sys.exit(code)
+
+
+def clean_title(s: str, default: str = "") -> str:
+    """清洗标题中的 HTML 实体、标签、竖线、换行符，保护状态文件与面板显示。"""
+    if not s or str(s) == "None":
+        return default
+    t = html_mod.unescape(str(s))
+    t = re.sub(r"<[^>]+>", "", t)
+    t = t.replace("|", "／").replace("\r", " ").replace("\n", " ")
+    t = re.sub(r"\s+", " ", t).strip()
+    return t if t else default
+
+
+def normalize_url(url: str) -> str:
+    """补全协议头、清除尾部中文标点，并将视频/封面 http 规范化。"""
+    u = str(url or "").strip().strip("'\"")
+    if not u:
+        return ""
+    u = u.rstrip(TRAILING_PUNCT)
+    if u.startswith("//"):
+        u = "https:" + u
+    elif re.match(r"^(?:(?:www|m)\.)?(?:xiaohongshu\.com|rednote\.com|xhslink\.(?:com|cn))/", u, re.I):
+        u = "https://" + u
+    u = u.replace("\\u002F", "/").replace("\\u002f", "/").replace("\\/", "/")
+    return u
+
+
+def normalize_cover_url(url: str) -> str:
+    u = normalize_url(url)
+    if u.startswith("http://"):
+        u = "https://" + u[len("http://"):]
+    return u
+
+
+def extract_xhs_url_from_text(raw: str) -> str:
+    """从手机 App 复制的分享文案或输入文本中提取小红书 / RedNote / xhslink 链接。"""
+    text = str(raw or "").strip().strip("'\"")
+    if not text:
+        return ""
+    m = _URL_EXTRACT_RE.search(text)
+    if m:
+        return normalize_url(m.group(0))
+    return ""
+
+
+def get_cookie() -> str:
+    """读取可选的小红书 Cookie 文件，未配置时返回空字符串。"""
+    if os.path.isfile(COOKIE_FILE):
+        try:
+            with open(COOKIE_FILE, "r", encoding="utf-8") as f:
+                c = f.read().strip()
+            if c:
+                return c
+        except OSError:
+            pass
+    return ""
+
+
+def get_fallback_proxy() -> str:
+    """读取可选的兜底代理配置（复用 youtube_proxy，如 socks5h://127.0.0.1:40000）。"""
+    if os.path.isfile(PROXY_FILE):
+        try:
+            with open(PROXY_FILE, "r", encoding="utf-8") as f:
+                p = f.read().strip()
+            if p and p.lower() not in ("off", "none", "clear"):
+                return p
+        except OSError:
+            pass
+    return ""
+
+
+def cookie_summary(cookie: str) -> dict:
+    """生成不含明文值的 Cookie 状态摘要。"""
+    c = (cookie or "").strip()
+    if not c:
+        return {
+            "configured": False,
+            "has_web_session": False,
+            "has_a1": False,
+            "length": 0,
+            "masked": "",
+        }
+    keys = set()
+    for part in c.split(";"):
+        part = part.strip()
+        if "=" in part:
+            k = part.split("=", 1)[0].strip()
+            if k:
+                keys.add(k)
+    has_ws = "web_session" in keys
+    has_a1 = "a1" in keys
+    masked = f"{c[:4]}***{c[-4:]}" if len(c) > 12 else "***"
+    return {
+        "configured": True,
+        "has_web_session": has_ws,
+        "has_a1": has_a1,
+        "length": len(c),
+        "masked": masked,
+    }
+
+
+def _save_meta_cache_dict(cache: dict):
+    now = int(time.time())
+    valid_items = [
+        (k, v) for k, v in cache.items()
+        if isinstance(v, dict) and now - int(v.get("ts") or v.get("url_ts") or 0) < 604800
+    ]
+    if len(valid_items) > CACHE_MAX_ITEMS:
+        valid_items.sort(key=lambda kv: int(kv[1].get("ts") or kv[1].get("url_ts") or 0), reverse=True)
+        valid_items = valid_items[:CACHE_MAX_ITEMS]
+    clean_cache = dict(valid_items)
+
+    written = False
+    for path in META_CACHE_CANDIDATES:
+        parent = os.path.dirname(path)
+        if not parent or not os.path.isdir(parent):
+            continue
+        tmp_path = f"{path}.tmp.{os.getpid()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(clean_cache, f, ensure_ascii=False)
+            try:
+                os.chmod(tmp_path, 0o666)
+            except OSError:
+                pass
+            os.replace(tmp_path, path)
+            try:
+                os.chmod(path, 0o666)
+            except OSError:
+                pass
+            written = True
+        except OSError:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            # 非目录属主 (如 ubuntu 通过 CLI 执行 radioctl) 无法在父目录建 tmp 并 os.replace，
+            # 回退直接覆写已预建的 0666 目标文件（与 xiaoyuzhou-helper 同构，确保 PrivateTmp 下 radiod 可见）。
+            if os.path.isfile(path):
+                try:
+                    with open(path, "w", encoding="utf-8") as f:
+                        json.dump(clean_cache, f, ensure_ascii=False)
+                    written = True
+                except OSError:
+                    pass
+    if not written:
+        fallback = "/tmp/xiaohongshu_meta_cache.json"
+        try:
+            with open(fallback, "w", encoding="utf-8") as f:
+                json.dump(clean_cache, f, ensure_ascii=False)
+        except OSError:
+            pass
+
+
+def load_meta_cache() -> dict:
+    """按优先级合并读取本地元数据缓存（保留最新时间戳记录）。"""
+    merged = {}
+    for path in reversed(META_CACHE_CANDIDATES):
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                continue
+            for k, v in data.items():
+                if not isinstance(v, dict):
+                    continue
+                kl = str(k).lower()
+                prev = merged.get(kl)
+                if not prev or int(v.get("ts") or 0) >= int(prev.get("ts") or 0):
+                    merged[kl] = v
+        except Exception:
+            pass
+    return merged
+
+
+def save_meta_cache(entries: dict):
+    """增量合并并写入元数据缓存（保留既有的 source_url / xsec_token）。"""
+    if not entries:
+        return
+    try:
+        cache = load_meta_cache()
+        now = int(time.time())
+        for k, v in entries.items():
+            if not isinstance(v, dict):
+                continue
+            kl = str(k).lower()
+            existing = dict(cache.get(kl) or {})
+            for field, val in v.items():
+                if val is not None and val != "" and val != []:
+                    existing[field] = val
+                elif field not in existing:
+                    existing[field] = val
+            existing["ts"] = int(v.get("ts") or now)
+            cache[kl] = existing
+        _save_meta_cache_dict(cache)
+    except Exception:
+        pass
+
+
+def http_fetch(
+    url: str,
+    ua: str = UA_MOBILE,
+    cookie: str = "",
+    proxy: str = "",
+    timeout: int = HTTP_TIMEOUT,
+) -> tuple[int, str, str]:
+    """
+    发起 HTTP GET 请求并返回 (http_code, final_url, body)。
+    POSIX 环境优先调用 curl -4（规避 IPv6 TLS 握手超时），无 curl 时回退 urllib。
+    """
+    curl_bin = shutil.which("curl")
+    if curl_bin and os.name == "posix":
+        marker_url = "\n__XHS_FINAL_URL__:"
+        marker_code = "\n__XHS_HTTP_CODE__:"
+        cmd = [
+            curl_bin,
+            "-4",
+            "-sSL",
+            "--max-time",
+            str(max(3, int(timeout))),
+            "-A",
+            ua,
+            "-H",
+            "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "-H",
+            "Accept-Language: zh-CN,zh;q=0.9,en;q=0.8",
+            "-w",
+            f"{marker_url}%{{url_effective}}{marker_code}%{{http_code}}\n",
+        ]
+        if cookie:
+            cmd.extend(["-H", f"Cookie: {cookie}"])
+        if proxy:
+            cmd.extend(["-x", proxy])
+        cmd.append(url)
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(5, int(timeout) + 6),
+            )
+            out = proc.stdout or ""
+            idx_url = out.rfind(marker_url)
+            if idx_url != -1:
+                body = out[:idx_url]
+                tail = out[idx_url + len(marker_url):]
+                idx_code = tail.rfind(marker_code)
+                if idx_code != -1:
+                    final_url = tail[:idx_code].strip()
+                    code_str = tail[idx_code + len(marker_code):].strip()
+                    try:
+                        code = int(code_str)
+                    except ValueError:
+                        code = 0
+                    if code > 0:
+                        return code, (final_url or url), body
+            if proc.returncode != 0:
+                raise RuntimeError((proc.stderr or f"curl exit {proc.returncode}").strip())
+        except FileNotFoundError:
+            pass
+
+    # urllib 兜底 (Windows 本地或无 curl 环境)
+    headers = {
+        "User-Agent": ua,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    if cookie:
+        headers["Cookie"] = cookie
+    handlers = []
+    if proxy and proxy.startswith(("http://", "https://")):
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return int(resp.status or 200), resp.geturl() or url, raw.decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        raw = b""
+        try:
+            raw = e.read()
+        except Exception:
+            pass
+        return int(e.code), e.geturl() or url, raw.decode("utf-8", errors="replace")
+
+
+def parse_initial_state(html_text: str) -> dict:
+    """从页面 HTML 提取并清洗 window.__INITIAL_STATE__ JSON。"""
+    if not html_text:
+        return {}
+    matches = re.findall(
+        r"window\.__INITIAL_STATE__\s*=\s*(\{.*?\})\s*</script>",
+        html_text,
+        re.DOTALL,
+    )
+    if not matches:
+        return {}
+    # 反向遍历优先取最完整/最后一个状态块
+    for raw in reversed(matches):
+        cleaned = (
+            raw.replace("new Map([])", "[]")
+            .replace("new Set([])", "[]")
+            .replace(":undefined", ":null")
+        )
+        cleaned = re.sub(r"\bundefined\b", "null", cleaned)
+        try:
+            obj = json.loads(cleaned, strict=False)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            # 去掉可能存在的尾部逗号/分号再尝试
+            trimmed = cleaned.rstrip().rstrip(";")
+            try:
+                obj = json.loads(trimmed, strict=False)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                continue
+    return {}
+
+
+def extract_note_from_state(state: dict, note_id: str = "") -> dict:
+    """
+    兼容双 SSR 状态结构提取 note 对象:
+      1) 移动端 H5 SSR: state["noteData"]["data"]["noteData"]
+      2) 桌面端 Web SSR: state["note"]["noteDetailMap"][note_id]["note"] (或首个非空 note)
+    """
+    if not isinstance(state, dict):
+        return {}
+
+    # 1. Mobile H5 SSR
+    mob_note = (
+        (state.get("noteData") or {}).get("data", {}).get("noteData")
+        if isinstance(state.get("noteData"), dict)
+        else None
+    )
+    if isinstance(mob_note, dict) and (mob_note.get("noteId") or mob_note.get("video") or mob_note.get("imageList") or mob_note.get("type")):
+        return mob_note
+
+    # 2. Desktop Web SSR
+    note_store = state.get("note") if isinstance(state.get("note"), dict) else {}
+    ndm = note_store.get("noteDetailMap") if isinstance(note_store.get("noteDetailMap"), dict) else {}
+    if ndm:
+        if note_id:
+            for k in (note_id, note_id.lower(), note_id.upper()):
+                entry = ndm.get(k)
+                if isinstance(entry, dict) and isinstance(entry.get("note"), dict) and entry["note"]:
+                    return entry["note"]
+        for k, entry in ndm.items():
+            if k == "undefined" or not isinstance(entry, dict):
+                continue
+            n = entry.get("note")
+            if isinstance(n, dict) and (n.get("video") or n.get("noteId") or n.get("type")):
+                return n
+
+    return {}
+
+
+def _extract_stream_urls(stream_map: dict) -> tuple[list[dict], float]:
+    """收集 video.media.stream.* 或 livePhoto.stream.* 全部流候选，按音频码率降序、视频码率升序排序。"""
+    if not isinstance(stream_map, dict):
+        return [], 0.0
+    entries = []
+    max_dur = 0.0
+    for codec, arr in stream_map.items():
+        if not isinstance(arr, list):
+            continue
+        for item in arr:
+            if not isinstance(item, dict):
+                continue
+            dur_ms = item.get("duration")
+            if isinstance(dur_ms, (int, float)) and dur_ms > 0:
+                max_dur = max(max_dur, float(dur_ms) / 1000.0)
+            abr = item.get("audioBitrate")
+            abr_val = int(abr) if isinstance(abr, (int, float)) else 0
+            vbr = item.get("videoBitrate") or item.get("avgBitrate")
+            vbr_val = int(vbr) if isinstance(vbr, (int, float)) else 99999999
+            acodec = str(item.get("audioCodec") or "").lower()
+            has_audio = 1 if (abr_val > 0 or (acodec and acodec not in ("none", "null"))) else 0
+            urls = []
+            mu = normalize_url(item.get("masterUrl") or "")
+            if mu:
+                urls.append(mu)
+            for bu in item.get("backupUrls") or []:
+                nbu = normalize_url(bu)
+                if nbu and nbu not in urls:
+                    urls.append(nbu)
+            if urls:
+                entries.append({
+                    "has_audio": has_audio,
+                    "abr": abr_val,
+                    "vbr": vbr_val,
+                    "codec": str(codec),
+                    "urls": urls,
+                })
+
+    # 有音轨优先 -> 音频码率高优先 -> 视频码率低优先（更省流量、拉流更快）
+    entries.sort(key=lambda e: (-e["has_audio"], -e["abr"], e["vbr"]))
+    return entries, max_dur
+
+
+def extract_media_candidates(note_obj: dict, fallback_id: str = "") -> dict | None:
+    """
+    从 note 对象中提取视频候选直链、标题、作者、时长与封面。
+    纯图文且无有声 livePhoto 时返回 None。
+    """
+    if not isinstance(note_obj, dict) or not note_obj:
+        return None
+
+    note_id = str(note_obj.get("noteId") or note_obj.get("id") or fallback_id or "").strip().lower()
+    note_type = str(note_obj.get("type") or "").strip().lower()
+    video = note_obj.get("video") if isinstance(note_obj.get("video"), dict) else {}
+
+    origin_urls = []
+    origin_key = str((video.get("consumer") or {}).get("originVideoKey") or "").strip().lstrip("/")
+    if origin_key:
+        for host in ORIGIN_CDN_HOSTS:
+            origin_urls.append(f"{host}/{origin_key}")
+
+    stream_map = ((video.get("media") or {}).get("stream")) if isinstance(video.get("media"), dict) else {}
+    stream_entries, stream_dur = _extract_stream_urls(stream_map)
+    stream_urls = []
+    for ent in stream_entries:
+        for u in ent["urls"]:
+            if u not in stream_urls:
+                stream_urls.append(u)
+
+    # 尝试实况图 (livePhoto) 的有声视频流
+    live_urls = []
+    live_dur = 0.0
+    image_list = note_obj.get("imageList") if isinstance(note_obj.get("imageList"), list) else []
+    if not origin_urls and not stream_urls:
+        for img in image_list:
+            if not isinstance(img, dict) or not img.get("livePhoto"):
+                continue
+            l_entries, l_dur = _extract_stream_urls(img.get("stream") or {})
+            live_dur = max(live_dur, l_dur)
+            for ent in l_entries:
+                for u in ent["urls"]:
+                    if u not in live_urls:
+                        live_urls.append(u)
+
+    # 合并去重: 高音质 originVideoKey 优先 -> stream 转码流 -> livePhoto 视频流
+    candidates = []
+    for u in origin_urls + stream_urls + live_urls:
+        nu = normalize_url(u)
+        if nu and nu not in candidates:
+            candidates.append(nu)
+
+    if not candidates:
+        return None
+
+    # 时长提取（秒）
+    duration = stream_dur if stream_dur > 0 else live_dur
+    if duration <= 0:
+        raw_d = (video.get("capa") or {}).get("duration") or ((video.get("media") or {}).get("video") or {}).get("duration")
+        if isinstance(raw_d, (int, float)) and raw_d > 0:
+            duration = float(raw_d)
+
+    # 标题与作者
+    raw_title = clean_title(note_obj.get("title") or "")
+    if not raw_title:
+        desc = str(note_obj.get("desc") or "").strip()
+        first_line = desc.splitlines()[0] if desc else ""
+        # 去除小红书话题标记 "[话题]#"
+        first_line = re.sub(r"#[^\s#]+\[话题\]#", "", first_line).strip()
+        raw_title = clean_title(first_line)[:60]
+    if not raw_title:
+        raw_title = note_id or "小红书视频"
+
+    user_obj = note_obj.get("user") if isinstance(note_obj.get("user"), dict) else {}
+    author = clean_title(user_obj.get("nickName") or user_obj.get("nickname") or "")
+    display_title = f"{author} - {raw_title}" if author and author not in raw_title else raw_title
+
+    # 封面提取
+    cover = ""
+    if image_list and isinstance(image_list[0], dict):
+        img0 = image_list[0]
+        cover = img0.get("urlDefault") or img0.get("url") or img0.get("urlPre") or ""
+        if not cover and isinstance(img0.get("infoList"), list):
+            for info in img0["infoList"]:
+                if isinstance(info, dict) and info.get("url"):
+                    cover = info["url"]
+                    break
+    cover = normalize_cover_url(cover)
+
+    return {
+        "id": note_id,
+        "type": note_type or ("video" if (origin_urls or stream_urls) else "livephoto"),
+        "title": display_title,
+        "author": author,
+        "duration": round(duration, 1) if duration > 0 else 0,
+        "cover": cover,
+        "origin_urls": origin_urls,
+        "video_urls": candidates,
+        "url": candidates[0],
+    }
+
+
+def probe_url_playable(url: str, ua: str = UA_MOBILE, timeout: int = 5) -> bool:
+    """快速探测候选直链是否可读 (HTTP 200/206)。"""
+    u = normalize_url(url)
+    if not u:
+        return False
+    curl_bin = shutil.which("curl")
+    if curl_bin and os.name == "posix":
+        cmd = [
+            curl_bin,
+            "-4",
+            "-sS",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "--max-time",
+            str(max(3, int(timeout))),
+            "-r",
+            "0-1023",
+            "-A",
+            ua,
+            "-H",
+            f"Referer: {REFERER}",
+            u,
+        ]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=max(4, int(timeout) + 2))
+            code = (p.stdout or "").strip()
+            return code in ("200", "206")
+        except Exception:
+            return False
+
+    req = urllib.request.Request(
+        u,
+        headers={
+            "User-Agent": ua,
+            "Referer": REFERER,
+            "Range": "bytes=0-1023",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return int(resp.status or 0) in (200, 206)
+    except urllib.error.HTTPError as e:
+        return int(e.code) in (200, 206)
+    except Exception:
+        return False
+
+
+def pick_playable_url(candidates: list[str], ua: str = UA_MOBILE) -> str:
+    """从候选直链列表中优先挑选首个可访问地址（保障高音质 originVideoKey 优先）。"""
+    seen = []
+    for u in candidates or []:
+        nu = normalize_url(u)
+        if nu and nu not in seen:
+            seen.append(nu)
+    if not seen:
+        return ""
+    if len(seen) == 1:
+        return seen[0]
+    for u in seen[:5]:
+        if probe_url_playable(u, ua=ua, timeout=5):
+            return u
+    return seen[0]
+
+
+def _extract_id_from_url(url: str) -> tuple[str, str]:
+    """从规范化 URL 提取 (kind: 'video'|'user', id_24hex)。"""
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return "", ""
+    path = parsed.path or ""
+
+    # 1. /user/profile/<uid>/<note_id> -> 单条笔记 (优先匹配两段 24-hex)
+    m_up_note = re.search(r"/user/profile/([0-9a-fA-F]{24})/([0-9a-fA-F]{24})(?:[/?#]|$)", path)
+    if m_up_note:
+        return "video", m_up_note.group(2).lower()
+
+    # 2. /explore/<note_id> 或 /discovery/item/<note_id>
+    m_note = re.search(r"/(?:explore|discovery/item)/([0-9a-fA-F]{24})(?:[/?#]|$)", path)
+    if m_note:
+        return "video", m_note.group(1).lower()
+
+    # 3. /user/profile/<uid> -> 博主主页
+    m_user = re.search(r"/user/profile/([0-9a-fA-F]{24})(?:[/?#]|$)", path)
+    if m_user:
+        return "user", m_user.group(1).lower()
+
+    # 4. /login?redirectPath=... 嵌套 URL 还原
+    qs = urllib.parse.parse_qs(parsed.query)
+    redir = (qs.get("redirectPath") or qs.get("originalUrl") or [""])[0]
+    if redir:
+        unquoted = urllib.parse.unquote(redir)
+        if unquoted != url and "xiaohongshu.com" in unquoted or "rednote.com" in unquoted:
+            return _extract_id_from_url(unquoted)
+
+    return "", ""
+
+
+def _build_canonical_url(kind: str, item_id: str, source_url: str = "") -> str:
+    """保留带 xsec_token 的有效源链接，否则构造标准 URL。"""
+    su = normalize_url(source_url)
+    if su and item_id in su.lower() and "/login" not in su and "/404" not in su:
+        parsed = urllib.parse.urlparse(su)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            # 统一域名为 https，并保留查询参数（xsec_token / xsec_source 等）
+            qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+            keep_q = {}
+            for k in ("xsec_token", "xsec_source"):
+                if k in qs and qs[k]:
+                    keep_q[k] = qs[k][0]
+            q_str = urllib.parse.urlencode(keep_q)
+            base_path = f"/user/profile/{item_id}" if kind == "user" else f"/discovery/item/{item_id}"
+            return f"https://www.xiaohongshu.com{base_path}" + (f"?{q_str}" if q_str else "")
+    if kind == "user":
+        return f"https://www.xiaohongshu.com/user/profile/{item_id}"
+    return f"https://www.xiaohongshu.com/discovery/item/{item_id}"
+
+
+def parse_xhs_input(raw: str, prefer_kind: str = "") -> tuple[str, str, str]:
+    """
+    智能解析用户输入。
+    返回: (kind: 'video'|'user', clean_id: 24位小写hex, source_url: 尽量保留 xsec_token 的 URL)
+    """
+    text = str(raw or "").strip().strip("'\"")
+    if not text:
+        die("输入为空", 24)
+
+    # 1. 内部前缀 video:<24hex> / user:<24hex>
+    m_pref = re.fullmatch(r"(video|user):([0-9a-fA-F]{24})", text, re.I)
+    if m_pref:
+        k = m_pref.group(1).lower()
+        cid = m_pref.group(2).lower()
+        cached = load_meta_cache().get(cid) or {}
+        return k, cid, cached.get("source_url") or _build_canonical_url(k, cid)
+
+    # 2. 提取 URL（兼容手机分享长文案、裸域名与短链）
+    url = extract_xhs_url_from_text(text)
+    if url:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        # 短链 xhslink.com / xhslink.cn 需先跟随重定向拿到真实路径和 xsec_token
+        if host in ("xhslink.com", "xhslink.cn") or host.endswith(".xhslink.com") or host.endswith(".xhslink.cn"):
+            try:
+                code, final_url, body = http_fetch(url, ua=UA_MOBILE, cookie=get_cookie(), timeout=12)
+            except Exception as e:
+                die(f"无法展开小红书短链 ({url}): {e}", 23)
+            if code == 404:
+                die(f"小红书短链已失效或不存在 (404): {url}", 22)
+            kind, cid = _extract_id_from_url(final_url)
+            if not cid:
+                # 兜底从 HTML body 查找重定向链接
+                m_body = re.search(r"https?://(?:www\.)?(?:xiaohongshu|rednote)\.com/(?:explore|discovery/item|user/profile)/[^\s\"'<>]+", body)
+                if m_body:
+                    kind, cid = _extract_id_from_url(m_body.group(0))
+                    final_url = m_body.group(0)
+            if not cid:
+                die(f"未能从小红书短链识别有效笔记或博主 ID: {url}", 22)
+            src_u = _build_canonical_url(kind, cid, final_url)
+            if kind == "video":
+                save_meta_cache({cid: {"id": cid, "source_url": src_u}})
+            return kind, cid, src_u
+
+        # 标准 xiaohongshu.com / rednote.com 链接
+        kind, cid = _extract_id_from_url(url)
+        if not cid:
+            die(f"未能识别有效的小红书笔记或博主 ID: {url}", 24)
+        src_u = _build_canonical_url(kind, cid, url)
+        if kind == "video":
+            save_meta_cache({cid: {"id": cid, "source_url": src_u}})
+        return kind, cid, src_u
+
+    # 3. 纯 24 位十六进制 ID
+    if HEX24_RE.fullmatch(text):
+        cid = text.lower()
+        k = prefer_kind if prefer_kind in ("video", "user") else "video"
+        cached = load_meta_cache().get(cid) or {}
+        src_u = cached.get("source_url") or _build_canonical_url(k, cid)
+        return k, cid, src_u
+
+    die(f"无法识别的小红书链接或 ID: {text[:80]}（支持 xiaohongshu.com / rednote.com / xhslink.com / xhslink.cn 或 24 位 ID）", 24)
+
+
+def _fetch_via_ytdlp(url: str, note_id: str) -> dict | None:
+    """使用系统 yt-dlp 作为兜底解析器。"""
+    if not (os.path.isfile(YT_DLP) and os.access(YT_DLP, os.X_OK)):
+        return None
+    cmd = [YT_DLP, "-J", "--no-warnings", "--no-playlist", url]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        info = json.loads(proc.stdout)
+        fmts = info.get("formats") or []
+        urls = []
+        for fmt in sorted(
+            fmts,
+            key=lambda f: (
+                0 if f.get("acodec") not in (None, "none") else 1,
+                -(f.get("abr") or 0),
+                (f.get("vbr") or f.get("tbr") or 999999),
+            ),
+        ):
+            u = normalize_url(fmt.get("url") or "")
+            if u and u not in urls:
+                urls.append(u)
+        if not urls and info.get("url"):
+            urls.append(normalize_url(info["url"]))
+        if not urls:
+            return None
+        title = clean_title(info.get("title") or note_id, default=note_id)
+        author = clean_title(info.get("uploader") or "")
+        display_title = f"{author} - {title}" if author and author not in title else title
+        cover = normalize_cover_url(info.get("thumbnail") or "")
+        dur = float(info.get("duration") or 0)
+        return {
+            "id": note_id,
+            "type": "video",
+            "title": display_title,
+            "author": author,
+            "duration": round(dur, 1) if dur > 0 else 0,
+            "cover": cover,
+            "origin_urls": [],
+            "video_urls": urls,
+            "url": urls[0],
+        }
+    except Exception:
+        return None
+
+
+def fetch_note_info(note_id: str, source_url: str = "", force_refresh: bool = False) -> dict:
+    """
+    解析小红书笔记视频直链与元数据。
+    策略链: 缓存 -> (Cookie 桌面 UA) -> 匿名 Mobile Safari UA -> (无 token 重试) -> (可选代理) -> (yt-dlp 兜底)
+    """
+    nid = str(note_id or "").strip().lower()
+    if not HEX24_RE.fullmatch(nid):
+        die(f"非法的小红书笔记 ID: {note_id}", 24)
+
+    cache = load_meta_cache()
+    cached = cache.get(nid) if isinstance(cache.get(nid), dict) else {}
+    now = int(time.time())
+    best_source_url = _build_canonical_url("video", nid, source_url or cached.get("source_url") or "")
+
+    if (
+        not force_refresh
+        and cached.get("video_urls")
+        and now - int(cached.get("url_ts") or 0) < META_TTL_SEC
+    ):
+        res = dict(cached)
+        res["id"] = nid
+        res["source_url"] = best_source_url
+        if not res.get("url"):
+            res["url"] = res["video_urls"][0]
+        return res
+
+    cookie = get_cookie()
+    plain_url = f"https://www.xiaohongshu.com/discovery/item/{nid}"
+    explore_url = f"https://www.xiaohongshu.com/explore/{nid}"
+    attempts = []
+
+    if cookie:
+        target = best_source_url.replace("/discovery/item/", "/explore/") if "/discovery/item/" in best_source_url else explore_url
+        attempts.append(("desktop_cookie", target, UA_DESKTOP, cookie, ""))
+        if target != best_source_url:
+            attempts.append(("mobile_cookie", best_source_url, UA_MOBILE, cookie, ""))
+
+    attempts.append(("mobile_anon", best_source_url, UA_MOBILE, "", ""))
+    if best_source_url != plain_url:
+        attempts.append(("mobile_plain", plain_url, UA_MOBILE, "", ""))
+
+    proxy = get_fallback_proxy()
+    if proxy:
+        attempts.append(("mobile_proxy", best_source_url, UA_MOBILE, cookie, proxy))
+
+    saw_normal_note = False
+    saw_sec_block = False
+    last_err = ""
+
+    for label, target_url, ua, ck, px in attempts:
+        try:
+            code, final_url, body = http_fetch(target_url, ua=ua, cookie=ck, proxy=px, timeout=HTTP_TIMEOUT)
+        except Exception as e:
+            last_err = str(e)
+            continue
+
+        if "/404/sec_" in final_url or "error_code=300031" in final_url:
+            saw_sec_block = True
+            continue
+        if "/login" in final_url and not body:
+            saw_sec_block = True
+            continue
+
+        state = parse_initial_state(body)
+        note_obj = extract_note_from_state(state, nid)
+        if not note_obj:
+            if code >= 400:
+                last_err = f"HTTP {code}"
+            continue
+
+        media = extract_media_candidates(note_obj, fallback_id=nid)
+        if media:
+            media["source_url"] = best_source_url
+            media["url_ts"] = now
+            save_meta_cache({nid: media})
+            return media
+
+        ntype = str(note_obj.get("type") or "").strip().lower()
+        if ntype == "normal":
+            saw_normal_note = True
+            # 若明确拿到完整笔记对象且为纯图文，立即停止无意义重试
+            break
+
+    if saw_normal_note:
+        die("该小红书笔记为纯图文笔记，不含视频/音频轨道", 22)
+
+    # yt-dlp 兜底
+    yt_info = _fetch_via_ytdlp(best_source_url, nid)
+    if yt_info:
+        yt_info["source_url"] = best_source_url
+        yt_info["url_ts"] = now
+        save_meta_cache({nid: yt_info})
+        return yt_info
+
+    # 若有旧缓存直链且未被确认删除，尝试回退旧缓存
+    if cached.get("video_urls"):
+        res = dict(cached)
+        res["id"] = nid
+        res["source_url"] = best_source_url
+        if not res.get("url"):
+            res["url"] = res["video_urls"][0]
+        return res
+
+    if saw_sec_block:
+        die("该小红书笔记访问受限（可能缺少有效 xsec_token、已删除/私密，或需配置小红书 Cookie）", 22)
+    if last_err:
+        die(f"抓取小红书笔记失败 ({nid}): {last_err}", 23)
+    die(f"未能从小红书笔记提取到可用视频流（可能已删除、私密或为纯图文）: {nid}", 22)
+
+
+def fetch_user_videos(user_id: str, source_url: str = "") -> list[dict]:
+    """拉取博主主页的视频笔记列表（匿名模式下若笔记 ID 被混淆为非 24 位 hex，退出码 22 并提示）。"""
+    uid = str(user_id or "").strip().lower()
+    if not HEX24_RE.fullmatch(uid):
+        die(f"非法的小红书博主 ID: {user_id}", 24)
+
+    cookie = get_cookie()
+    target_url = _build_canonical_url("user", uid, source_url)
+    attempts = []
+    if cookie:
+        attempts.append(("desktop_cookie", UA_DESKTOP, cookie, ""))
+    attempts.append(("mobile_anon", UA_MOBILE, "", ""))
+    proxy = get_fallback_proxy()
+    if proxy:
+        attempts.append(("mobile_proxy", UA_MOBILE, cookie, proxy))
+
+    raw_items = []
+    author_fallback = ""
+    last_err = ""
+    for _, ua, ck, px in attempts:
+        try:
+            code, final_url, body = http_fetch(target_url, ua=ua, cookie=ck, proxy=px, timeout=HTTP_TIMEOUT)
+        except Exception as e:
+            last_err = str(e)
+            continue
+        if "/login" in final_url or "/404" in final_url:
+            continue
+        state = parse_initial_state(body)
+        if not state:
+            continue
+
+        # 桌面端结构: state.user.notes (嵌套数组)
+        user_store = state.get("user") if isinstance(state.get("user"), dict) else {}
+        notes_nested = user_store.get("notes") if isinstance(user_store.get("notes"), list) else []
+        if notes_nested:
+            user_page = user_store.get("userPageData") if isinstance(user_store.get("userPageData"), dict) else {}
+            author_fallback = clean_title(((user_page.get("basicInfo") or {}).get("nickname")) or "")
+            for grp in notes_nested:
+                if isinstance(grp, list):
+                    raw_items.extend(grp)
+                elif isinstance(grp, dict):
+                    raw_items.append(grp)
+            if raw_items:
+                break
+
+        # 移动端结构: state.profile.noteData (数组)
+        prof = state.get("profile") if isinstance(state.get("profile"), dict) else {}
+        prof_notes = prof.get("noteData") if isinstance(prof.get("noteData"), list) else []
+        if prof_notes:
+            author_fallback = clean_title(((prof.get("userInfo") or {}).get("nickname")) or "")
+            raw_items.extend(prof_notes)
+            break
+
+    if not raw_items:
+        if last_err:
+            die(f"抓取小红书博主主页失败 ({uid}): {last_err}", 23)
+        die(f"未能读取小红书博主主页笔记列表（可能需配置小红书 Cookie）: {uid}", 22)
+
+    valid = []
+    obfuscated_count = 0
+    cache_batch = {}
+    for it in raw_items:
+        if not isinstance(it, dict):
+            continue
+        nc = it.get("noteCard") if isinstance(it.get("noteCard"), dict) else it
+        ntype = str(nc.get("type") or it.get("type") or "").strip().lower()
+        if ntype and ntype != "video":
+            continue
+        nid = str(it.get("id") or nc.get("noteId") or nc.get("id") or "").strip().lower()
+        if not nid:
+            continue
+        if not HEX24_RE.fullmatch(nid):
+            obfuscated_count += 1
+            continue
+        title = clean_title(nc.get("displayTitle") or nc.get("title") or nid, default=nid)
+        user_obj = nc.get("user") if isinstance(nc.get("user"), dict) else {}
+        author = clean_title(user_obj.get("nickname") or user_obj.get("nickName") or author_fallback)
+        display_title = f"{author} - {title}" if author and author not in title else title
+        xsec = str(it.get("xsecToken") or it.get("xsec_token") or nc.get("xsecToken") or "").strip()
+        note_url = f"https://www.xiaohongshu.com/discovery/item/{nid}"
+        if xsec:
+            note_url += "?" + urllib.parse.urlencode({"xsec_token": xsec, "xsec_source": "pc_user"})
+        cov_obj = nc.get("cover") if isinstance(nc.get("cover"), dict) else {}
+        cover = normalize_cover_url(cov_obj.get("urlDefault") or cov_obj.get("url") or "")
+        entry = {
+            "id": nid,
+            "title": display_title,
+            "author": author,
+            "source_url": note_url,
+            "cover": cover,
+        }
+        valid.append(entry)
+        cache_batch[nid] = entry
+
+    if not valid:
+        if obfuscated_count > 0:
+            die(
+                "匿名模式下小红书博主主页笔记 ID 被混淆，请配置小红书 Cookie 后重试，或直接粘贴单条视频分享链接",
+                22,
+            )
+        die("该小红书博主主页未找到公开视频笔记", 22)
+
+    save_meta_cache(cache_batch)
+    return valid
+
+
+def parse_ss_seconds(ss: str) -> int:
+    """将 HH:MM:SS / MM:SS / 纯秒数 解析为整数秒。"""
+    if not ss:
+        return 0
+    parts = str(ss).strip().split(":")
+    try:
+        if len(parts) == 1:
+            return max(0, int(float(parts[0])))
+        if len(parts) == 2:
+            return max(0, int(parts[0]) * 60 + int(float(parts[1])))
+        if len(parts) == 3:
+            return max(0, int(parts[0]) * 3600 + int(parts[1]) * 60 + int(float(parts[2])))
+    except ValueError:
+        pass
+    return 0
+
+
+def read_play_speed() -> tuple[float, str]:
+    """读取电台当前播放倍速 (0.5 ~ 3.0) 并生成 atempo 滤镜。"""
+    for sp_path in ("/var/lib/radiod/play_speed", "/run/radiod/play_speed"):
+        try:
+            if os.path.exists(sp_path):
+                with open(sp_path, "r", encoding="utf-8") as f:
+                    v = float(f.read().strip())
+                if 0.5 <= v <= 3.0:
+                    af = ""
+                    if abs(v - 1.0) >= 0.01:
+                        af = f"atempo=2.0,atempo={round(v / 2.0, 4)}" if v > 2.0 else f"atempo={v}"
+                    return v, af
+                break
+        except Exception:
+            pass
+    return 1.0, ""
+
+
+# ── CLI 子命令实现 ─────────────────────────────────────────────────────────
+
+def cmd_resolve(args: list[str]):
+    if not args:
+        die("用法: xiaohongshu-helper resolve <链接/分享文案/24位ID> [video|user]", 24)
+    prefer = ""
+    raw_parts = list(args)
+    if len(raw_parts) >= 2 and raw_parts[-1].lower() in ("video", "user"):
+        prefer = raw_parts.pop().lower()
+    raw = " ".join(raw_parts).strip()
+    kind, item_id, src_url = parse_xhs_input(raw, prefer_kind=prefer)
+    print(json.dumps({"type": kind, "id": item_id, "url": src_url, "raw": raw}, ensure_ascii=False))
+
+
+def cmd_resolve_url(args: list[str]):
+    if not args:
+        die("用法: xiaohongshu-helper resolve-url <视频链接/ID>", 24)
+    raw = " ".join(args).strip()
+    kind, item_id, src_url = parse_xhs_input(raw, prefer_kind="video")
+    if kind == "user":
+        videos = fetch_user_videos(item_id, src_url)
+        info = fetch_note_info(videos[0]["id"], videos[0].get("source_url") or "")
+    else:
+        info = fetch_note_info(item_id, src_url)
+    url = pick_playable_url(info.get("video_urls") or [info.get("url", "")])
+    if not url:
+        die(f"未找到可用视频直链: {item_id}", 22)
+    print(url)
+
+
+def cmd_cover(args: list[str]):
+    if not args:
+        sys.exit(24)
+    raw = " ".join(args).strip()
+    kind, item_id, src_url = parse_xhs_input(raw, prefer_kind="video")
+    if kind != "video":
+        sys.exit(22)
+    cached = load_meta_cache().get(item_id) or {}
+    if cached.get("cover"):
+        print(normalize_cover_url(cached["cover"]))
+        return
+    info = fetch_note_info(item_id, src_url)
+    if info.get("cover"):
+        print(normalize_cover_url(info["cover"]))
+
+
+def cmd_list_video(args: list[str]):
+    if not args:
+        die("用法: xiaohongshu-helper list video <视频链接/短链/文案/ID>", 24)
+    raw = " ".join(args).strip()
+    kind, item_id, src_url = parse_xhs_input(raw, prefer_kind="video")
+    if kind == "user":
+        return cmd_list_user([src_url])
+    info = fetch_note_info(item_id, src_url)
+    print(f"{info['id']} {info['title']}")
+
+
+def cmd_list_user(args: list[str]):
+    if not args:
+        die("用法: xiaohongshu-helper list user <博主主页链接/ID>", 24)
+    raw = " ".join(args).strip()
+    kind, item_id, src_url = parse_xhs_input(raw, prefer_kind="user")
+    if kind == "video":
+        return cmd_list_video([src_url])
+    videos = fetch_user_videos(item_id, src_url)
+    for v in videos:
+        print(f"{v['id']} {v['title']}")
+
+
+def cmd_cookie_set(args: list[str]):
+    cookie = " ".join(args).strip()
+    if not cookie:
+        die("Cookie 不能为空", 24)
+    parent = os.path.dirname(COOKIE_FILE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{COOKIE_FILE}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(cookie + "\n")
+        os.chmod(tmp, 0o666)
+        os.replace(tmp, COOKIE_FILE)
+        os.chmod(COOKIE_FILE, 0o666)
+    except OSError as e:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        die(f"写入 Cookie 失败: {e}", 23)
+    s = cookie_summary(cookie)
+    note = "（已检测 web_session/a1，可支持高清与博主主页展开）" if (s["has_web_session"] or s["has_a1"]) else "（未检测到 web_session/a1，请确认粘贴的是完整 Cookie）"
+    print(f"已保存小红书 Cookie ({s['masked']}, {s['length']} 字符) {note}")
+
+
+def cmd_cookie_clear():
+    if os.path.exists(COOKIE_FILE):
+        try:
+            os.unlink(COOKIE_FILE)
+        except OSError as e:
+            die(f"清除 Cookie 失败: {e}", 23)
+    print("已清除小红书 Cookie，当前恢复免登录匿名模式")
+
+
+def cmd_status():
+    s = cookie_summary(get_cookie())
+    if s["configured"]:
+        flags = []
+        if s["has_web_session"]:
+            flags.append("web_session")
+        if s["has_a1"]:
+            flags.append("a1")
+        flag_str = "/".join(flags) if flags else "未检出关键字段"
+        print(f"小红书 Cookie 已配置 ({s['masked']}, 字段: {flag_str})")
+    else:
+        print("免登录匿名模式（公开视频笔记可直连播放；博主主页展开需可选配置 Cookie）")
+
+
+class _IPv4HTTPConnection(http.client.HTTPConnection):
+    """强制使用 IPv4 连接，规避部分 CDN 的 IPv6 AAAA 在 VPS 上 TLS 挂起。"""
+
+    def connect(self):
+        infos = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+        last_err = None
+        for af, socktype, proto, _, sa in infos:
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                sock.settimeout(self.timeout)
+                sock.connect(sa)
+                self.sock = sock
+                return
+            except OSError as e:
+                last_err = e
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        raise last_err or OSError(f"IPv4 connect failed: {self.host}:{self.port}")
+
+
+class _IPv4HTTPSConnection(http.client.HTTPSConnection):
+    """强制使用 IPv4 的 HTTPS 连接。"""
+
+    def connect(self):
+        infos = socket.getaddrinfo(self.host, self.port, socket.AF_INET, socket.SOCK_STREAM)
+        last_err = None
+        for af, socktype, proto, _, sa in infos:
+            sock = None
+            try:
+                sock = socket.socket(af, socktype, proto)
+                sock.settimeout(self.timeout)
+                sock.connect(sa)
+                self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+                return
+            except OSError as e:
+                last_err = e
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        raise last_err or OSError(f"IPv4 TLS connect failed: {self.host}:{self.port}")
+
+
+def _make_ipv4_conn(parsed: urllib.parse.SplitResult | urllib.parse.ParseResult, timeout: float = 8.0):
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if parsed.scheme == "https":
+        return _IPv4HTTPSConnection(parsed.hostname, port, timeout=timeout, context=_SSL_CTX)
+    return _IPv4HTTPConnection(parsed.hostname, port, timeout=timeout)
+
+
+class _ConnPool:
+    """线程局部 HTTP/HTTPS Keep-Alive 连接池。"""
+
+    def __init__(self):
+        self._tls = threading.local()
+
+    def _get_map(self) -> dict:
+        pool = getattr(self._tls, "conns", None)
+        if pool is None:
+            pool = {}
+            self._tls.conns = pool
+        return pool
+
+    def get(self, url: str, timeout: float = 8.0):
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        key = (parsed.scheme, parsed.hostname, port)
+        pool = self._get_map()
+        conn = pool.get(key)
+        if conn is None:
+            conn = _make_ipv4_conn(parsed, timeout=timeout)
+            pool[key] = conn
+        return key, parsed, conn
+
+    def drop(self, key):
+        pool = self._get_map()
+        conn = pool.pop(key, None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def prioritize_stream_candidates(
+    candidates: list[str],
+    origin_urls: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """
+    将候选直链分类并按稳定优先级重排（兼容旧元数据缓存中 bd 排首位的情况）:
+      - ordered_origin_urls: sns-v28.rednotecdn.com -> sns-video-bd.xhscdn.com -> sns-video-qc.xhscdn.com -> 其余 origin
+      - ordered_stream_urls: /stream/ 转码流，同路径优先 sns-v28 / sns-video-default，sns-v11 置后
+    """
+    origin_set = {normalize_url(u) for u in (origin_urls or []) if normalize_url(u)}
+    all_urls = []
+    for u in list(origin_urls or []) + list(candidates or []):
+        nu = normalize_url(u)
+        if nu and nu not in all_urls:
+            all_urls.append(nu)
+
+    origins = []
+    streams = []
+    for u in all_urls:
+        parsed = urllib.parse.urlparse(u)
+        path = parsed.path or ""
+        if "/stream/" in path:
+            streams.append(u)
+        elif u in origin_set or not path.endswith(".mp4"):
+            origins.append(u)
+        else:
+            streams.append(u)
+
+    def _origin_rank(url: str) -> int:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if host == "sns-v28.rednotecdn.com":
+            return 0
+        if host == "sns-video-bd.xhscdn.com":
+            return 1
+        if host == "sns-video-qc.xhscdn.com":
+            return 2
+        return 3
+
+    def _stream_rank(url: str) -> int:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if host == "sns-v28.rednotecdn.com":
+            return 0
+        if host == "sns-video-default.rednotecdn.com":
+            return 1
+        if host == "sns-v11.rednotecdn.com":
+            return 3
+        return 2
+
+    # Python sort is stable, preserving relative stream audioBitrate/videoBitrate order across distinct paths
+    origins_sorted = sorted(origins, key=_origin_rank)
+    path_order = {}
+    for u in streams:
+        p = urllib.parse.urlparse(u).path or u
+        if p not in path_order:
+            path_order[p] = len(path_order)
+    streams_sorted = sorted(streams, key=lambda u: (path_order[urllib.parse.urlparse(u).path or u], _stream_rank(u)))
+    return origins_sorted, streams_sorted
+
+
+def _mp4_box(typ: bytes, payload: bytes) -> bytes:
+    return struct.pack(">I4s", 8 + len(payload), typ) + payload
+
+
+def iter_mp4_boxes(data: bytes, start: int = 0, end: int | None = None):
+    """迭代 MP4 容器内的 box，产出 (box_type_str, box_start, payload_start, box_end)。"""
+    if end is None:
+        end = len(data)
+    pos = start
+    while pos + 8 <= end:
+        sz, typ = struct.unpack(">I4s", data[pos:pos + 8])
+        hlen = 8
+        if sz == 1:
+            if pos + 16 > end:
+                break
+            sz = struct.unpack(">Q", data[pos + 8:pos + 16])[0]
+            hlen = 16
+        elif sz == 0:
+            sz = end - pos
+        if sz < hlen or pos + sz > end:
+            break
+        yield typ.decode("latin1"), pos, pos + hlen, pos + sz
+        pos += sz
+
+
+def find_mp4_boxes(data: bytes, path: list[str], start: int = 0, end: int | None = None) -> list[tuple[int, int]]:
+    """按层级路径查找 MP4 box 的 payload 区间列表 [(payload_start, box_end), ...]。"""
+    if end is None:
+        end = len(data)
+    cur = [(start, end)]
+    for name in path:
+        nxt = []
+        for s, e in cur:
+            for t, _, cs, ce in iter_mp4_boxes(data, s, e):
+                if t == name:
+                    nxt.append((cs, ce))
+        cur = nxt
+    return cur
+
+
+def fetch_mp4_moov(
+    url: str,
+    timeout: float = 10.0,
+    stop_event: threading.Event | None = None,
+) -> tuple[int, bytes] | None:
+    """仅通过少量 HTTP Range 请求拉取 MP4 顶层 moov box，返回 (total_size, moov_payload)。"""
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower()
+    path = parsed.path + (("?" + parsed.query) if parsed.query else "")
+    base_hdrs = {
+        "User-Agent": UA_MOBILE,
+        "Referer": REFERER,
+        "Connection": "keep-alive",
+    }
+    conn = None
+    try:
+        conn = _make_ipv4_conn(parsed, timeout=timeout)
+
+        def fetch_range(start_off: int, end_off: int) -> tuple[int, str, bytes]:
+            if stop_event is not None and stop_event.is_set():
+                return 0, "", b""
+            hdrs = dict(base_hdrs)
+            hdrs["Range"] = f"bytes={start_off}-{end_off}"
+            conn.request("GET", path, headers=hdrs)
+            resp = conn.getresponse()
+            body = resp.read()
+            cr = resp.getheader("Content-Range") or ""
+            return int(resp.status or 0), cr, body
+
+        st, cr, b0 = fetch_range(0, 65535)
+        if st != 206 or "/" not in cr or not b0:
+            return None
+        try:
+            total = int(cr.rsplit("/", 1)[-1].strip())
+        except ValueError:
+            return None
+        if total <= 0:
+            return None
+
+        pos = 0
+        for _ in range(32):
+            if stop_event is not None and stop_event.is_set():
+                return None
+            if pos >= total:
+                return None
+            if pos + 16 <= len(b0):
+                hdr = b0[pos:pos + 16]
+            else:
+                # CloudFront (sns-v28) 对 >2GB 文件尾偏移 Range 会超时，立即放弃以便使用 bd
+                if "sns-v28.rednotecdn.com" in host and pos > CLOUDFRONT_MAX_OFFSET:
+                    return None
+                st2, _, hdr = fetch_range(pos, min(pos + 15, total - 1))
+                if st2 != 206:
+                    return None
+            if len(hdr) < 8:
+                return None
+            sz, typ = struct.unpack(">I4s", hdr[:8])
+            hlen = 8
+            if sz == 1:
+                if len(hdr) < 16:
+                    return None
+                sz = struct.unpack(">Q", hdr[8:16])[0]
+                hlen = 16
+            elif sz == 0:
+                sz = total - pos
+            if sz < hlen or pos + sz > total:
+                return None
+            if typ == b"moov":
+                if sz > MOOV_MAX_BYTES:
+                    return None
+                if pos + sz <= len(b0):
+                    return total, b0[pos + hlen:pos + sz]
+                if "sns-v28.rednotecdn.com" in host and total > CLOUDFRONT_MAX_OFFSET:
+                    return None
+                st3, _, moov_body = fetch_range(pos + hlen, pos + sz - 1)
+                if st3 == 206 and len(moov_body) == sz - hlen:
+                    return total, moov_body
+                return None
+            pos += sz
+        return None
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def race_fetch_mp4_moov(urls: list[str], timeout: float = 12.0) -> tuple[str, int, bytes] | None:
+    """并发竞速前 3 个 CDN 候选获取 MP4 moov，首个成功立即返回 (winner_url, total_size, moov_bytes)。"""
+    targets = [u for u in (urls or []) if u][:3]
+    if not targets:
+        return None
+    if len(targets) == 1:
+        res = fetch_mp4_moov(targets[0], timeout=timeout)
+        return (targets[0], res[0], res[1]) if res else None
+
+    done_event = threading.Event()
+    executor = ThreadPoolExecutor(max_workers=len(targets))
+    fut_to_url = {
+        executor.submit(fetch_mp4_moov, u, timeout, done_event): u
+        for u in targets
+    }
+    try:
+        for fut in as_completed(fut_to_url, timeout=timeout):
+            u = fut_to_url[fut]
+            try:
+                res = fut.result()
+            except Exception:
+                res = None
+            if res is not None:
+                done_event.set()
+                return u, res[0], res[1]
+    except Exception:
+        pass
+    finally:
+        done_event.set()
+        executor.shutdown(wait=False, cancel_futures=True)
+    return None
+
+
+def parse_mp4_audio_tracks(moov: bytes) -> list[dict]:
+    """
+    解析 MP4 moov 中可解码的音轨列表（跳过 apac 等不支持编码，不支持 mvex 分段 MP4）。
+    按 (mp4a 优先, total_bytes 降序) 排序。
+    """
+    if not moov or find_mp4_boxes(moov, ["mvex"]):
+        return []
+
+    tracks = []
+    audio_idx = -1
+    for ts, te in find_mp4_boxes(moov, ["trak"]):
+        hdlrs = find_mp4_boxes(moov, ["mdia", "hdlr"], ts, te)
+        if not hdlrs:
+            continue
+        hs, he = hdlrs[0]
+        if he - hs < 12 or moov[hs + 8:hs + 12] != b"soun":
+            continue
+        audio_idx += 1
+
+        mdhds = find_mp4_boxes(moov, ["mdia", "mdhd"], ts, te)
+        if not mdhds:
+            continue
+        ms, me = mdhds[0]
+        if me - ms < 16:
+            continue
+        ver = moov[ms]
+        if ver == 1:
+            if me - ms < 24:
+                continue
+            timescale = struct.unpack(">I", moov[ms + 20:ms + 24])[0]
+        else:
+            timescale = struct.unpack(">I", moov[ms + 12:ms + 16])[0]
+        if timescale <= 0:
+            continue
+
+        stbls = find_mp4_boxes(moov, ["mdia", "minf", "stbl"], ts, te)
+        if not stbls:
+            continue
+        ss, se = stbls[0]
+
+        stsds = find_mp4_boxes(moov, ["stsd"], ss, se)
+        if not stsds:
+            continue
+        sd_s, sd_e = stsds[0]
+        if sd_e - sd_s < 16:
+            continue
+        codec = moov[sd_s + 12:sd_s + 16]
+        if codec not in SUPPORTED_AUDIO_CODECS:
+            continue
+        stsd_raw = moov[sd_s:sd_e]
+
+        stts_boxes = find_mp4_boxes(moov, ["stts"], ss, se)
+        stts = []
+        if stts_boxes:
+            a, b = stts_boxes[0]
+            if b - a >= 8:
+                cnt = struct.unpack(">I", moov[a + 4:a + 8])[0]
+                max_cnt = (b - a - 8) // 8
+                for i in range(min(cnt, max_cnt)):
+                    stts.append(struct.unpack(">II", moov[a + 8 + i * 8:a + 16 + i * 8]))
+
+        stsz_boxes = find_mp4_boxes(moov, ["stsz"], ss, se)
+        if not stsz_boxes:
+            continue
+        a, b = stsz_boxes[0]
+        if b - a < 12:
+            continue
+        def_sz, n_samp = struct.unpack(">II", moov[a + 4:a + 12])
+        if n_samp == 0:
+            continue
+        if def_sz > 0:
+            sample_sizes = [def_sz] * n_samp
+        else:
+            if b - a < 12 + 4 * n_samp:
+                continue
+            sample_sizes = list(struct.unpack(f">{n_samp}I", moov[a + 12:a + 12 + 4 * n_samp]))
+
+        stco = find_mp4_boxes(moov, ["stco"], ss, se)
+        co64 = find_mp4_boxes(moov, ["co64"], ss, se)
+        if stco:
+            a, b = stco[0]
+            if b - a < 8:
+                continue
+            cnt = struct.unpack(">I", moov[a + 4:a + 8])[0]
+            if b - a < 8 + 4 * cnt:
+                continue
+            offsets = list(struct.unpack(f">{cnt}I", moov[a + 8:a + 8 + 4 * cnt]))
+        elif co64:
+            a, b = co64[0]
+            if b - a < 8:
+                continue
+            cnt = struct.unpack(">I", moov[a + 4:a + 8])[0]
+            if b - a < 8 + 8 * cnt:
+                continue
+            offsets = list(struct.unpack(f">{cnt}Q", moov[a + 8:a + 8 + 8 * cnt]))
+        else:
+            continue
+
+        stsc_boxes = find_mp4_boxes(moov, ["stsc"], ss, se)
+        if not stsc_boxes:
+            continue
+        a, b = stsc_boxes[0]
+        if b - a < 8:
+            continue
+        cnt = struct.unpack(">I", moov[a + 4:a + 8])[0]
+        if cnt == 0 or b - a < 8 + 12 * cnt:
+            continue
+        stsc = [struct.unpack(">III", moov[a + 8 + i * 12:a + 20 + i * 12]) for i in range(cnt)]
+
+        sample_durs = []
+        for sc, sd in stts:
+            if len(sample_durs) >= n_samp:
+                break
+            sample_durs.extend([sd] * min(sc, n_samp - len(sample_durs)))
+        if len(sample_durs) < n_samp:
+            pad = sample_durs[-1] if sample_durs else 1024
+            sample_durs.extend([pad] * (n_samp - len(sample_durs)))
+
+        chunks = []
+        si = 0
+        dts = 0
+        n_ch = len(offsets)
+        for ei, (fc, spc, _) in enumerate(stsc):
+            if fc < 1 or spc < 0:
+                continue
+            next_fc = stsc[ei + 1][0] if ei + 1 < len(stsc) else n_ch + 1
+            for c1 in range(fc, min(next_fc, n_ch + 1)):
+                if si >= n_samp:
+                    break
+                end_si = min(si + spc, n_samp)
+                s_sz = sample_sizes[si:end_si]
+                s_dur = sample_durs[si:end_si]
+                c_len = sum(s_sz)
+                if s_sz and c_len > 0:
+                    chunks.append((offsets[c1 - 1], c_len, dts, s_dur, s_sz))
+                dts += sum(s_dur)
+                si = end_si
+
+        if not chunks:
+            continue
+        total_bytes = sum(c[1] for c in chunks)
+        tracks.append({
+            "audio_idx": audio_idx,
+            "codec": codec.decode("latin1"),
+            "timescale": timescale,
+            "stsd_raw": stsd_raw,
+            "chunks": chunks,
+            "total_bytes": total_bytes,
+            "duration_s": dts / float(timescale),
+        })
+
+    tracks.sort(key=lambda t: (0 if t["codec"] == "mp4a" else 1, -t["total_bytes"]))
+    return tracks
+
+
+def build_fmp4_init_segment(track: dict) -> bytes:
+    """构建标准流式 fMP4 初始化段 (ftyp + moov(mvex))，原样保留源音轨 stsd。"""
+    ts = int(track["timescale"])
+    ftyp = _mp4_box(b"ftyp", b"isom" + struct.pack(">I", 0x200) + b"isomiso5mp41")
+    # mvhd v0 payload = 100 bytes -> total box = 108 bytes
+    mvhd = _mp4_box(
+        b"mvhd",
+        struct.pack(
+            ">IIIIIIH10s9I6II",
+            0, 0, 0, ts, 0, 0x00010000, 0x0100, b"\x00" * 10,
+            0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000,
+            0, 0, 0, 0, 0, 0, 2,
+        ),
+    )
+    # tkhd v0 payload = 84 bytes -> total box = 92 bytes
+    tkhd = _mp4_box(
+        b"tkhd",
+        struct.pack(
+            ">BBHIIIII8sHHHH9III",
+            0, 0, 3, 0, 0, 1, 0, 0, b"\x00" * 8,
+            0, 0, 0x0100, 0,
+            0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000,
+            0, 0,
+        ),
+    )
+    mdhd = _mp4_box(b"mdhd", struct.pack(">BBHIIIIHH", 0, 0, 0, 0, 0, ts, 0, 0x55C4, 0))
+    hdlr = _mp4_box(b"hdlr", struct.pack(">I4s4sIII", 0, b"\x00\x00\x00\x00", b"soun", 0, 0, 0) + b"SoundHandler\x00")
+    smhd = _mp4_box(b"smhd", struct.pack(">IHH", 0, 0, 0))
+    dref = _mp4_box(b"dref", struct.pack(">II", 0, 1) + _mp4_box(b"url ", struct.pack(">I", 1)))
+    dinf = _mp4_box(b"dinf", dref)
+    stsd = _mp4_box(b"stsd", track["stsd_raw"])
+    stts = _mp4_box(b"stts", struct.pack(">II", 0, 0))
+    stsc = _mp4_box(b"stsc", struct.pack(">II", 0, 0))
+    stsz = _mp4_box(b"stsz", struct.pack(">III", 0, 0, 0))
+    stco = _mp4_box(b"stco", struct.pack(">II", 0, 0))
+    stbl = _mp4_box(b"stbl", stsd + stts + stsc + stsz + stco)
+    minf = _mp4_box(b"minf", smhd + dinf + stbl)
+    mdia = _mp4_box(b"mdia", mdhd + hdlr + minf)
+    trak = _mp4_box(b"trak", tkhd + mdia)
+    # trex payload = 24 bytes -> total box = 32 bytes
+    trex = _mp4_box(b"trex", struct.pack(">IIIIII", 0, 1, 1, 0, 0, 0))
+    mvex = _mp4_box(b"mvex", trex)
+    moov = _mp4_box(b"moov", mvhd + trak + mvex)
+    return ftyp + moov
+
+
+def build_fmp4_fragment(
+    seq: int,
+    base_dts: int,
+    sample_durs: list[int],
+    sample_sizes: list[int],
+    payload: bytes,
+) -> bytes:
+    """构建标准流式 fMP4 媒体片段 (moof + mdat)。"""
+    mfhd = _mp4_box(b"mfhd", struct.pack(">II", 0, seq))
+    tfhd = _mp4_box(b"tfhd", struct.pack(">II", 0x020000, 1))
+    tfdt = _mp4_box(b"tfdt", struct.pack(">IQ", 0x01000000, max(0, int(base_dts))))
+    n = len(sample_sizes)
+    entries = b"".join(struct.pack(">II", int(d), int(s)) for d, s in zip(sample_durs, sample_sizes))
+    trun_header_no_off = struct.pack(">II", 0x000301, n)
+    trun_size = 8 + 8 + 4 + len(entries)
+    traf_size = 8 + len(tfhd) + len(tfdt) + trun_size
+    moof_size = 8 + len(mfhd) + traf_size
+    data_offset = moof_size + 8
+    trun = _mp4_box(b"trun", trun_header_no_off + struct.pack(">i", data_offset) + entries)
+    traf = _mp4_box(b"traf", tfhd + tfdt + trun)
+    moof = _mp4_box(b"moof", mfhd + traf)
+    mdat = _mp4_box(b"mdat", payload)
+    return moof + mdat
+
+
+def group_audio_chunks_into_batches(
+    chunks: list[tuple],
+    max_ranges: int = AUDIO_BATCH_MAX_RANGES,
+    max_bytes: int = AUDIO_BATCH_MAX_BYTES,
+    merge_gap: int = AUDIO_BATCH_MERGE_GAP,
+    max_hdr_len: int = AUDIO_BATCH_MAX_HDR_LEN,
+) -> list[dict]:
+    """
+    将音轨 chunk 分组为 HTTP multi-range 批次:
+      - 保证批内区间严格递增且不重叠
+      - 相邻 chunk 间距 <= merge_gap 且不超 max_bytes 时合并为单个 Range，
+        同时通过 slices 记录精确音频切片，避免将视频间隙脏字节写入 mdat
+    """
+    batches = []
+    cur_ranges: list[list[int]] = []
+    cur_slices: list[tuple[int, int, int]] = []
+    cur_durs: list[int] = []
+    cur_sizes: list[int] = []
+    cur_base_dts = 0
+    cur_bytes = 0
+    cur_hdr_len = 6  # len("bytes=")
+
+    def flush():
+        nonlocal cur_ranges, cur_slices, cur_durs, cur_sizes, cur_base_dts, cur_bytes, cur_hdr_len
+        if cur_ranges:
+            batches.append({
+                "ranges": [(o, l) for o, l in cur_ranges],
+                "slices": cur_slices,
+                "base_dts": cur_base_dts,
+                "sample_durs": cur_durs,
+                "sample_sizes": cur_sizes,
+            })
+        cur_ranges = []
+        cur_slices = []
+        cur_durs = []
+        cur_sizes = []
+        cur_base_dts = 0
+        cur_bytes = 0
+        cur_hdr_len = 6
+
+    for off, ln, dts, s_dur, s_sz in chunks:
+        if ln <= 0 or not s_sz:
+            continue
+        if cur_ranges:
+            prev_off, prev_len = cur_ranges[-1]
+            prev_end = prev_off + prev_len
+            gap = off - prev_end
+            can_merge = (
+                0 <= gap <= merge_gap
+                and cur_bytes + gap + ln <= max_bytes
+            )
+            if can_merge:
+                new_len = prev_len + gap + ln
+                new_tok_len = len(f"{prev_off}-{prev_off + new_len - 1}")
+                old_tok_len = len(f"{prev_off}-{prev_end - 1}")
+                if cur_hdr_len + (new_tok_len - old_tok_len) <= max_hdr_len:
+                    cur_ranges[-1][1] = new_len
+                    cur_slices.append((len(cur_ranges) - 1, prev_len + gap, ln))
+                    cur_bytes += gap + ln
+                    cur_hdr_len += new_tok_len - old_tok_len
+                    cur_durs.extend(s_dur)
+                    cur_sizes.extend(s_sz)
+                    continue
+            tok = f"{off}-{off + ln - 1}"
+            add_hdr = len(tok) + 2  # ", "
+            # 非递增/重叠或超出批次上限时切新批
+            if (
+                off < prev_end
+                or len(cur_ranges) >= max_ranges
+                or cur_bytes + ln > max_bytes
+                or cur_hdr_len + add_hdr > max_hdr_len
+            ):
+                flush()
+
+        if not cur_ranges:
+            cur_base_dts = dts
+            tok = f"{off}-{off + ln - 1}"
+            cur_ranges.append([off, ln])
+            cur_slices.append((0, 0, ln))
+            cur_bytes = ln
+            cur_hdr_len = 6 + len(tok)
+        else:
+            tok = f"{off}-{off + ln - 1}"
+            cur_ranges.append([off, ln])
+            cur_slices.append((len(cur_ranges) - 1, 0, ln))
+            cur_bytes += ln
+            cur_hdr_len += len(tok) + 2
+        cur_durs.extend(s_dur)
+        cur_sizes.extend(s_sz)
+
+    flush()
+    return batches
+
+
+def parse_multipart_byteranges(
+    body: bytes,
+    content_type: str,
+    expected_ranges: list[tuple[int, int]],
+) -> list[bytes] | None:
+    """解析 RFC 7233 multipart/byteranges 响应并严格校验每段长度。"""
+    m = re.search(r'boundary="([^"]+)"|boundary=([^;\s"]+)', content_type or "", re.I)
+    if not m:
+        return None
+    boundary = (m.group(1) or m.group(2)).encode("latin1")
+    delim = b"--" + boundary
+    parts = body.split(delim)
+    out = []
+    for part in parts[1:]:
+        if part.startswith(b"--"):
+            break
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        elif part.startswith(b"\n"):
+            part = part[1:]
+        sep = part.find(b"\r\n\r\n")
+        sep_len = 4
+        if sep == -1:
+            sep = part.find(b"\n\n")
+            sep_len = 2
+        if sep == -1:
+            continue
+        data = part[sep + sep_len:]
+        if data.endswith(b"\r\n"):
+            data = data[:-2]
+        elif data.endswith(b"\n"):
+            data = data[:-1]
+        out.append(data)
+    if len(out) != len(expected_ranges):
+        return None
+    for data, (_, expected_len) in zip(out, expected_ranges):
+        if len(data) != expected_len:
+            return None
+    return out
+
+
+def _fetch_single_range_list(
+    urls: list[str],
+    ranges: list[tuple[int, int]],
+    pool: _ConnPool,
+    stop_event: threading.Event,
+) -> list[bytes] | None:
+    """逐段单 Range 兜底拉取（兼容不支持 multipart/byteranges 的 CDN，如 sns-video-qc）。"""
+    out = []
+    for off, ln in ranges:
+        if stop_event.is_set():
+            return None
+        r_hdr = f"bytes={off}-{off + ln - 1}"
+        got = None
+        for u in urls:
+            host = (urllib.parse.urlparse(u).hostname or "").lower()
+            if "sns-v28.rednotecdn.com" in host and off + ln > CLOUDFRONT_MAX_OFFSET:
+                continue
+            for _ in range(2):
+                if stop_event.is_set():
+                    return None
+                key, parsed, conn = pool.get(u, timeout=8.0)
+                path = parsed.path + (("?" + parsed.query) if parsed.query else "")
+                try:
+                    conn.request(
+                        "GET",
+                        path,
+                        headers={
+                            "User-Agent": UA_MOBILE,
+                            "Referer": REFERER,
+                            "Range": r_hdr,
+                            "Connection": "keep-alive",
+                        },
+                    )
+                    resp = conn.getresponse()
+                    data = resp.read()
+                    if resp.status == 206 and len(data) == ln:
+                        got = data
+                        break
+                    pool.drop(key)
+                    break
+                except Exception:
+                    pool.drop(key)
+            if got is not None:
+                break
+        if got is None:
+            return None
+        out.append(got)
+    return out
+
+
+def fetch_audio_batch(
+    urls: list[str],
+    batch: dict,
+    pool: _ConnPool,
+    stop_event: threading.Event,
+    single_range_urls: list[str] | None = None,
+) -> bytes | None:
+    """拉取单个音频批次并按 slices 精确剔除间隙字节返回纯净音频 payload。"""
+    ranges: list[tuple[int, int]] = batch["ranges"]
+    slices: list[tuple[int, int, int]] = batch["slices"]
+    if not ranges:
+        return b""
+    max_end = max(o + l for o, l in ranges)
+
+    if len(ranges) == 1:
+        r_hdr = f"bytes={ranges[0][0]}-{ranges[0][0] + ranges[0][1] - 1}"
+        cand_urls = []
+        for u in list(urls or []) + list(single_range_urls or []):
+            if u and u not in cand_urls:
+                cand_urls.append(u)
+    else:
+        r_hdr = "bytes=" + ", ".join(f"{o}-{o + l - 1}" for o, l in ranges)
+        cand_urls = []
+        for u in urls or []:
+            host = (urllib.parse.urlparse(u).hostname or "").lower()
+            if any(bad in host for bad in MULTI_RANGE_UNSAFE_HOSTS):
+                continue
+            if u not in cand_urls:
+                cand_urls.append(u)
+
+    parts = None
+    for u in cand_urls:
+        host = (urllib.parse.urlparse(u).hostname or "").lower()
+        if "sns-v28.rednotecdn.com" in host and max_end > CLOUDFRONT_MAX_OFFSET:
+            continue
+        for _ in range(2):
+            if stop_event.is_set():
+                return None
+            key, parsed, conn = pool.get(u, timeout=8.0)
+            path = parsed.path + (("?" + parsed.query) if parsed.query else "")
+            try:
+                conn.request(
+                    "GET",
+                    path,
+                    headers={
+                        "User-Agent": UA_MOBILE,
+                        "Referer": REFERER,
+                        "Range": r_hdr,
+                        "Connection": "keep-alive",
+                    },
+                )
+                resp = conn.getresponse()
+                body = resp.read()
+                ct = resp.getheader("Content-Type") or ""
+                if resp.status == 206:
+                    if len(ranges) == 1:
+                        if len(body) == ranges[0][1]:
+                            parts = [body]
+                            break
+                    else:
+                        parsed_parts = parse_multipart_byteranges(body, ct, ranges)
+                        if parsed_parts is not None:
+                            parts = parsed_parts
+                            break
+                pool.drop(key)
+                break
+            except Exception:
+                pool.drop(key)
+        if parts is not None:
+            break
+
+    if parts is None and len(ranges) > 1:
+        fb_urls = []
+        for u in list(urls or []) + list(single_range_urls or []):
+            if u and u not in fb_urls:
+                fb_urls.append(u)
+        parts = _fetch_single_range_list(fb_urls, ranges, pool, stop_event)
+
+    if parts is None:
+        return None
+    if len(slices) == len(parts) and all(rel == 0 and ln == len(parts[idx]) for idx, rel, ln in slices):
+        return b"".join(parts)
+    return b"".join(parts[r_idx][rel:rel + ln] for r_idx, rel, ln in slices)
+
+
+def _probe_decodable_audio_map(url: str, timeout: int = 8) -> str:
+    """兜底直连 FFmpeg 前快速探测首个可解码音轨（跳过 apac/none 等未知编码）。"""
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        return "0:a:0"
+    hdr = f"User-Agent: {UA_MOBILE}\r\nReferer: {REFERER}\r\n"
+    cmd = [
+        ffprobe,
+        "-v", "error",
+        "-select_streams", "a",
+        "-headers", hdr,
+        "-show_entries", "stream=codec_name,codec_tag_string",
+        "-of", "json",
+        url,
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if proc.returncode == 0 and proc.stdout.strip():
+            streams = (json.loads(proc.stdout) or {}).get("streams") or []
+            for a_idx, st in enumerate(streams):
+                cname = str(st.get("codec_name") or "").lower()
+                ctag = str(st.get("codec_tag_string") or "").lower()
+                if cname and cname != "none" and ctag != "apac":
+                    return f"0:a:{a_idx}"
+    except Exception:
+        pass
+    return "0:a:0"
+
+
+def _write_duration_file(dur_file: str, note_id: str, duration_sec: float):
+    if duration_sec <= 0:
+        return
+    try:
+        tmp_d = f"{dur_file}.tmp.{os.getpid()}"
+        with open(tmp_d, "w", encoding="utf-8") as df:
+            json.dump({"key": note_id, "duration": round(float(duration_sec), 1)}, df)
+        try:
+            os.chmod(tmp_d, 0o644)
+        except OSError:
+            pass
+        os.replace(tmp_d, dur_file)
+    except OSError:
+        pass
+
+
+def stream_mp4_audio_only(
+    note_id: str,
+    src_url: str,
+    candidate_urls: list[str],
+    fifo: str,
+    prog_file: str,
+    dur_file: str,
+    ss: str = "",
+    af_filter: str = "",
+    total_duration: int = 0,
+    track_desc: str = "",
+    speed_val: float = 1.0,
+) -> tuple[bool, int]:
+    """
+    主路: 通过 MP4 moov 解析 + HTTP multipart/byteranges 纯音频并发预取 + 流式 fMP4 喂给 FFmpeg。
+    返回 (handled, exit_code):
+      - handled=False: 未碰触 FIFO，调用方应平滑降级至直连 FFmpeg 兜底
+      - handled=True: 已接管播放，返回 FFmpeg 退出码
+    """
+    if not candidate_urls:
+        return False, 0
+
+    t0 = time.time()
+    race_res = race_fetch_mp4_moov(candidate_urls, timeout=12.0)
+    if not race_res:
+        log(f"纯音频 moov 预检未命中 ({note_id})，回退兜底直连拉流")
+        return False, 0
+
+    winner_url, file_size, moov_bytes = race_res
+    tracks = parse_mp4_audio_tracks(moov_bytes)
+    if not tracks:
+        log(f"MP4 未解析出可解码非分段音轨 ({note_id})，回退兜底直连拉流")
+        return False, 0
+
+    track = tracks[0]
+    timescale = track["timescale"]
+    track_dur = float(track.get("duration_s") or 0.0)
+    if total_duration <= 0 and track_dur > 0:
+        _write_duration_file(dur_file, note_id, track_dur)
+
+    chunks = track["chunks"]
+    start_sec = parse_ss_seconds(ss)
+    if start_sec > 0:
+        target_dts = int(start_sec * timescale)
+        chunks = [c for c in chunks if c[2] + sum(c[3]) > target_dts]
+        if not chunks:
+            log(f"起始时点 {start_sec}s 已超过音频总时长 {track_dur:.1f}s，正常结束")
+            return True, 0
+
+    dts0 = chunks[0][2]
+    batches = group_audio_chunks_into_batches(chunks)
+    if not batches:
+        return False, 0
+
+    ordered_urls = [winner_url] + [u for u in candidate_urls if u != winner_url]
+    # multi-range 主路剔除不可靠节点；单 Range 回退列表保留完整候选（含 qc）
+    url_state = {
+        "multi": ordered_urls,
+        "single": list(ordered_urls),
+    }
+    stop_event = threading.Event()
+    pool = _ConnPool()
+
+    host_tag = (urllib.parse.urlparse(winner_url).hostname or "").split(".")[0]
+    log(
+        f"纯音频 fMP4 拉流启动: {track_desc or note_id} "
+        f"(cdn={host_tag}, file={file_size / 1048576:.1f}MB -> aud={track['total_bytes'] / 1048576:.2f}MB, "
+        f"codec={track['codec']}, track=a:{track['audio_idx']}, batches={len(batches)}, "
+        f"moov={time.time() - t0:.2f}s, ss={start_sec}s, speed={speed_val}x)"
+    )
+
+    ffmpeg_cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-nostdin",
+        "-y",
+        "-stats_period", "0.5",
+        "-progress", prog_file,
+        "-f", "mp4",
+        "-i", "pipe:0",
+        "-vn",
+        "-map", "0:a:0",
+    ]
+    if af_filter:
+        ffmpeg_cmd.extend(["-af", af_filter])
+    ffmpeg_cmd.extend([
+        "-ac", "2",
+        "-ar", "44100",
+        "-f", "s16le",
+        fifo,
+    ])
+
+    p_ff = subprocess.Popen(ffmpeg_cmd, stdin=subprocess.PIPE)
+
+    def _terminate_child_and_exit(sig, frame):
+        stop_event.set()
+        try:
+            p_ff.terminate()
+        except OSError:
+            pass
+        deadline = time.time() + 0.3
+        while time.time() < deadline:
+            if p_ff.poll() is not None:
+                break
+            time.sleep(0.03)
+        if p_ff.poll() is None:
+            try:
+                p_ff.kill()
+                p_ff.wait(timeout=0.5)
+            except Exception:
+                pass
+        os._exit(0)
+
+    old_term = signal.signal(signal.SIGTERM, _terminate_child_and_exit)
+    old_int = signal.signal(signal.SIGINT, _terminate_child_and_exit)
+
+    executor = ThreadPoolExecutor(max_workers=AUDIO_FETCH_WORKERS)
+    exit_code = 0
+    broken_pipe = False
+    try:
+        try:
+            p_ff.stdin.write(build_fmp4_init_segment(track))
+            p_ff.stdin.flush()
+        except (BrokenPipeError, OSError):
+            broken_pipe = True
+
+        if not broken_pipe:
+            pending = deque()
+            next_idx = 0
+            while next_idx < len(batches) and len(pending) < AUDIO_PREFETCH_WINDOW:
+                b = batches[next_idx]
+                pending.append((b, executor.submit(fetch_audio_batch, url_state["multi"], b, pool, stop_event, url_state["single"])))
+                next_idx += 1
+
+            seq = 1
+            refreshed_once = False
+            while pending and not stop_event.is_set():
+                b, fut = pending.popleft()
+                if next_idx < len(batches):
+                    nb = batches[next_idx]
+                    pending.append((nb, executor.submit(fetch_audio_batch, url_state["multi"], nb, pool, stop_event, url_state["single"])))
+                    next_idx += 1
+
+                payload = fut.result()
+                if payload is None:
+                    if stop_event.is_set():
+                        break
+                    if not refreshed_once:
+                        refreshed_once = True
+                        log(f"音频分片拉取受阻于批次 {seq}/{len(batches)}，尝试刷新直链重试...")
+                        try:
+                            fresh = fetch_note_info(note_id, src_url, force_refresh=True)
+                            f_origins, f_streams = prioritize_stream_candidates(
+                                fresh.get("video_urls") or [],
+                                fresh.get("origin_urls") or [],
+                            )
+                            new_urls = f_origins or f_streams
+                            if new_urls:
+                                url_state["multi"] = new_urls
+                                url_state["single"] = new_urls
+                        except Exception as e:
+                            log(f"刷新直链失败: {e}")
+                        payload = fetch_audio_batch(url_state["multi"], b, pool, stop_event, url_state["single"])
+                if payload is None:
+                    log(f"音频分片批次 {seq}/{len(batches)} 跨 CDN 全部失败，终止拉流")
+                    exit_code = 23
+                    break
+
+                frag = build_fmp4_fragment(seq, b["base_dts"] - dts0, b["sample_durs"], b["sample_sizes"], payload)
+                try:
+                    p_ff.stdin.write(frag)
+                except (BrokenPipeError, OSError):
+                    broken_pipe = True
+                    break
+                seq += 1
+
+        if p_ff.stdin is not None:
+            try:
+                p_ff.stdin.close()
+            except Exception:
+                pass
+            p_ff.stdin = None
+
+        rc = p_ff.wait(timeout=30)
+        if exit_code == 0:
+            exit_code = rc if not broken_pipe else (rc if rc != 0 else 22)
+    except Exception as e:
+        log(f"纯音频 fMP4 拉流异常: {e}")
+        try:
+            p_ff.terminate()
+            p_ff.wait(timeout=2)
+        except Exception:
+            try:
+                p_ff.kill()
+            except Exception:
+                pass
+        exit_code = 23
+    finally:
+        stop_event.set()
+        if p_ff.stdin is not None:
+            try:
+                p_ff.stdin.close()
+            except Exception:
+                pass
+            p_ff.stdin = None
+        executor.shutdown(wait=False, cancel_futures=True)
+        signal.signal(signal.SIGTERM, old_term)
+        signal.signal(signal.SIGINT, old_int)
+
+    return True, exit_code
+
+
+def _build_ffmpeg_cmd(
+    stream_url: str,
+    fifo: str,
+    prog_file: str,
+    ss: str = "",
+    af_filter: str = "",
+    audio_map: str = "0:a:0",
+) -> list[str]:
+    hdr = f"User-Agent: {UA_MOBILE}\r\nReferer: {REFERER}\r\n"
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-nostdin",
+        "-y",
+        "-stats_period", "0.5",
+        "-progress", prog_file,
+        "-rw_timeout", "15000000",
+        "-multiple_requests", "1",
+        "-reconnect", "1",
+        "-reconnect_streamed", "1",
+        "-reconnect_delay_max", "5",
+        "-headers", hdr,
+    ]
+    if ss:
+        cmd.extend(["-ss", ss])
+    cmd.extend([
+        "-i", stream_url,
+        "-vn",
+        "-map", audio_map or "0:a:0",
+    ])
+    if af_filter:
+        cmd.extend(["-af", af_filter])
+    cmd.extend([
+        "-ac", "2",
+        "-ar", "44100",
+        "-f", "s16le",
+        fifo,
+    ])
+    return cmd
+
+
+def cmd_stream(args: list[str]):
+    if not args:
+        die("用法: xiaohongshu-helper stream <note_id_or_url> [target_fifo] [start_time]", 24)
+    raw = args[0].strip().strip("'\"")
+    fifo = args[1].strip().strip("'\"") if len(args) > 1 else AUDIO_FIFO
+    ss = args[2].strip().strip("'\"") if len(args) > 2 else ""
+
+    _, note_id, src_url = parse_xhs_input(raw, prefer_kind="video")
+    info = fetch_note_info(note_id, src_url)
+    origin_urls, stream_urls = prioritize_stream_candidates(
+        info.get("video_urls") or [info.get("url", "")],
+        info.get("origin_urls") or [],
+    )
+    if not origin_urls and not stream_urls:
+        die(f"未找到可用视频音频流: {note_id}", 22)
+
+    total_duration = int(float(info.get("duration") or 0))
+    track_desc = info.get("title") or note_id
+    prog_file = os.environ.get("RADIOD_PROGRESS_FILE", "/run/radiod/ffmpeg.progress")
+    dur_file = os.environ.get("RADIOD_DURATION_FILE", "/run/radiod/ffmpeg.duration")
+    relay_offset_file = os.environ.get("RADIOD_RELAY_OFFSET_FILE", "/run/radiod/ffmpeg.relay_offset")
+
+    _write_duration_file(dur_file, note_id, float(total_duration))
+
+    speed_val, af_filter = read_play_speed()
+    start_sec = parse_ss_seconds(ss)
+
+    # 主路 (Tier 1): MP4 纯音频多 Range 抽取 + 流式 fMP4 喂给 FFmpeg
+    # 彻底消除 4K 原片 80~105Mbps 带宽饥饿卡顿，保留 128~329kbps AAC 原声并跳过 apac 音轨
+    tier1_urls = origin_urls if origin_urls else stream_urls
+    handled, rc = stream_mp4_audio_only(
+        note_id=note_id,
+        src_url=src_url,
+        candidate_urls=tier1_urls,
+        fifo=fifo,
+        prog_file=prog_file,
+        dur_file=dur_file,
+        ss=ss,
+        af_filter=af_filter,
+        total_duration=total_duration,
+        track_desc=track_desc,
+        speed_val=speed_val,
+    )
+    if handled:
+        sys.exit(rc)
+
+    # 兜底 (Tier 2): 分段 MP4 / livePhoto / 非 MP4 流直连 FFmpeg
+    # 优先选低视频码率转码流避免把 80Mbps 4K 原片直接喂给 FFmpeg
+    used_origin_fallback = not bool(stream_urls)
+    fallback_candidates = stream_urls if stream_urls else origin_urls
+    stream_url = pick_playable_url(fallback_candidates)
+    if not stream_url:
+        die(f"未找到可用兜底视频音频流: {note_id}", 22)
+    audio_map = _probe_decodable_audio_map(stream_url) if used_origin_fallback else "0:a:0"
+    log(f"兜底直连拉流: {track_desc} (id={note_id}, duration={total_duration}s, speed={speed_val}x, map={audio_map})")
+
+    # 常规时长 (<= 7000s): 直接 exec ffmpeg，零额外监管进程开销
+    if 0 < total_duration <= 7000:
+        ffmpeg_cmd = _build_ffmpeg_cmd(stream_url, fifo, prog_file, ss=ss, af_filter=af_filter, audio_map=audio_map)
+        os.execvp("ffmpeg", ffmpeg_cmd)
+
+    # 超长视频 (>2h) 或未知时长: 启动 Supervisor 监听，中断自动刷新直链并带 -ss 接力续播
+    current_offset = start_sec
+    while True:
+        try:
+            if os.path.exists(prog_file):
+                os.unlink(prog_file)
+        except OSError:
+            pass
+        try:
+            tmp_r = f"{relay_offset_file}.tmp.{os.getpid()}"
+            with open(tmp_r, "w", encoding="utf-8") as rf:
+                rf.write(str(int(current_offset)))
+            try:
+                os.chmod(tmp_r, 0o644)
+            except OSError:
+                pass
+            os.replace(tmp_r, relay_offset_file)
+        except OSError:
+            pass
+
+        ss_arg = str(current_offset) if current_offset > 0 else ""
+        ffmpeg_cmd = _build_ffmpeg_cmd(stream_url, fifo, prog_file, ss=ss_arg, af_filter=af_filter, audio_map=audio_map)
+        start_ts = time.time()
+        p_ff = subprocess.Popen(ffmpeg_cmd)
+
+        def handle_signal(sig, frame):
+            try:
+                p_ff.terminate()
+            except OSError:
+                pass
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, handle_signal)
+        signal.signal(signal.SIGINT, handle_signal)
+
+        ret = p_ff.wait()
+        elapsed = time.time() - start_ts
+        current_offset += int(elapsed * speed_val)
+
+        if (total_duration > 0 and current_offset >= total_duration - 5) or (total_duration == 0 and ret == 0):
+            sys.exit(0)
+
+        if elapsed < 3:
+            log(f"上游持续失败 (已播 {current_offset}s, 退出码 {ret}), 停止接力")
+            sys.exit(ret if ret != 0 else 22)
+
+        log(f"视频流连接中断于 {current_offset}s/{total_duration}s，正在刷新直链断点接力...")
+        try:
+            fresh = fetch_note_info(note_id, src_url, force_refresh=True)
+            f_origins, f_streams = prioritize_stream_candidates(
+                fresh.get("video_urls") or [fresh.get("url", "")],
+                fresh.get("origin_urls") or [],
+            )
+            used_origin_fallback = not bool(f_streams)
+            stream_url = pick_playable_url(f_streams if f_streams else f_origins)
+            if not stream_url:
+                raise RuntimeError("无可用直链")
+            audio_map = _probe_decodable_audio_map(stream_url) if used_origin_fallback else "0:a:0"
+            time.sleep(0.3)
+        except Exception as e:
+            log(f"续播刷新直链失败: {e}")
+            sys.exit(ret if ret != 0 else 22)
+
+
+def usage():
+    cat = """用法: xiaohongshu-helper <子命令>
+  resolve <链接/文案/ID> [video|user]  智能解析类型 (video / user) 与 24 位 ID
+  resolve-url <视频链接/ID>            解析并打印最佳视频 CDN 直链 (静默诊断用)
+  cover <视频链接/ID>                  获取视频封面图 HTTPS URL
+  list video <链接/文案/ID>            单视频信息 → 1 行 "<note_id> <作者 - 标题>"
+  list user <主页链接/ID>              博主视频列表 → 每行 "<note_id> <作者 - 标题>"
+  stream <id/链接> [fifo] [时点]       提取音轨并推入 FIFO (PCM s16le 44.1kHz)
+  cookie-set <cookie>                  保存可选小红书 Cookie (0666)
+  cookie-clear                         清除小红书 Cookie，恢复匿名模式
+  cookie-status | status               查看当前解析模式与 Cookie 状态
+"""
+    sys.stderr.write(cat)
+    sys.exit(24)
+
+
+def main():
+    if len(sys.argv) < 2:
+        usage()
+    sub = sys.argv[1]
+    args = sys.argv[2:]
+
+    if sub == "resolve":
+        cmd_resolve(args)
+    elif sub == "resolve-url":
+        cmd_resolve_url(args)
+    elif sub == "cover":
+        cmd_cover(args)
+    elif sub == "list":
+        if not args:
+            die("用法: xiaohongshu-helper list video|user <目标>", 24)
+        kind = args[0]
+        rest = args[1:]
+        if kind == "video":
+            cmd_list_video(rest)
+        elif kind == "user":
+            cmd_list_user(rest)
+        else:
+            die(f"未知的 list 类型: {kind}", 24)
+    elif sub == "stream":
+        cmd_stream(args)
+    elif sub == "cookie-set":
+        cmd_cookie_set(args)
+    elif sub == "cookie-clear":
+        cmd_cookie_clear()
+    elif sub in ("cookie-status", "status"):
+        cmd_status()
+    else:
+        usage()
+
+
+if __name__ == "__main__":
+    main()

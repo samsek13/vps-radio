@@ -37,6 +37,7 @@ https://radio.example.com
 | **bilibili** | Bilibili (B站): 单视频、分P、公开收藏夹、UP主合集/系列、关键词搜索点歌。纯游客 0 账号免登录 (WBI 签名自愈缓存); DASH 纯音频流 (m4s/aac) 直推; >2h 超长音频断点接力守护。运行期失败**一律不回落 spotify** (连跳保持音源; 2026-09-19~20) | `radioctl bilibili ...` (§3) |
 | **youtube** | YouTube: 单视频、歌单、Shorts、移动端短链 youtu.be、关键词搜索。原生低延迟直连 Google/YouTube CDN; 本地 Cloudflare WARP SOCKS5 代理出口彻底免疫机房 IP 人机拦截与 403 阻断; 零手动参数 (粘贴任意格式链接自动识别单曲与歌单); DASH Opus 160k 纯音频直推; >2h 超长音频断点接力续播。运行期失败**一律不回落 spotify** (连跳保持音源; 2026-09-20~21) | `radioctl youtube ...` (§3) |
 | **bandcamp** | Bandcamp: 单曲、专辑、艺人全库、关键词搜索点歌。纯匿名 0 账号免登录; 原生直接提取 128kbps MP3 纯音频直推; 自动过滤仅付费试听受限曲目; 支持艺人多作品极速并发解析。运行期失败**一律不回落 spotify** (连跳保持音源; 2026-10-10) | `radioctl bandcamp ...` (§3) |
+| **xiaohongshu** | 小红书 / RedNote: 视频笔记与有声实况图音轨直推 (`originVideoKey` 193kbps AAC 原声优先，转码流回退)。纯匿名 0 账号免登录 (Mobile Safari UA H5 SSR); 兼容 `xhslink.com/cn` 短链、`rednote.com` 与 App 分享文案; 纯图文自动拦截 (`exit 22`); 可选 Cookie 解锁博主主页视频展开。运行期失败**一律不回落 spotify** (2026-12-28) | `radioctl xiaohongshu ...` (§3) |
 
 **核心特性: 切换音源/切歌时听众不掉流** (总线常驻, 只换写者), 只有约 0.5~3 秒静音。支持实时 ZMQ 动态音量缩放 (0.1~10.0x) 与播放模式热切换 (repeat/loop/seq/shuffle)。
 
@@ -116,6 +117,7 @@ radio-admin.service # 管理面板后端 (python3, 127.0.0.1:8811): /admin 的 A
 | `/var/lib/radiod/soundcloud_cid` | SC 匿名 client_id 双 surface (`<surface> <cid>` ×2 行, 首行=生效, 666) |
 | `/var/lib/radiod/youtube_proxy`  | YouTube 代理配置 (单行如 `socks5://127.0.0.1:40000`, 666) |
 | `/var/lib/radiod/youtube_cookies.txt` | YouTube 登录/会话 Cookie 文件 (母盘快照保护, 666) |
+| `/var/lib/radiod/audit.jsonl` | 操作审计日志 (JSON Lines, >2MB 自动裁剪保留 3000 条, 666, 记录切歌/换源/调音等操作者) |
 | `/tmp/bilibili_wbi_keys.json`| B站 WBI 鉴权密钥本地文件缓存 (6小时有效) |
 | `/run/radiod/cmd.fifo`      | 命令管道 (radioctl 与 radio-admin 都写这里) |
 | `/run/radiod/cmd.result`    | 最近一条命令处理结果 (`ts\|OK/FAIL\|文本`, radiod 写, 面板/radioctl status 显示) |
@@ -285,7 +287,16 @@ radioctl volume 1.5                         # 调节音量为 1.5 倍 (支持 0.
 journalctl -u radiod -f                    # 跟日志 (含切歌记录, 前缀 "radiod:")
 systemctl status radiod                    # 服务健康
 journalctl -u mediamtx -f                  # 听众连接日志 (WebRTC session created/closed)
+radioctl logs 30                           # 查看最近 30 条“谁切了歌/谁换了源”审计日志
 ```
+
+### 操作审计日志与 API 手册
+
+当需要排查“**谁切了歌、谁切换了音源、何时触发**”时，可通过以下接口查询持久化审计日志 (`/var/lib/radiod/audit.jsonl`)，完整参数与全量端点说明见 **[`docs/api-manual.md`](docs/api-manual.md)**：
+
+- `GET /admin/api/logs` — 查询历史操作明细（支持 `action=skip,switch_source,switch_preset`、`channel=public|admin|cli|system`、`actor`、`ip`、`cid`、`since=24h`、`q`、`format=jsonl` 等过滤条件）
+- `GET /admin/api/logs/summary` — 统计聚合各操作者排行 (`by_actor`)、按动作/渠道分布 (`by_action`, `by_channel`)
+- **多管理员区分**：在 `/etc/caddy/Caddyfile` 的 `handle /admin/*` → `reverse_proxy` 内配置 `header_up X-Remote-User {http.auth.user.id}`（参考 [`server/Caddyfile`](server/Caddyfile)），即可把 Basic Auth 登录账号透传进审计日志；公开端 `/np/*` 会自动记录听众 `cid`（及客户端 IP），且服务端强制忽略公开请求伪造的 `X-Remote-User` 头。
 
 ---
 
@@ -634,3 +645,13 @@ pid=$(pgrep -f 'python3 /usr/local/bin/radio-admin'); sudo nsenter -t $pid -m mo
       - 播客主页内嵌最近 15 期单集列表 (`props.pageProps.podcast.episodes`)，拉取时自动将单集的直链、时长、封面写入 `/run/radiod/xiaoyuzhou_meta_cache.json`，使切集起播与 `/np` 封面展示达到毫秒级零额外请求。
     - **免登录混合搜索**: 结合中文播客开放索引 (`xyzrank.com/api/podcasts`、`/api/episodes`、`/api/new-episodes`) 与 DuckDuckGo `site:xiaoyuzhoufm.com` 检索，不仅能秒级搜出匹配的播客频道与单集，还会自动展开匹配度最高播客频道的最新单集列表，无需任何登录 Token。
     - **付费单集静默过滤**: 小宇宙付费单集在未登录 Web 页中标记 `payType != "FREE"` 或 `isPrivateMedia: true`，且其 `enclosure.url` 会指向一个约 10KB 的无效占位音频 (`FiOrBdbOS-STpCiLoCfcqTw-x5sp.m4a`)。`xiaoyuzhou-helper` 在列表展开、搜索与直链解析阶段均对此类单集做严格过滤并返回退出码 `22`，Web 管理后台在点播前亦执行静默预检，严防无效命令中断电台当前播出。
+26. **小红书 (Xiaohongshu) 4K 高码率视频流卡顿与 iPhone `apac` 空间音频崩溃**:
+  - **现象**: 播放小红书原片视频时出现 40%~50% 饥饿卡顿（实测 `ffmpeg.progress` 仅 `speed=0.52x`），部分 iPhone 16 拍摄的视频报 `no decoder found for: none` 直接崩溃跳歌。
+  - **根因**:
+    1) **FFmpeg `-vn` 仍下载整条 4K 视频轨**: `xiaohongshu-helper` 原先将 `originVideoKey`（4K 60fps HDR HEVC，体积 150MB~5.6GB，总码率 17~105 Mbps）直接交给 `ffmpeg -vn -map 0:a:0 -i <url>`。FFmpeg `mov` 解复用器在 HTTP 顺序读模式下仍会拉取全部视频字节（10s 音频需拉 ~140MB），无论跨境拉大陆 `sns-video-bd.xhscdn.com` 还是仁川 `sns-v28.rednotecdn.com`（~110 Mbps 上限）均跑不满；而转码流 `sns-v11` / `sns-video-default`（Zenlayer）又存在 ~1.08 Mbps 限速且音质降至 64kbps HE-AAC。
+    2) **`apac` 空间音频轨排首位**: iPhone 16 原片携带 Apple Positional Audio (`apac`) 音轨，当它位于 stream #1（早于 `aac` 音轨）时，硬编码 `-map 0:a:0` 会导致 FFmpeg 解码初始化失败崩溃。
+    3) **CDN 与 IPv6 边界差异**: `sns-v28.rednotecdn.com`（CloudFront 仁川）和 `sns-video-bd.xhscdn.com` 均支持 RFC 7233 `multipart/byteranges`，但 `sns-v28` 对 >2GB 文件尾偏移 Range 会超时；`sns-video-qc.xhscdn.com` 多 Range 会卡死 8s 仅适单 Range；`sns-v28`/`sns-video-qc` 带 IPv6 AAAA 记录，Python `http.client` 需强制 IPv4 避免挂起。
+  - **修复**:
+    1) 调整 `ORIGIN_CDN_HOSTS` 为 `sns-v28 -> sns-video-bd -> sns-video-qc`，并强制 IPv4 + 线程局部 Keep-Alive 连接池；
+    2) 新增纯音频主路 `stream_mp4_audio_only`: 并发竞速获取 MP4 `moov`（50KB~1.5MB），跳过 `apac` 等不可解码轨并优选 `mp4a`，通过 `multipart/byteranges` 仅拉取音频 chunk（1,852MB 4K 原片仅需拉 4.5MB 音频，流量降 **412 倍**），在内存中组装标准流式 `fMP4`（`ftyp+moov(mvex)` + `moof+mdat`，`tfdt` 从 0 归一化以对齐 `radiod.sh` 进度计算）并经 8 批滑动预取窗口喂给 FFmpeg，实测 `6b30bd11` 从 `0.52x` 升至 **`312x`** 实时；
+    3) 分段 MP4 (`mvex`) / livePhoto / 非 MP4 流无感降级至直连 FFmpeg 兜底（优先转码流并探测首个可解码音轨，附 `-multiple_requests 1`）；`SIGTERM` 处理器先杀子 FFmpeg 再 `os._exit(0)` 确保毫秒级切歌。
