@@ -52,6 +52,11 @@ BANDCAMP_HELPER="/usr/local/bin/bandcamp-helper"
 BC_SEARCH_CACHE="$RUN_DIR/bandcamp_search.cache"  # radioctl search 写 / list search-cache 读 (预建 666)
 XIAOYUZHOU_HELPER="/usr/local/bin/xiaoyuzhou-helper"
 XYZ_SEARCH_CACHE="$RUN_DIR/xiaoyuzhou_search.cache"  # radioctl search 写 / list search-cache 读 (预建 666)
+QQMUSIC_HELPER="/usr/local/bin/qqmusic-helper"
+QQM_SEARCH_CACHE="$RUN_DIR/qqmusic_search.cache"  # radioctl search 写 / list search-cache 读 (预建 666)
+XIAOHONGSHU_HELPER="/usr/local/bin/xiaohongshu-helper"
+PLAYLIST_HELPER="/usr/local/bin/jam-playlist-helper"
+JAM_PLAYLIST_NAME=""
 SPOTIFY_EVENT_HELPER="/usr/local/bin/spotify-event"
 SPOTIFY_HELPER="/usr/local/bin/spotify-helper"
 # netease 音源运行态复用 folder 的 PLAYLIST/PLAY_IDX/PLAY_ORDER:
@@ -68,6 +73,10 @@ YT_CTX=""                              # 当前上下文种类 (video/playlist/s
 BC_CTX=""                              # 当前上下文种类 (track/album/artist/search)
 # xiaoyuzhou 同构: PLAYLIST 元素 = "<eid> <标题>"; PLAY_DIR = episode:<eid> | podcast:<pid> | search:<idx>
 XYZ_CTX=""                             # 当前上下文种类 (episode/podcast/search)
+# qqmusic 同构: PLAYLIST 元素 = "<songmid> <标题>"; PLAY_DIR = song:<mid> | playlist:<id> | album:<mid> | singer:<mid> | toplist:<id> | search
+QQM_CTX=""                             # 当前上下文种类 (song/playlist/album/singer/toplist/search)
+# xiaohongshu 同构: PLAYLIST 元素 = "<note_id> <作者 - 标题>"; PLAY_DIR = video:<note_id> | user:<user_id>
+XHS_CTX=""                             # 当前上下文种类 (video/user)
 
 log() { LOG_LAST="$*"; echo "radiod: $*"; }
 
@@ -189,6 +198,9 @@ if mkdir -p "$RUN_DIR" 2>/dev/null && { rm -f "$CMD_FIFO"; mkfifo "$CMD_FIFO"; }
     touch "$BC_SEARCH_CACHE" 2>/dev/null && chmod 666 "$BC_SEARCH_CACHE" 2>/dev/null || true
     touch "$XYZ_SEARCH_CACHE" 2>/dev/null && chmod 666 "$XYZ_SEARCH_CACHE" 2>/dev/null || true
     touch "$RUN_DIR/xiaoyuzhou_meta_cache.json" 2>/dev/null && chmod 666 "$RUN_DIR/xiaoyuzhou_meta_cache.json" 2>/dev/null || true
+    touch "$QQM_SEARCH_CACHE" 2>/dev/null && chmod 666 "$QQM_SEARCH_CACHE" 2>/dev/null || true
+    touch "$RUN_DIR/qqmusic_meta_cache.json" 2>/dev/null && chmod 666 "$RUN_DIR/qqmusic_meta_cache.json" 2>/dev/null || true
+    touch "$RUN_DIR/xiaohongshu_meta_cache.json" 2>/dev/null && chmod 666 "$RUN_DIR/xiaohongshu_meta_cache.json" 2>/dev/null || true
     touch "$RUN_DIR/play_speed" 2>/dev/null && chmod 666 "$RUN_DIR/play_speed" 2>/dev/null || true
     touch "$CMD_RESULT" 2>/dev/null && chmod 666 "$CMD_RESULT" 2>/dev/null || true
 else
@@ -225,7 +237,7 @@ get_speed_af() {
 
 # ---------- 音源状态 ----------
 SRC_PID=""                  # 当前音源进程
-SRC_NAME="none"             # spotify | file | folder | netease | soundcloud | bilibili | youtube | bandcamp | xiaoyuzhou
+SRC_NAME="none"             # spotify | file | folder | netease | soundcloud | bilibili | youtube | bandcamp | xiaoyuzhou | qqmusic | xiaohongshu
 SRC_FILE=""                 # 当前文件 (file=单曲; folder=当前曲目; netease/soundcloud/etc="id 标题")
 PLAYLIST=()                 # folder 模式的曲目绝对路径数组
 PLAY_IDX=0                  # 当前下标 (0 基)
@@ -419,8 +431,8 @@ os.replace(tmp, p)
 
 write_last() {
     [ "$SRC_NAME" = "spotify" ] && return 0
-    if [ "$SRC_NAME" = "netease" ] || [ "$SRC_NAME" = "soundcloud" ] || [ "$SRC_NAME" = "bilibili" ] || [ "$SRC_NAME" = "youtube" ] || [ "$SRC_NAME" = "bandcamp" ] || [ "$SRC_NAME" = "xiaoyuzhou" ]; then
-        # 第 5 字段 idx 仅 netease/soundcloud/bilibili/youtube/bandcamp/xiaoyuzhou 行有; 旧版 radiod 读到不认识的行不命中任何 case → 默认 spotify, 回滚安全
+    if [ "$SRC_NAME" = "netease" ] || [ "$SRC_NAME" = "soundcloud" ] || [ "$SRC_NAME" = "bilibili" ] || [ "$SRC_NAME" = "youtube" ] || [ "$SRC_NAME" = "bandcamp" ] || [ "$SRC_NAME" = "xiaoyuzhou" ] || [ "$SRC_NAME" = "qqmusic" ] || [ "$SRC_NAME" = "xiaohongshu" ] || [ "$SRC_NAME" = "playlist" ]; then
+        # 第 5 字段 idx 仅 netease/soundcloud/bilibili/youtube/bandcamp/xiaoyuzhou/qqmusic/xiaohongshu 行有; 旧版 radiod 读到不认识的行不命中任何 case → 默认 spotify, 回滚安全
         printf '%s|%s|%s|%s|%s\n' "$SRC_NAME" "$PLAY_DIR" "${SRC_FILE:-}" "$PLAY_ORDER" "$PLAY_IDX" > "$LAST_SOURCE"
     else
         printf '%s|%s|%s|%s\n' "$SRC_NAME" "$PLAY_DIR" "${SRC_FILE:-}" "$PLAY_ORDER" > "$LAST_SOURCE"
@@ -477,7 +489,7 @@ stop_source() {
     reset_ffmpeg_progress
     SRC_PID=""; SRC_NAME="none"; SRC_FILE=""
     PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0
-    NT_CTX=""; SC_CTX=""; BILI_CTX=""; YT_CTX=""; BC_CTX=""; XYZ_CTX=""
+    NT_CTX=""; SC_CTX=""; BILI_CTX=""; YT_CTX=""; BC_CTX=""; XYZ_CTX=""; QQM_CTX=""; XHS_CTX=""
     TRACK_START_SS=0; TRACK_START_TS=0; PAUSED_SS=0; SPOTIFY_IDLE_PAUSED=0
     LAST_SPOTIFY_RESUME_TS=0; SPOTIFY_RESUME_RETRIED=0
 }
@@ -1347,6 +1359,397 @@ advance_xiaoyuzhou() {
     start_xiaoyuzhou_track
 }
 
+# ---------- qqmusic 音源 ----------
+_QQM_NEW_LIST=()
+qqm_load_list() {
+    # qqm_load_list <ctx> [cid] → 填 _QQM_NEW_LIST; 空 → return 1 (不污染原 PLAYLIST)
+    # ctx: song (cid=songmid) | playlist (cid=歌单id) | album (cid=专辑mid) | singer (cid=歌手mid) | toplist (cid=榜单id) | search (读缓存)
+    local ctx="$1" cid="${2:-}"
+    local cmd=(list "$ctx")
+    case "$ctx" in
+        song|playlist|album|singer|toplist) cmd+=("$cid") ;;
+        search) cmd=(list search-cache) ;;
+        *) log "qqmusic: 未知上下文 '$ctx'"; return 1 ;;
+    esac
+    mapfile -t _QQM_NEW_LIST < <("$QQMUSIC_HELPER" "${cmd[@]}" 2>/dev/null)
+    [ "${#_QQM_NEW_LIST[@]}" -gt 0 ] || return 1
+    return 0
+}
+
+start_qqmusic_track() {
+    local ss="${1:-}"
+    local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
+    if [ -z "$ss" ] && [ -n "${STARTUP_SS:-}" ]; then
+        consume_startup_ss "$entry"
+        ss="$STARTUP_SS_MATCHED"
+    fi
+    SRC_NAME="qqmusic"; SRC_FILE="$entry"
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}")
+    if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+        PAUSED_SS="$TRACK_START_SS"; TRACK_START_TS=0; SRC_PID=""
+        reset_ffmpeg_progress
+        touch "$IDLE_FLAG" 2>/dev/null || true
+        write_state; write_last; save_resume_checkpoint "$PAUSED_SS" 1
+        log "qqmusic[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) [0听众待机, 听众接入后即播]"
+        return 0
+    fi
+    TRACK_START_TS=$(date +%s); PAUSED_SS=0
+    reset_ffmpeg_progress
+    local helper_cmd=("$QQMUSIC_HELPER" stream "$id" "$AUDIO_FIFO")
+    [ -n "$ss" ] && helper_cmd+=("$ss")
+    "${helper_cmd[@]}" &
+    SRC_PID=$!
+    write_state; write_last
+    log "qqmusic[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) pid=$SRC_PID"
+}
+
+start_qqmusic() {
+    local ctx="$1" cid="${2:-}" ord="$3" start="${4:-0}"
+    case "$ctx" in
+        song|search) [ -z "$ord" ] && ord="repeat" ;;
+    esac
+    case "$ord" in
+        repeat|loop|seq|shuffle) ;;
+        *) ord="loop" ;;
+    esac
+
+    qqm_load_list "$ctx" "$cid" || { log "qqmusic: 取 '$ctx' 列表失败"; return 1; }
+
+    clear_resume_checkpoint
+    stop_source
+    FAIL_COUNT=0
+    PLAYLIST=("${_QQM_NEW_LIST[@]}")
+    if [ "$ord" = "shuffle" ]; then
+        mapfile -t PLAYLIST < <(printf '%s\n' "${PLAYLIST[@]}" | shuf)
+        start=0
+    fi
+    PLAY_DIR="$ctx"; case "$ctx" in song|playlist|album|singer|toplist) PLAY_DIR="$ctx:$cid" ;; esac
+    QQM_CTX="$ctx"; PLAY_ORDER="$ord"; PLAY_IDX=0
+    if [ "$start" -gt 0 ] 2>/dev/null && [ "$start" -lt "${#PLAYLIST[@]}" ]; then
+        PLAY_IDX="$start"
+    fi
+    apply_startup_resume_idx || true
+    start_qqmusic_track
+}
+
+advance_qqmusic() {
+    clear_resume_checkpoint
+    if [ "$PLAY_ORDER" = "repeat" ]; then
+        if [ "$SKIP_PENDING" = 1 ]; then
+            SKIP_PENDING=0
+            PLAY_IDX=$(( (PLAY_IDX + 1) % ${#PLAYLIST[@]} ))
+            log "qqmusic 跳曲: 切换至 $((PLAY_IDX + 1))/${#PLAYLIST[@]}"
+        else
+            if [ "${FAIL_COUNT:-0}" -ge 3 ]; then
+                if [ "${#PLAYLIST[@]}" -gt 1 ]; then
+                    PLAY_IDX=$(( (PLAY_IDX + 1) % ${#PLAYLIST[@]} ))
+                    FAIL_COUNT=0
+                    log "qqmusic 当前单曲连续失败 3 次 (不可播/受限), 自动跳至下一首 $((PLAY_IDX + 1))/${#PLAYLIST[@]}"
+                else
+                    log "qqmusic 单曲连续失败 3 次, 延时 5 秒重试"
+                    sleep 5
+                fi
+            else
+                log "qqmusic 单曲循环: 重播当前曲目"
+            fi
+        fi
+        start_qqmusic_track
+        return
+    fi
+
+    PLAY_IDX=$((PLAY_IDX + 1))
+    if [ "$PLAY_IDX" -ge "${#PLAYLIST[@]}" ]; then
+        if [ "$PLAY_ORDER" = "seq" ]; then
+            log "qqmusic 列表顺序播放完毕 ($PLAY_DIR), 回落 spotify"
+            start_spotify
+            return
+        fi
+        log "qqmusic 一轮播完 ($PLAY_DIR), 重新取列表"
+        local ctx="$QQM_CTX" cid=""
+        case "$ctx" in song|playlist|album|singer|toplist) cid="${PLAY_DIR#*:}" ;; esac
+        if qqm_load_list "$ctx" "$cid"; then
+            PLAYLIST=("${_QQM_NEW_LIST[@]}")
+            if [ "$PLAY_ORDER" = "shuffle" ]; then
+                mapfile -t PLAYLIST < <(printf '%s\n' "${PLAYLIST[@]}" | shuf)
+            fi
+        else
+            log "qqmusic 重取列表失败, 复用旧列表续播"
+        fi
+        PLAY_IDX=0
+    fi
+    start_qqmusic_track
+}
+
+# ---------- xiaohongshu 音源 ----------
+_XHS_NEW_LIST=()
+xhs_load_list() {
+    # xhs_load_list <ctx> <cid> → 填 _XHS_NEW_LIST; 空 → return 1 (不污染原 PLAYLIST)
+    # ctx: video (cid=note_id/URL) | user (cid=user_id/URL)
+    local ctx="$1" cid="${2:-}"
+    local cmd=(list "$ctx")
+    case "$ctx" in
+        video|user) cmd+=("$cid") ;;
+        *) log "xiaohongshu: 未知上下文 '$ctx'"; return 1 ;;
+    esac
+    mapfile -t _XHS_NEW_LIST < <("$XIAOHONGSHU_HELPER" "${cmd[@]}" 2>/dev/null)
+    [ "${#_XHS_NEW_LIST[@]}" -gt 0 ] || return 1
+    return 0
+}
+
+start_xiaohongshu_track() {
+    local ss="${1:-}"
+    local entry="${PLAYLIST[$PLAY_IDX]}" id="${PLAYLIST[$PLAY_IDX]%% *}"
+    if [ -z "$ss" ] && [ -n "${STARTUP_SS:-}" ]; then
+        consume_startup_ss "$entry"
+        ss="$STARTUP_SS_MATCHED"
+    fi
+    SRC_NAME="xiaohongshu"; SRC_FILE="$entry"
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}")
+    if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+        PAUSED_SS="$TRACK_START_SS"; TRACK_START_TS=0; SRC_PID=""
+        reset_ffmpeg_progress
+        touch "$IDLE_FLAG" 2>/dev/null || true
+        write_state; write_last; save_resume_checkpoint "$PAUSED_SS" 1
+        log "xiaohongshu[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) [0听众待机, 听众接入后即播]"
+        return 0
+    fi
+    TRACK_START_TS=$(date +%s); PAUSED_SS=0
+    reset_ffmpeg_progress
+    local helper_cmd=("$XIAOHONGSHU_HELPER" stream "$id" "$AUDIO_FIFO")
+    [ -n "$ss" ] && helper_cmd+=("$ss")
+    "${helper_cmd[@]}" &
+    SRC_PID=$!
+    write_state; write_last
+    log "xiaohongshu[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) pid=$SRC_PID"
+}
+
+start_xiaohongshu() {
+    local ctx="$1" cid="${2:-}" ord="$3" start="${4:-0}"
+    case "$ctx" in
+        video) [ -z "$ord" ] && ord="repeat" ;;
+    esac
+    case "$ord" in
+        repeat|loop|seq|shuffle) ;;
+        *) ord="loop" ;;
+    esac
+
+    xhs_load_list "$ctx" "$cid" || { log "xiaohongshu: 取 '$ctx' 列表失败"; return 1; }
+
+    clear_resume_checkpoint
+    stop_source
+    FAIL_COUNT=0
+    PLAYLIST=("${_XHS_NEW_LIST[@]}")
+    if [ "$ord" = "shuffle" ]; then
+        mapfile -t PLAYLIST < <(printf '%s\n' "${PLAYLIST[@]}" | shuf)
+        start=0
+    fi
+    PLAY_DIR="$ctx:$cid"
+    XHS_CTX="$ctx"; PLAY_ORDER="$ord"; PLAY_IDX=0
+    if [ "$start" -gt 0 ] 2>/dev/null && [ "$start" -lt "${#PLAYLIST[@]}" ]; then
+        PLAY_IDX="$start"
+    fi
+    apply_startup_resume_idx || true
+    start_xiaohongshu_track
+}
+
+advance_xiaohongshu() {
+    clear_resume_checkpoint
+    if [ "$PLAY_ORDER" = "repeat" ]; then
+        if [ "$SKIP_PENDING" = 1 ]; then
+            SKIP_PENDING=0
+            PLAY_IDX=$(( (PLAY_IDX + 1) % ${#PLAYLIST[@]} ))
+            log "xiaohongshu 跳曲: 切换至 $((PLAY_IDX + 1))/${#PLAYLIST[@]}"
+        else
+            if [ "${FAIL_COUNT:-0}" -ge 3 ]; then
+                if [ "${#PLAYLIST[@]}" -gt 1 ]; then
+                    PLAY_IDX=$(( (PLAY_IDX + 1) % ${#PLAYLIST[@]} ))
+                    FAIL_COUNT=0
+                    log "xiaohongshu 当前视频连续失败 3 次, 自动跳至下一个 $((PLAY_IDX + 1))/${#PLAYLIST[@]}"
+                else
+                    log "xiaohongshu 视频连续失败 3 次, 延时 5 秒重试"
+                    sleep 5
+                fi
+            else
+                log "xiaohongshu 单曲循环: 重播当前视频"
+            fi
+        fi
+        start_xiaohongshu_track
+        return
+    fi
+
+    PLAY_IDX=$((PLAY_IDX + 1))
+    if [ "$PLAY_IDX" -ge "${#PLAYLIST[@]}" ]; then
+        if [ "$PLAY_ORDER" = "seq" ]; then
+            log "xiaohongshu 列表顺序播放完毕 ($PLAY_DIR), 回落 spotify"
+            start_spotify
+            return
+        fi
+        log "xiaohongshu 一轮播完 ($PLAY_DIR), 重新取列表"
+        local ctx="$XHS_CTX" cid="${PLAY_DIR#*:}"
+        if xhs_load_list "$ctx" "$cid"; then
+            PLAYLIST=("${_XHS_NEW_LIST[@]}")
+            if [ "$PLAY_ORDER" = "shuffle" ]; then
+                mapfile -t PLAYLIST < <(printf '%s\n' "${PLAYLIST[@]}" | shuf)
+            fi
+        else
+            log "xiaohongshu 重取列表失败, 复用旧列表续播"
+        fi
+        PLAY_IDX=0
+    fi
+    start_xiaohongshu_track
+}
+
+# ---------- jam 跨源播放列表 (playlist) ----------
+pl_load_list() {
+    local name="${1:-default}"
+    [ -x "$PLAYLIST_HELPER" ] || return 1
+    mapfile -t PLAYLIST < <("$PLAYLIST_HELPER" list "$name" 2>/dev/null)
+    [ "${#PLAYLIST[@]}" -gt 0 ] || return 1
+    return 0
+}
+
+start_playlist_track() {
+    local ss="${1:-}"
+    local entry="${PLAYLIST[$PLAY_IDX]}"
+    local sub_src="" sub_id="" sub_title=""
+    IFS=$'\t' read -r sub_src sub_id sub_title <<< "$entry"
+    [ -z "$sub_title" ] && sub_title="$sub_id"
+
+    local state_entry="${sub_src}:${sub_id} ${sub_title}"
+    if [ -z "$ss" ] && [ -n "${STARTUP_SS:-}" ]; then
+        consume_startup_ss "$state_entry"
+        ss="$STARTUP_SS_MATCHED"
+    fi
+    SRC_NAME="playlist"; SRC_FILE="$state_entry"
+    TRACK_START_SS=$(parse_ss_to_sec "${ss:-0}")
+    if [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
+        PAUSED_SS="$TRACK_START_SS"; TRACK_START_TS=0; SRC_PID=""
+        reset_ffmpeg_progress
+        touch "$IDLE_FLAG" 2>/dev/null || true
+        write_state; write_last; save_resume_checkpoint "$PAUSED_SS" 1
+        log "playlist[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: [$sub_src] $sub_title [0听众待机, 听众接入后即播]"
+        return 0
+    fi
+    TRACK_START_TS=$(date +%s); PAUSED_SS=0
+    reset_ffmpeg_progress
+
+    if [ "$sub_src" = "file" ]; then
+        if [ -r "$sub_id" ]; then
+            local ss_args=() af_args=() af_str
+            [ -n "$ss" ] && ss_args=(-ss "$ss")
+            af_str=$(get_speed_af)
+            [ -n "$af_str" ] && af_args=(-af "$af_str")
+            ffmpeg \
+                -hide_banner -loglevel warning -nostdin -y \
+                -stats_period 0.5 -progress "$FFMPEG_PROGRESS_FILE" \
+                "${ss_args[@]}" \
+                -i "$sub_id" \
+                -vn -map 0:a:0 \
+                "${af_args[@]}" \
+                -ac 2 -ar 44100 -f s16le \
+                "$AUDIO_FIFO" &
+            SRC_PID=$!
+        else
+            log "playlist: 本地文件不可读 '$sub_id'"
+            (sleep 1; exit 22) &
+            SRC_PID=$!
+        fi
+    else
+        local helper=""
+        case "$sub_src" in
+            netease)    helper="$NETEASE_HELPER" ;;
+            soundcloud) helper="$SOUNDCLOUD_HELPER" ;;
+            bilibili)   helper="$BILIBILI_HELPER" ;;
+            youtube)    helper="$YOUTUBE_HELPER" ;;
+            bandcamp)   helper="$BANDCAMP_HELPER" ;;
+            xiaoyuzhou) helper="$XIAOHUZHOU_HELPER" ;;
+            qqmusic)    helper="$QQMUSIC_HELPER" ;;
+            xiaohongshu) helper="$XIAOHONGSHU_HELPER" ;;
+        esac
+        if [ -n "$helper" ] && [ -x "$helper" ]; then
+            local helper_cmd=("$helper" stream "$sub_id" "$AUDIO_FIFO")
+            [ -n "$ss" ] && helper_cmd+=("$ss")
+            "${helper_cmd[@]}" &
+            SRC_PID=$!
+        else
+            log "playlist: 不支持的音源 '$sub_src'"
+            (sleep 1; exit 22) &
+            SRC_PID=$!
+        fi
+    fi
+    write_state; write_last
+    log "playlist[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: [$sub_src] $sub_title (id=$sub_id) pid=$SRC_PID"
+}
+
+start_playlist() {
+    # start_playlist <name> [order] [start_idx]
+    local name="${1:-default}" ord="${2:-loop}" start="${3:-0}"
+    case "$ord" in
+        repeat|loop|seq|shuffle) ;;
+        *) ord="loop" ;;
+    esac
+    pl_load_list "$name" || { log "playlist: 播放列表 '$name' 为空或不存在"; return 1; }
+    if [ "$ord" = "shuffle" ]; then
+        mapfile -t PLAYLIST < <(printf '%s\n' "${PLAYLIST[@]}" | shuf)
+        start=0
+    fi
+    PLAY_DIR="$name"
+    JAM_PLAYLIST_NAME="$name"
+    PLAY_ORDER="$ord"
+    PLAY_IDX=0
+    if [ "$start" -gt 0 ] 2>/dev/null && [ "$start" -lt "${#PLAYLIST[@]}" ]; then
+        PLAY_IDX="$start"
+    fi
+    apply_startup_resume_idx || true
+    start_playlist_track
+}
+
+advance_playlist() {
+    clear_resume_checkpoint
+    if [ "$PLAY_ORDER" = "repeat" ]; then
+        if [ "$SKIP_PENDING" = 1 ]; then
+            SKIP_PENDING=0
+            PLAY_IDX=$(( (PLAY_IDX + 1) % ${#PLAYLIST[@]} ))
+            log "playlist 跳曲: 切换至 $((PLAY_IDX + 1))/${#PLAYLIST[@]}"
+        else
+            if [ "${FAIL_COUNT:-0}" -ge 3 ]; then
+                log "playlist 单曲连续失败 3 次, 跳至下一首"
+                FAIL_COUNT=0
+                PLAY_IDX=$(( (PLAY_IDX + 1) % ${#PLAYLIST[@]} ))
+            else
+                log "playlist 单曲循环: 重播当前曲目"
+            fi
+        fi
+        start_playlist_track
+        return
+    fi
+
+    PLAY_IDX=$((PLAY_IDX + 1))
+    if [ "$PLAY_IDX" -ge "${#PLAYLIST[@]}" ]; then
+        if [ "$PLAY_ORDER" = "seq" ]; then
+            log "playlist 顺序播放完毕 ($PLAY_DIR), 回落 spotify"
+            start_spotify
+            return
+        fi
+        log "playlist 一轮播完 ($PLAY_DIR), 重新加载列表"
+        if ! pl_load_list "$JAM_PLAYLIST_NAME"; then
+            log "playlist 重取列表失败/为空, 回落 spotify"
+            start_spotify
+            return
+        fi
+        if [ "$PLAY_ORDER" = "shuffle" ]; then
+            mapfile -t PLAYLIST < <(printf '%s\n' "${PLAYLIST[@]}" | shuf)
+        fi
+        PLAY_IDX=0
+    fi
+    start_playlist_track
+}
+
+_sp_streaming_fresh() {
+    [ -e "$SPOTIFY_STREAMING_FLAG" ] || return 1
+    python3 -c 'import os, sys, time; sys.exit(0 if (time.time() - os.stat(sys.argv[1]).st_mtime) < 3.0 else 1)' "$SPOTIFY_STREAMING_FLAG" 2>/dev/null
+}
+
 # ---------- 命令处理 ----------
 handle_cmd() {
     # 协议: <命令>[ <参数(可含空格)>]
@@ -1371,6 +1774,18 @@ handle_cmd() {
                 stop_source
                 start_spotify
             fi
+            if [ "${PAUSED_BY_IDLE:-0}" = 0 ] && [ ! -e "$IDLE_FLAG" ] && [ -x "$SPOTIFY_HELPER" ]; then
+                LAST_SPOTIFY_RESUME_TS=$(date +%s)
+                SPOTIFY_RESUME_RETRIED=0
+                (
+                    out=$("$SPOTIFY_HELPER" play 2>&1)
+                    rc=$?
+                    [ -n "$out" ] && echo "radiod: [spotify-switch-play rc=$rc] $out"
+                    if [ "$rc" -eq 25 ] && [ ! -e "$IDLE_FLAG" ] && [ -p "$CMD_FIFO" ]; then
+                        printf 'spotify-reconnect\n' > "$CMD_FIFO" 2>/dev/null || true
+                    fi
+                ) 3>&- 4>&- &
+            fi
             ;;
         spotify-track)
             INTERNAL_CMD=1
@@ -1391,10 +1806,57 @@ handle_cmd() {
             _now_sp=$(date +%s)
             if [ "$SRC_NAME" != "spotify" ]; then
                 if [ $((_now_sp - ${_deact_ts:-0})) -ge 5 ]; then
+                    local _prev_src="${SRC_NAME:-}" _prev_dir="${PLAY_DIR:-}" _prev_file="${SRC_FILE:-}"
                     log "检测到 Spotify Connect (VPS Radio) 开始播放, 自动切换至 Spotify 音源"
                     stop_source
                     drain_audio_fifo
                     start_spotify
+                    (
+                        python3 -c '
+import json, os, secrets, sys, time
+from datetime import datetime, timezone
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+audit_path, p_src, p_dir, p_file = sys.argv[1:5]
+if not os.path.isdir(os.path.dirname(os.path.abspath(audit_path))):
+    sys.exit(0)
+ts = round(time.time(), 3)
+iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+entry = {
+    "id": f"{int(ts * 1000)}-{secrets.token_hex(4)}",
+    "ts": ts,
+    "iso": iso,
+    "channel": "system",
+    "actor": "spotify-connect",
+    "actor_detail": {"user": "", "actor_header": "", "cid": "", "ip": "", "user_agent": "librespot"},
+    "action": "switch_source",
+    "category": "source",
+    "target": "spotify",
+    "command": "spotify-playing",
+    "args": [],
+    "sent": "spotify-playing",
+    "status": "ok",
+    "http_status": 200,
+    "detail": "auto takeover via Spotify Connect",
+    "before": {"source": p_src[:32], "dir": p_dir[:160], "track": p_file[:240]} if p_src else None,
+}
+with open(audit_path, "a", encoding="utf-8") as f:
+    if fcntl is not None:
+        try: fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        except OSError: pass
+    try:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        f.flush()
+    finally:
+        if fcntl is not None:
+            try: fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except OSError: pass
+try: os.chmod(audit_path, 0o666)
+except OSError: pass
+' "${CACHE_DIR}/audit.jsonl" "$_prev_src" "$_prev_dir" "$_prev_file" 2>/dev/null || true
+                    ) 3>&- 4>&- &
                 fi
             else
                 touch "$SPOTIFY_ACTIVE_FLAG" 2>/dev/null || true
@@ -1440,7 +1902,7 @@ handle_cmd() {
             INTERNAL_CMD=1
             local now_ts
             now_ts=$(date +%s)
-            if [ "$SRC_NAME" = "spotify" ] && [ "${PAUSED_BY_IDLE:-0}" = 0 ] && [ -z "$SRC_FILE" ] && [ $((now_ts - ${LAST_SPOTIFY_RECONNECT_TS:-0})) -ge 60 ]; then
+            if [ "$SRC_NAME" = "spotify" ] && [ "${PAUSED_BY_IDLE:-0}" = 0 ] && ! _sp_streaming_fresh && [ $((now_ts - ${LAST_SPOTIFY_RECONNECT_TS:-0})) -ge 60 ]; then
                 LAST_SPOTIFY_RECONNECT_TS="$now_ts"
                 log "librespot 离线, 自动重连 Spotify Connect..."
                 touch "$GAP_FLAG" 2>/dev/null || true
@@ -1454,7 +1916,7 @@ handle_cmd() {
                     (
                         sleep 4
                         if [ ! -e "$IDLE_FLAG" ]; then
-                            out=$("$SPOTIFY_HELPER" idle-resume 2>&1)
+                            out=$("$SPOTIFY_HELPER" idle-resume --force-snapshot 2>&1)
                             rc=$?
                             [ -n "$out" ] && echo "radiod: [spotify-reconnect-resume rc=$rc] $out"
                         fi
@@ -1656,6 +2118,78 @@ handle_cmd() {
             start_xiaoyuzhou "$ctx" "$cid" "$ord" "$start" \
                 || { fail "xiaoyuzhou 切换失败 (取列表失败或为付费内容), 保持之前的音源"; return 1; }
             ;;
+        switch-to-qqmusic)
+            # 协议: switch-to-qqmusic <ctx> <cid> [repeat|loop|seq|shuffle]
+            #   song: cid=mid; playlist|toplist: cid=数字id; album|singer: cid=mid; search: cid=起始下标(0基)
+            local ord="" body="$rest" ctx cid="" start=0
+            case "$rest" in
+                *" repeat")  body="${rest% repeat}";  ord="repeat" ;;
+                *" loop")    body="${rest% loop}";    ord="loop" ;;
+                *" seq")     body="${rest% seq}";     ord="seq" ;;
+                *" shuffle") body="${rest% shuffle}"; ord="shuffle" ;;
+            esac
+            ctx=${body%% *}
+            [ "$ctx" != "$body" ] && cid=${body#* }
+            case "$ctx" in
+                song|playlist|album|singer|toplist)
+                    [ -n "$cid" ] || { fail "switch-to-qqmusic: $ctx 缺 ID, 忽略"; return 1; }
+                    ;;
+                search) start="$cid" ;;
+                *) fail "switch-to-qqmusic: 未知上下文 '$ctx', 忽略"; return 1 ;;
+            esac
+            start_qqmusic "$ctx" "$([ "$ctx" = search ] && echo "" || echo "$cid")" "$ord" "$start" \
+                || { fail "qqmusic 切换失败 (列表为空或均受 VIP/地区限制), 保持之前的音源"; return 1; }
+            ;;
+        switch-to-xiaohongshu)
+            # 协议: switch-to-xiaohongshu <video|user> <cid> [repeat|loop|seq|shuffle]
+            local ord="" body="$rest" ctx cid="" start=0
+            case "$rest" in
+                *" repeat")  body="${rest% repeat}";  ord="repeat" ;;
+                *" loop")    body="${rest% loop}";    ord="loop" ;;
+                *" seq")     body="${rest% seq}";     ord="seq" ;;
+                *" shuffle") body="${rest% shuffle}"; ord="shuffle" ;;
+            esac
+            ctx=${body%% *}
+            [ "$ctx" != "$body" ] && cid=${body#* }
+            case "$ctx" in
+                video|user)
+                    [ -n "$cid" ] || { fail "switch-to-xiaohongshu: $ctx 缺 ID, 忽略"; return 1; }
+                    ;;
+                *) fail "switch-to-xiaohongshu: 未知上下文 '$ctx', 忽略"; return 1 ;;
+            esac
+            start_xiaohongshu "$ctx" "$cid" "$ord" "$start" \
+                || { fail "xiaohongshu 切换失败 (纯图文笔记、失效、需 Cookie 或网络错误), 保持之前的音源"; return 1; }
+            ;;
+        switch-to-playlist)
+            # 协议: switch-to-playlist <name> [start_idx] [repeat|loop|seq|shuffle]
+            local ord="loop" body="$rest" pl_name="" start=0
+            case "$rest" in
+                *" repeat")  body="${rest% repeat}";  ord="repeat" ;;
+                *" loop")    body="${rest% loop}";    ord="loop" ;;
+                *" seq")     body="${rest% seq}";     ord="seq" ;;
+                *" shuffle") body="${rest% shuffle}"; ord="shuffle" ;;
+            esac
+            pl_name="${body%% *}"
+            [ "$pl_name" != "$body" ] && start="${body#* }"
+            case "$pl_name" in
+                ""|*[!A-Za-z0-9_-]*)
+                    fail "switch-to-playlist: 播放列表名非法 '$pl_name', 忽略"
+                    return 1
+                    ;;
+            esac
+            case "$start" in
+                ""|*[!0-9]*) start=0 ;;
+            esac
+            if ! "$PLAYLIST_HELPER" list "$pl_name" >/dev/null 2>&1 || [ -z "$("$PLAYLIST_HELPER" list "$pl_name" 2>/dev/null)" ]; then
+                fail "switch-to-playlist: 播放列表 '$pl_name' 为空或不存在, 保持之前的音源"
+                return 1
+            fi
+            clear_resume_checkpoint
+            stop_source
+            start_playlist "$pl_name" "$ord" "$start" \
+                || { fail "playlist 切换失败 ('$pl_name'), 保持之前的音源"; return 1; }
+            note "已切换到播放列表: $pl_name ($ord)"
+            ;;
         mode)
             # 协议: mode <repeat|loop|seq|shuffle>
             if [ "$SRC_NAME" = "spotify" ]; then
@@ -1682,10 +2216,14 @@ handle_cmd() {
                 note "skip: 切歌进行中, 忽略重复请求"
                 return 0
             fi
-            LAST_SKIP_TS="$now_ts"
-            clear_resume_checkpoint
             case "$SRC_NAME" in
-                folder|netease|soundcloud|bilibili|youtube|bandcamp|xiaoyuzhou)
+                folder|netease|soundcloud|bilibili|youtube|bandcamp|xiaoyuzhou|qqmusic|xiaohongshu|playlist)
+                    if [ "${#PLAYLIST[@]}" -le 1 ] || { [ "$PLAY_ORDER" = "seq" ] && [ $((PLAY_IDX + 1)) -ge "${#PLAYLIST[@]}" ]; }; then
+                        fail "skip: 当前音源已无下一首 ($SRC_NAME $((PLAY_IDX + 1))/${#PLAYLIST[@]})"
+                        return 1
+                    fi
+                    LAST_SKIP_TS="$now_ts"
+                    clear_resume_checkpoint
                     # 立即置位静音垫, 避免杀进程到主循环检测之间的空窗断流
                     touch "$GAP_FLAG" 2>/dev/null
                     SKIP_PENDING=1
@@ -1699,11 +2237,12 @@ handle_cmd() {
                     fi
                     ;;
                 file)
-                    f="$SRC_FILE"
-                    stop_source
-                    start_file "$f"
+                    fail "skip: 当前单文件音源无下一首"
+                    return 1
                     ;;
                 spotify)
+                    LAST_SKIP_TS="$now_ts"
+                    clear_resume_checkpoint
                     if [ -x "$SPOTIFY_HELPER" ]; then
                         if out="$("$SPOTIFY_HELPER" next 2>&1)"; then
                             note "skip: Spotify 已切到下一首"
@@ -1789,6 +2328,25 @@ handle_cmd() {
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_xiaoyuzhou_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 集: ${entry#* }"
+                    ;;
+                qqmusic)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前 QQ音乐列表为空"; return 1; }
+                    local entry="${PLAYLIST[$PLAY_IDX]}"
+                    start_qqmusic_track "$ss"
+                    note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: ${entry#* }"
+                    ;;
+                xiaohongshu)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前小红书列表为空"; return 1; }
+                    local entry="${PLAYLIST[$PLAY_IDX]}"
+                    start_xiaohongshu_track "$ss"
+                    note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 个: ${entry#* }"
+                    ;;
+                playlist)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前播放列表为空"; return 1; }
+                    local entry="${PLAYLIST[$PLAY_IDX]}" sub_src sub_id sub_title
+                    IFS=$'\t' read -r sub_src sub_id sub_title <<< "$entry"
+                    start_playlist_track "$ss"
+                    note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: $sub_title"
                     ;;
                 *)
                     fail "seek: 当前音源 ($SRC_NAME) 不支持从指定时点播放"
@@ -1883,6 +2441,25 @@ handle_cmd() {
                     start_xiaoyuzhou_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
+                qqmusic)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前 QQ音乐列表为空"; return 1; }
+                    local entry="${PLAYLIST[$PLAY_IDX]}"
+                    start_qqmusic_track "$ss"
+                    note "已快进 $step 秒至 $ss: ${entry#* }"
+                    ;;
+                xiaohongshu)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前小红书列表为空"; return 1; }
+                    local entry="${PLAYLIST[$PLAY_IDX]}"
+                    start_xiaohongshu_track "$ss"
+                    note "已快进 $step 秒至 $ss: ${entry#* }"
+                    ;;
+                playlist)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前播放列表为空"; return 1; }
+                    local entry="${PLAYLIST[$PLAY_IDX]}" sub_src sub_id sub_title
+                    IFS=$'\t' read -r sub_src sub_id sub_title <<< "$entry"
+                    start_playlist_track "$ss"
+                    note "已快进 $step 秒至 $ss: $sub_title"
+                    ;;
                 *)
                     fail "forward: 当前音源 ($SRC_NAME) 不支持快进"
                     return 1
@@ -1960,6 +2537,15 @@ handle_cmd() {
                     ;;
                 xiaoyuzhou)
                     [ "${#PLAYLIST[@]}" -gt 0 ] && start_xiaoyuzhou_track "$ss"
+                    ;;
+                qqmusic)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] && start_qqmusic_track "$ss"
+                    ;;
+                xiaohongshu)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] && start_xiaohongshu_track "$ss"
+                    ;;
+                playlist)
+                    [ "${#PLAYLIST[@]}" -gt 0 ] && start_playlist_track "$ss"
                     ;;
             esac
             [ "${PAUSED_BY_IDLE:-0}" = 1 ] && save_resume_checkpoint "$PAUSED_SS" 1
@@ -2089,6 +2675,9 @@ handle_cmd() {
                         youtube)    [ "${#PLAYLIST[@]}" -gt 0 ] && start_youtube_track "$ss" ;;
                         bandcamp)   [ "${#PLAYLIST[@]}" -gt 0 ] && start_bandcamp_track "$ss" ;;
                         xiaoyuzhou) [ "${#PLAYLIST[@]}" -gt 0 ] && start_xiaoyuzhou_track "$ss" ;;
+                        qqmusic)    [ "${#PLAYLIST[@]}" -gt 0 ] && start_qqmusic_track "$ss" ;;
+                        xiaohongshu) [ "${#PLAYLIST[@]}" -gt 0 ] && start_xiaohongshu_track "$ss" ;;
+                        playlist)   [ "${#PLAYLIST[@]}" -gt 0 ] && start_playlist_track "$ss" ;;
                     esac
                     rm -f "$RESUME_STATE_FILE" "$RESUME_CHECKPOINT_FILE" 2>/dev/null || true
                     log "在线听众 >0 人, 立即从 $(format_hms "${resume_sec:-0}") 恢复播放 ($SRC_NAME: ${SRC_FILE:-无})"
@@ -2178,6 +2767,12 @@ if [ -s "$LAST_SOURCE" ]; then
                                           START_ORDER="${lorder:-loop}"; START_IDX="${lidx:-0}"; } ;;
         xiaoyuzhou) [ -n "${ldir:-}" ] && { START_MODE="xiaoyuzhou"; START_ARG="$ldir";
                                             START_ORDER="${lorder:-loop}"; START_IDX="${lidx:-0}"; } ;;
+        qqmusic)    [ -n "${ldir:-}" ] && { START_MODE="qqmusic"; START_ARG="$ldir";
+                                            START_ORDER="${lorder:-loop}"; START_IDX="${lidx:-0}"; } ;;
+        xiaohongshu) [ -n "${ldir:-}" ] && { START_MODE="xiaohongshu"; START_ARG="$ldir";
+                                             START_ORDER="${lorder:-repeat}"; START_IDX="${lidx:-0}"; } ;;
+        playlist)   [ -n "${ldir:-}" ] && { START_MODE="playlist"; START_ARG="$ldir";
+                                            START_ORDER="${lorder:-loop}"; START_IDX="${lidx:-0}"; } ;;
     esac
 fi
 case "$START_MODE" in
@@ -2233,6 +2828,27 @@ case "$START_MODE" in
         [ "$START_ORDER" = "shuffle" ] && idx=0
         [ "$ctx" = "episode" ] && idx=0
         start_xiaoyuzhou "$ctx" "$cid" "$START_ORDER" "$idx" || start_spotify
+        ;;
+    qqmusic)
+        ctx="${START_ARG%%:*}"; cid=""
+        case "$ctx" in song|playlist|album|singer|toplist) cid="${START_ARG#*:}" ;; esac
+        idx="$START_IDX"
+        [ "$START_ORDER" = "shuffle" ] && idx=0
+        [ "$ctx" = "song" ] && idx=0
+        start_qqmusic "$ctx" "$cid" "$START_ORDER" "$idx" || start_spotify
+        ;;
+    xiaohongshu)
+        ctx="${START_ARG%%:*}"; cid=""
+        case "$ctx" in video|user) cid="${START_ARG#*:}" ;; esac
+        idx="$START_IDX"
+        [ "$START_ORDER" = "shuffle" ] && idx=0
+        [ "$ctx" = "video" ] && idx=0
+        start_xiaohongshu "$ctx" "$cid" "$START_ORDER" "$idx" || start_spotify
+        ;;
+    playlist)
+        idx="$START_IDX"
+        [ "$START_ORDER" = "shuffle" ] && idx=0
+        start_playlist "$START_ARG" "$START_ORDER" "$idx" || start_spotify
         ;;
 esac
 
@@ -2295,6 +2911,9 @@ while true; do
                 youtube) start_youtube_track "$_retry_ss" ;;
                 bandcamp) start_bandcamp_track "$_retry_ss" ;;
                 xiaoyuzhou) start_xiaoyuzhou_track "$_retry_ss" ;;
+                qqmusic) start_qqmusic_track "$_retry_ss" ;;
+                xiaohongshu) start_xiaohongshu_track "$_retry_ss" ;;
+                playlist) start_playlist_track "$_retry_ss" ;;
             esac
             SKIP_PENDING=0
             continue
@@ -2369,6 +2988,24 @@ while true; do
             fi
             LAST_START=$(date +%s)
             advance_xiaoyuzhou
+        elif [ "$SRC_NAME" = "qqmusic" ]; then
+            if [ "$FAIL_COUNT" -gt 0 ] && [ $((FAIL_COUNT % 10)) -eq 0 ]; then
+                log "qqmusic 已连续 $FAIL_COUNT 首曲目 <10s 失败 (VIP/地区受限或凭据失效), 继续跳歌保持 qqmusic 音源"
+            fi
+            LAST_START=$(date +%s)
+            advance_qqmusic
+        elif [ "$SRC_NAME" = "xiaohongshu" ]; then
+            if [ "$FAIL_COUNT" -gt 0 ] && [ $((FAIL_COUNT % 10)) -eq 0 ]; then
+                log "xiaohongshu 已连续 $FAIL_COUNT 个视频 <10s 失败 (失效/受限或需 Cookie), 继续跳曲保持 xiaohongshu 音源"
+            fi
+            LAST_START=$(date +%s)
+            advance_xiaohongshu
+        elif [ "$SRC_NAME" = "playlist" ]; then
+            if [ "$FAIL_COUNT" -gt 0 ] && [ $((FAIL_COUNT % 10)) -eq 0 ]; then
+                log "playlist 已连续 $FAIL_COUNT 首曲目 <10s 失败, 继续跳歌保持 playlist 音源"
+            fi
+            LAST_START=$(date +%s)
+            advance_playlist
         else
             if [ "$FAIL_COUNT" -ge 3 ]; then
                 log "音源连续快速失败 3 次, 整链退出交 systemd 重启"
@@ -2418,6 +3055,62 @@ while true; do
                 handle_cmd "idle-pause" || true
             elif [ -n "$_lcnt" ] && [ "$_lcnt" != "0" ] && [ "$_lcnt" -gt 0 ] 2>/dev/null && [ "${PAUSED_BY_IDLE:-0}" = 1 ]; then
                 handle_cmd "idle-resume" || true
+            fi
+        fi
+
+        # Spotify 唤醒活性巡检: 若唤醒 8~30s 后既无活跃流也无播放事件且有有效快照，自动快照重建兜底
+        if [ "$SRC_NAME" = "spotify" ] && [ "${PAUSED_BY_IDLE:-0}" = 0 ] && [ ! -e "$IDLE_FLAG" ] \
+           && [ "${LAST_SPOTIFY_RESUME_TS:-0}" -gt 0 ] && [ "${SPOTIFY_RESUME_RETRIED:-0}" = 0 ]; then
+            _sp_elapsed=$((_loop_now - LAST_SPOTIFY_RESUME_TS))
+            if [ "$_sp_elapsed" -ge 8 ] && [ "$_sp_elapsed" -le 30 ]; then
+                _sp_watch_rc=0
+                python3 -c '
+import json, os, sys
+sflag, pfile, rfile, rts_s = sys.argv[1:5]
+rts = float(rts_s or 0)
+try:
+    if os.path.exists(sflag) and os.stat(sflag).st_mtime >= rts:
+        sys.exit(0)
+except OSError:
+    pass
+try:
+    if os.path.exists(pfile):
+        with open(pfile, "r", encoding="utf-8") as f:
+            pos = json.load(f) or {}
+        if pos.get("playing") is True and float(pos.get("ts") or 0) >= rts:
+            sys.exit(0)
+except Exception:
+    pass
+try:
+    with open(rfile, "r", encoding="utf-8") as f:
+        snap = json.load(f) or {}
+except Exception:
+    sys.exit(0)
+if not (snap.get("track_uri") or snap.get("context_uri")):
+    sys.exit(0)
+if snap.get("paused_by_idle"):
+    sys.exit(10)
+if not snap.get("resume_skipped"):
+    res_ts = float(snap.get("resumed_at_ts") or snap.get("resumed_at") or 0)
+    if res_ts >= (rts - 2.0):
+        sys.exit(10)
+sys.exit(0)
+' "$SPOTIFY_STREAMING_FLAG" "$SPOTIFY_POS_FILE" "$CACHE_DIR/spotify_resume.json" "$LAST_SPOTIFY_RESUME_TS" >/dev/null 2>&1 || _sp_watch_rc=$?
+                SPOTIFY_RESUME_RETRIED=1
+                if [ "$_sp_watch_rc" -eq 10 ]; then
+                    log "检测到 Spotify 唤醒 ${_sp_elapsed}s 后仍未出声, 触发快照兜底重建..."
+                    touch "$GAP_FLAG" 2>/dev/null || true
+                    if [ -x "$SPOTIFY_HELPER" ]; then
+                        (
+                            out=$("$SPOTIFY_HELPER" idle-resume --force-snapshot 2>&1)
+                            rc=$?
+                            [ -n "$out" ] && echo "radiod: [spotify-watchdog-recover rc=$rc] $out"
+                            if [ "$rc" -eq 25 ] && [ ! -e "$IDLE_FLAG" ] && [ -p "$CMD_FIFO" ]; then
+                                printf 'spotify-reconnect\n' > "$CMD_FIFO" 2>/dev/null || true
+                            fi
+                        ) 3>&- 4>&- &
+                    fi
+                fi
             fi
         fi
     fi

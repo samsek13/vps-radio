@@ -1,0 +1,564 @@
+/* JAM PALACE · 极速廉价超浮夸 3 大入口看板 & 悬浮奖章 (零模糊 / 零重绘 / 100% GPU 低耗高调) */
+
+@keyframes cheapSheenSweep {
+  0%, 30%  { transform: translate3d(-130%, 0, 0) skewX(-22deg); }
+  72%, 100% { transform: translate3d(290%, 0, 0) skewX(-22deg); }
+}
+
+@keyframes cheapBlink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: .45; }
+}
+
+@keyframes cheapPop {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.06); }
+}
+
+@keyframes cheapFloat {
+  0%, 100% { transform: translate3d(0, 0, 0); }
+  50% { transform: translate3d(0, -4px, 0); }
+}
+
+/* ================= 顶栏三游戏霓虹胶囊按钮 ================= */
+.wash-hud-btn,
+.gacha-hud-btn,
+.mochi-hud-btn {
+  position: relative;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 900;
+  letter-spacing: .07em;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 2px solid #fff59d;
+  white-space: nowrap;
+  transition: transform .1s ease;
+}
+.wash-hud-btn {
+  color: #240c00;
+  background: linear-gradient(120deg, #fff9c4 0%, #ffd700 50%, #ff9900 100%);
+  box-shadow: 0 3px 0 #6e3500;
+}
+.gacha-hud-btn {
+  color: #fffef2;
+  background: linear-gradient(120deg, #620d82 0%, #d4145a 55%, #e68200 100%);
+  border-color: #ff9df0;
+  box-shadow: 0 3px 0 #3f0432;
+}
+.mochi-hud-btn {
+  color: #06281c;
+  background: linear-gradient(120deg, #d8ffe8 0%, #52e5a8 50%, #ffd700 100%);
+  border-color: #d4fff0;
+  box-shadow: 0 3px 0 #0a452e;
+}
+.wash-hud-btn:hover,
+.gacha-hud-btn:hover,
+.mochi-hud-btn:hover { transform: scale(1.07); }
+.wash-hud-btn:active,
+.gacha-hud-btn:active,
+.mochi-hud-btn:active { transform: scale(.95); }
+
+.wash-hud-btn::after,
+.mochi-hud-btn::after {
+  position: absolute;
+  top: -7px;
+  right: -5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 8px;
+  font-weight: 900;
+  color: #fff;
+  border: 1.5px solid #fff;
+}
+.wash-hud-btn::after { content: "GOD"; background: #ff1e8a; }
+.mochi-hud-btn::after { content: "3D"; background: #0099ff; }
+.gacha-hud-btn.has-chest::after {
+  content: "";
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #ff2e88;
+  border: 2px solid #fff;
+  animation: cheapBlink .8s steps(2, end) infinite;
+}
+
+/* ================= C 位廉价超浮夸三联看板 ================= */
+.wash-hero-stage,
+.gacha-hero-stage,
+.mochi-hero-stage {
+  position: relative;
+  width: 100%;
+  max-width: 920px;
+  margin: 7px auto 3px;
+  z-index: 6;
+  contain: layout style;
+}
+
+.hero-offscreen,
+.hero-offscreen *,
+.hero-offscreen *::before,
+.hero-offscreen *::after {
+  animation-play-state: paused !important;
+}
+
+/* 彻底关闭高消耗 blur 光晕与旋转 conic 射线盘 */
+.wash-hero-halo,
+.gacha-hero-halo,
+.mochi-hero-halo,
+.wash-hero-rays,
+.gacha-hero-rays {
+  display: none !important;
+}
+
+.wash-corner-sticker,
+.gacha-corner-sticker,
+.mochi-corner-sticker {
+  position: absolute;
+  top: -11px;
+  z-index: 6;
+  pointer-events: none;
+  padding: 3px 12px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: .06em;
+  border: 2px solid #fff;
+  box-shadow: 0 3px 0 rgba(0, 0, 0, .65);
+}
+.wash-corner-sticker.left  { left: 14px; color: #290e00; background: linear-gradient(90deg, #fffbe0, #ffd700); }
+.wash-corner-sticker.right { right: 14px; color: #fff; background: linear-gradient(90deg, #ff1e8a, #ff8800); }
+.gacha-corner-sticker.left  { left: 14px; color: #1c0318; background: linear-gradient(90deg, #fff8b8, #ff7bd5); }
+.gacha-corner-sticker.right { right: 14px; color: #041e28; background: linear-gradient(90deg, #00f5ff, #ffd700); }
+.mochi-corner-sticker.left  { left: 14px; color: #06281c; background: linear-gradient(90deg, #e0fff0, #52e5a8); }
+.mochi-corner-sticker.right { right: 14px; color: #fff; background: linear-gradient(90deg, #ff2e88, #00c4ff); }
+
+.wash-hero-billboard,
+.gacha-entry-btn.gacha-hero-billboard,
+.mochi-hero-billboard {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  min-height: 138px;
+  border-radius: 22px;
+  padding: 16px 20px 18px;
+  border: 4px dashed #ffd700;
+  outline: 2px solid rgba(255, 255, 255, .85);
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  color: #fffdf5;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  contain: layout style paint;
+  transition: transform .12s ease;
+}
+
+.wash-hero-billboard {
+  border-color: #ffd700;
+  outline: 2px solid rgba(255, 245, 160, .88);
+  background:
+    repeating-linear-gradient(135deg, rgba(255, 215, 0, .09) 0 14px, transparent 14px 28px),
+    linear-gradient(125deg, #2d1000 0%, #8a4300 42%, #7d1532 76%, #2b0f00 100%);
+  box-shadow: 0 7px 0 #4d2600, inset 0 2px 0 rgba(255, 255, 220, .7);
+}
+.gacha-entry-btn.gacha-hero-billboard {
+  border-color: #ff4db8;
+  outline: 2px solid rgba(0, 245, 255, .88);
+  background:
+    repeating-linear-gradient(135deg, rgba(255, 30, 138, .12) 0 14px, transparent 14px 28px),
+    linear-gradient(125deg, #32065c 0%, #9a1069 44%, #a85b00 76%, #29074d 100%);
+  box-shadow: 0 7px 0 #450538, inset 0 2px 0 rgba(255, 240, 255, .7);
+}
+.mochi-hero-billboard {
+  border-color: #52e5a8;
+  outline: 2px solid rgba(255, 215, 0, .88);
+  background:
+    repeating-linear-gradient(135deg, rgba(82, 229, 168, .10) 0 14px, transparent 14px 28px),
+    linear-gradient(125deg, #07261c 0%, #0f563f 46%, #4d1955 80%, #151438 100%);
+  box-shadow: 0 7px 0 #073021, inset 0 2px 0 rgba(220, 255, 240, .7);
+}
+
+.wash-hero-billboard:hover,
+.gacha-entry-btn.gacha-hero-billboard:hover,
+.mochi-hero-billboard:hover {
+  transform: translateY(-3px) scale(1.012);
+}
+.wash-hero-billboard:active,
+.gacha-entry-btn.gacha-hero-billboard:active,
+.mochi-hero-billboard:active {
+  transform: translateY(3px) scale(.985);
+}
+
+/* 廉价高速扫光条（纯 transform 合成器层） */
+.wash-hero-sheen,
+.gacha-hero-sheen,
+.mochi-hero-sheen {
+  position: absolute;
+  top: -25%;
+  left: -30%;
+  width: 28%;
+  height: 160%;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, .42), transparent);
+  animation: cheapSheenSweep 2.4s linear infinite;
+  will-change: transform;
+}
+.wash-hero-sheen.s2,
+.gacha-hero-sheen.s2 {
+  display: none !important;
+}
+
+.wash-hero-bulbs,
+.gacha-hero-bulbs {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  height: 6px;
+  pointer-events: none;
+  background-image: radial-gradient(circle, #fffbe6 0 2.5px, transparent 3.2px);
+  background-size: 28px 6px;
+  animation: cheapBlink .7s steps(2, end) infinite;
+}
+.wash-hero-bulbs.top, .gacha-hero-bulbs.top { top: 4px; }
+.wash-hero-bulbs.bot, .gacha-hero-bulbs.bot { bottom: 4px; animation-delay: -.35s; }
+
+/* 看板立体小图 */
+.wash-hero-diorama,
+.gacha-hero-fan,
+.mochi-hero-diorama {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  width: 108px;
+  height: 98px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.wh-aureole {
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  border: 2.5px dashed #ffd700;
+  background: radial-gradient(circle, rgba(255, 224, 102, .42), transparent 72%);
+}
+.wh-crown { position: absolute; top: -6px; left: 50%; transform: translateX(-50%); font-size: 20px; z-index: 4; }
+.wh-pig { position: relative; z-index: 3; width: 78px; height: 84px; object-fit: contain; animation: cheapFloat 2.2s ease-in-out infinite; }
+.wh-bubble, .wh-coin { position: absolute; z-index: 4; }
+.wh-bubble {
+  border-radius: 50%;
+  border: 1.5px solid #fff;
+  background: rgba(0, 245, 255, .38);
+}
+.wh-bubble.b1 { width: 16px; height: 16px; top: 10px; left: 4px; }
+.wh-bubble.b2 { width: 13px; height: 13px; top: 20px; right: 4px; }
+.wh-bubble.b3 { width: 15px; height: 15px; bottom: 16px; left: 8px; }
+.wh-coin { font-size: 14px; }
+.wh-coin.c1 { bottom: 16px; right: 2px; }
+.wh-coin.c2 { top: 6px; right: 10px; }
+
+.wh-seal, .gh-seal-badge, .mh-seal {
+  position: absolute;
+  left: 50%;
+  bottom: -4px;
+  transform: translateX(-50%);
+  z-index: 5;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1.5px solid #fff;
+  background: linear-gradient(90deg, #fff6a6, #ffd700);
+  color: #240900;
+  font-size: 9.5px;
+  font-weight: 900;
+  white-space: nowrap;
+}
+.gh-seal-badge { background: linear-gradient(90deg, #ff1e8a, #ffd700, #00f5ff); }
+
+.gh-card {
+  position: absolute;
+  width: 52px;
+  height: 70px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #22093a;
+  border: 2px solid #ffd700;
+}
+.gh-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.gh-card.c1 { left: 2px; top: 10px; transform: rotate(-14deg); border-color: #ff6ec7; z-index: 1; }
+.gh-card.c2 { left: 28px; top: 3px; transform: scale(1.06); border-color: #00f5ff; z-index: 3; }
+.gh-card.c3 { left: 54px; top: 12px; transform: rotate(14deg); border-color: #ffd700; z-index: 2; }
+
+.mochi-hero-diorama {
+  border-radius: 18px;
+  background: radial-gradient(circle at 50% 42%, rgba(82, 229, 168, .28), rgba(6, 26, 22, .88));
+  border: 2px solid #52e5a8;
+}
+.mh-star { position: absolute; top: 4px; left: 50%; transform: translateX(-50%); font-size: 14px; color: #ffd700; }
+.mh-pig { position: absolute; left: 6px; bottom: 8px; width: 46px; height: 46px; object-fit: contain; transform: rotate(-8deg); }
+.mh-nailoong { position: absolute; right: 6px; bottom: 8px; width: 48px; height: 48px; object-fit: contain; transform: rotate(7deg); }
+.mh-cat { position: absolute; top: 20px; left: 50%; transform: translateX(-50%); width: 32px; height: 32px; object-fit: contain; }
+
+/* 文案区域 */
+.wash-hero-main, .gacha-entry-main, .mochi-hero-main {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.wash-hero-kicker, .gacha-hero-kicker, .mochi-hero-kicker {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 900;
+  color: #190512;
+  background: linear-gradient(90deg, #fffbe0, #ffd700 45%, #00f5ff);
+  border: 1px solid #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mochi-hero-kicker { background: linear-gradient(90deg, #d8ffe8, #52e5a8 50%, #ffd700); color: #05261a; }
+
+.wash-hero-title-row, .gacha-hero-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+}
+.wash-hero-title-svg, .gacha-hero-title-svg { width: 28px; height: 28px; flex: none; }
+
+.wash-hero-title,
+.gacha-hero-billboard .gacha-entry-title,
+.mochi-hero-title {
+  font-size: clamp(19px, 2.7vw, 30px);
+  font-weight: 900;
+  line-height: 1.15;
+  letter-spacing: .04em;
+  color: #fff69b;
+  text-shadow: 0 2px 0 #3a0d00, 0 0 12px rgba(255, 215, 0, .85);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+.gacha-hero-billboard .gacha-entry-title { color: #ffe6ff; text-shadow: 0 2px 0 #420432, 0 0 12px rgba(255, 30, 138, .9); }
+.mochi-hero-title { color: #b8ffe0; text-shadow: 0 2px 0 #052e20, 0 0 12px rgba(82, 229, 168, .85); }
+
+.wash-hero-sub, .gacha-entry-sub, .mochi-hero-sub {
+  font-size: 12px;
+  font-weight: 700;
+  color: #fff5dc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.wash-hero-chips, .gacha-hero-chips, .mochi-hero-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+.wh-chip, .gh-chip, .mh-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 900;
+  border: 1px solid rgba(255, 240, 160, .75);
+  background: rgba(16, 6, 24, .75);
+  color: #fffbe8;
+}
+.wh-chip.cyan, .gh-chip.cyan, .mh-chip.cyan { border-color: #00f5ff; color: #cffafe; }
+.wh-chip.pink, .gh-chip.pink, .mh-chip.pink { border-color: #ff5ac8; color: #ffe0f5; }
+.gh-chip.gold, .mh-chip.gold { border-color: #ffd700; color: #fff6b0; }
+
+/* 右侧行动按钮 */
+.wash-hero-cta-wrap, .gacha-hero-cta-wrap, .mochi-hero-cta-wrap {
+  position: relative;
+  z-index: 2;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.wash-hero-cta, .gacha-entry-pill, .mochi-hero-cta {
+  padding: 13px 20px;
+  border-radius: 999px;
+  font-size: clamp(14px, 1.6vw, 18px);
+  font-weight: 900;
+  letter-spacing: .05em;
+  border: 2.5px solid #fff;
+  white-space: nowrap;
+  animation: cheapPop 1.1s ease-in-out infinite;
+}
+.wash-hero-cta {
+  color: #290b00;
+  background: linear-gradient(120deg, #ffffff 0%, #fff59d 30%, #ffd700 70%, #ff9d00 100%);
+  box-shadow: 0 5px 0 #6e3500;
+}
+.gacha-entry-pill, .gacha-entry-pill.hot {
+  color: #190218;
+  background: linear-gradient(120deg, #00f5ff 0%, #fff394 40%, #ffd700 70%, #ff2e88 100%);
+  box-shadow: 0 5px 0 #59043a;
+}
+.mochi-hero-cta {
+  color: #05261a;
+  background: linear-gradient(120deg, #fffce0 0%, #52e5a8 45%, #ffd700 100%);
+  box-shadow: 0 5px 0 #08402b;
+}
+.wash-hero-keyhint, .gacha-hero-keyhint, .mochi-hero-keyhint {
+  font-size: 9.5px;
+  font-weight: 900;
+  letter-spacing: .12em;
+  color: #ffe8a3;
+}
+
+/* ================= 左下 3 个极速霓虹悬浮球 ================= */
+.wash-fab, .gacha-fab, .mochi-fab {
+  position: fixed;
+  left: 14px;
+  z-index: 89;
+  width: 74px;
+  height: 86px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: transform .15s ease, opacity .18s ease;
+}
+.gacha-fab { bottom: 54px; }
+.wash-fab  { bottom: 152px; }
+.mochi-fab { bottom: 250px; }
+
+.wash-fab-halo, .gacha-fab-halo, .mochi-fab-halo { display: none !important; }
+
+.wash-fab-ring, .gacha-fab-ring, .mochi-fab-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 15px;
+  border: 2.5px solid #ffd700;
+}
+.wash-fab-ring { background: #3d1c00; border-color: #ffd700; }
+.gacha-fab-ring { background: #380652; border-color: #ff4db8; }
+.mochi-fab-ring { background: #072e20; border-color: #52e5a8; }
+
+.wash-fab-inner, .gacha-fab-pack, .mochi-fab-inner {
+  position: relative;
+  z-index: 2;
+  width: calc(100% - 8px);
+  height: calc(100% - 8px);
+  border-radius: 11px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: #fffbe6;
+}
+.wash-fab-inner { background: linear-gradient(155deg, #4b2500, #a65c00); }
+.gacha-fab-pack { background: linear-gradient(155deg, #3c086b, #a11466); }
+.mochi-fab-inner { background: linear-gradient(155deg, #0a3525, #125c42); }
+
+.wfp-top, .gfp-top, .mfp-top { font-size: 8px; font-weight: 900; color: #00f5ff; }
+.wfp-img { width: 38px; height: 38px; object-fit: contain; }
+.gfp-svg { width: 24px; height: 27px; }
+.mfp-pair { display: flex; align-items: center; gap: 2px; }
+.mfp-pair img { width: 24px; height: 24px; object-fit: contain; }
+.wfp-lbl, .gfp-lbl, .mfp-lbl { font-size: 9.5px; font-weight: 900; color: #ffe875; }
+
+.wash-fab-badge, .gacha-fab-badge, .mochi-fab-badge {
+  position: absolute;
+  top: -6px;
+  right: -7px;
+  z-index: 4;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #ff1e8a, #ffd700);
+  border: 2px solid #fff;
+  color: #190218;
+  font-size: 9px;
+  font-weight: 900;
+}
+.mochi-fab-badge { background: linear-gradient(90deg, #52e5a8, #ffd700); color: #05261a; }
+
+body.wash-open .wash-fab,
+body.wash-open .gacha-fab,
+body.wash-open .mochi-fab,
+body.wash-open .nailoong-dock,
+body.gacha-open .wash-fab,
+body.gacha-open .gacha-fab,
+body.gacha-open .mochi-fab,
+body.mochitree-open .wash-fab,
+body.mochitree-open .gacha-fab,
+body.mochitree-open .mochi-fab,
+body.mochitree-open .nailoong-dock {
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(.7);
+}
+
+/* ================= 全屏游戏覆盖层 (#jamMochiModal) ================= */
+.mochi-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 124;
+  background: #080b14;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .18s ease;
+}
+.mochi-modal.open { opacity: 1; pointer-events: auto; }
+.mochi-modal iframe { width: 100%; height: 100%; border: 0; display: block; background: #080b14; }
+
+@media (max-width: 680px) {
+  .wash-hud-btn, .gacha-hud-btn, .mochi-hud-btn { padding: 5px 9px; font-size: 11px; }
+  .wash-hero-stage, .gacha-hero-stage, .mochi-hero-stage { margin: 8px auto 3px; }
+  .wash-corner-sticker, .gacha-corner-sticker, .mochi-corner-sticker { top: -9px; font-size: 9px; padding: 2px 8px; }
+  .wash-corner-sticker.left, .gacha-corner-sticker.left, .mochi-corner-sticker.left { left: 8px; }
+  .wash-corner-sticker.right, .gacha-corner-sticker.right, .mochi-corner-sticker.right { right: 8px; }
+  .wash-hero-billboard, .gacha-entry-btn.gacha-hero-billboard, .mochi-hero-billboard {
+    padding: 13px 11px 12px;
+    min-height: 0;
+    border-radius: 16px;
+    border-width: 3px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .wash-hero-diorama, .gacha-hero-fan, .mochi-hero-diorama { width: 72px; height: 68px; }
+  .wh-pig { width: 52px; height: 56px; }
+  .gh-card { width: 34px; height: 48px; }
+  .gh-card.c2 { left: 19px; }
+  .gh-card.c3 { left: 37px; }
+  .mh-pig { width: 34px; height: 34px; left: 4px; bottom: 5px; }
+  .mh-nailoong { width: 36px; height: 36px; right: 4px; bottom: 5px; }
+  .mh-cat { width: 22px; height: 22px; top: 14px; }
+  .wash-hero-cta-wrap, .gacha-hero-cta-wrap, .mochi-hero-cta-wrap { width: 100%; }
+  .wash-hero-cta, .gacha-entry-pill, .mochi-hero-cta { width: 100%; text-align: center; padding: 9px 12px; font-size: 14px; }
+  .wash-hero-keyhint, .gacha-hero-keyhint, .mochi-hero-keyhint { display: none; }
+  .wash-fab, .gacha-fab, .mochi-fab { left: 8px; width: 54px; height: 62px; }
+  .gacha-fab { bottom: 44px; }
+  .wash-fab  { bottom: 114px; }
+  .mochi-fab { bottom: 184px; }
+  .wfp-img { width: 28px; height: 28px; }
+  .mfp-pair img { width: 18px; height: 18px; }
+  .wfp-lbl, .gfp-lbl, .mfp-lbl { font-size: 8px; }
+}

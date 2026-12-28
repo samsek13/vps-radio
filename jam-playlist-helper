@@ -1,0 +1,580 @@
+#!/usr/bin/env python3
+"""jam-playlist-helper — Cross-source playlist storage & CLI for JAM Radio."""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PLAYLIST_DIR = Path(os.environ.get("JAM_PLAYLIST_DIR", "/var/lib/radiod/playlists"))
+MEDIA_DIR = Path(os.environ.get("JAM_MEDIA_DIR", "/var/lib/radiod/media"))
+QQM_META_CACHE_FILES = (
+    Path(os.environ.get("JAM_QQM_CACHE_RUN", "/run/radiod/qqmusic_meta_cache.json")),
+    Path(os.environ.get("JAM_QQM_CACHE_LIB", "/var/lib/radiod/qqmusic_meta_cache.json")),
+)
+XYZ_META_CACHE_FILES = (
+    Path(os.environ.get("JAM_XYZ_CACHE_RUN", "/run/radiod/xiaoyuzhou_meta_cache.json")),
+    Path(os.environ.get("JAM_XYZ_CACHE_LIB", "/var/lib/radiod/xiaoyuzhou_meta_cache.json")),
+)
+XHS_META_CACHE_FILES = (
+    Path(os.environ.get("JAM_XHS_CACHE_RUN", "/run/radiod/xiaohongshu_meta_cache.json")),
+    Path(os.environ.get("JAM_XHS_CACHE_LIB", "/var/lib/radiod/xiaohongshu_meta_cache.json")),
+)
+YT_CACHE_DIR = Path(os.environ.get("JAM_YT_CACHE_DIR", "/run/radiod/yt_cache"))
+FFPROBE_BIN = os.environ.get("JAM_FFPROBE_BIN") or shutil.which("ffprobe") or "/usr/bin/ffprobe"
+ALLOWED_SOURCES = (
+    "file",
+    "netease",
+    "soundcloud",
+    "bilibili",
+    "youtube",
+    "bandcamp",
+    "xiaoyuzhou",
+    "qqmusic",
+    "xiaohongshu",
+)
+NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+HELPER_MAP = {
+    "netease": Path("/usr/local/bin/netease-helper"),
+    "soundcloud": Path("/usr/local/bin/soundcloud-helper"),
+    "bilibili": Path("/usr/local/bin/bilibili-helper"),
+    "youtube": Path("/usr/local/bin/youtube-helper"),
+    "bandcamp": Path("/usr/local/bin/bandcamp-helper"),
+    "xiaoyuzhou": Path("/usr/local/bin/xiaoyuzhou-helper"),
+    "qqmusic": Path("/usr/local/bin/qqmusic-helper"),
+    "xiaohongshu": Path("/usr/local/bin/xiaohongshu-helper"),
+}
+
+
+def clean_text(s: str, fallback: str = "") -> str:
+    s = (s or "").replace("|", "/").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    s = re.sub(r"\s+", " ", s).strip()
+    return s or fallback
+
+
+def validate_name(name: str) -> str:
+    name = (name or "").strip()
+    if not NAME_RE.fullmatch(name):
+        raise ValueError(f"invalid playlist name: {name!r} (allowed: A-Za-z0-9_-, 1-64 chars)")
+    return name
+
+
+def validate_source(source: str) -> str:
+    source = (source or "").strip().lower()
+    if source not in ALLOWED_SOURCES:
+        raise ValueError(f"unsupported source: {source!r} (allowed: {', '.join(ALLOWED_SOURCES)})")
+    return source
+
+
+def validate_track(item: dict) -> dict:
+    if not isinstance(item, dict):
+        raise ValueError("track must be a JSON object")
+    src = validate_source(str(item.get("source") or ""))
+    tid = str(item.get("id") or "").replace("\r", "").replace("\n", "").replace("\t", "").strip()
+    if not tid or "|" in tid:
+        raise ValueError(f"invalid track id for source {src}: {tid!r}")
+    if src == "file":
+        # Keep local file paths clean; if relative, anchor under MEDIA_DIR
+        if not tid.startswith("/"):
+            tid = (MEDIA_DIR / tid).as_posix()
+    title = clean_text(str(item.get("title") or ""), fallback=os.path.basename(tid) if src == "file" else tid)
+    artist = clean_text(str(item.get("artist") or ""))
+    dur = item.get("duration")
+    dur_val = None
+    if dur is not None and dur != "":
+        try:
+            f = float(dur)
+            if f > 0:
+                dur_val = round(f, 1)
+        except (TypeError, ValueError):
+            pass
+    added_at = item.get("added_at")
+    try:
+        added_at = int(added_at) if added_at is not None else int(time.time())
+    except (TypeError, ValueError):
+        added_at = int(time.time())
+    out = {
+        "source": src,
+        "id": tid,
+        "title": title,
+        "added_at": added_at,
+    }
+    if artist:
+        out["artist"] = artist
+    if dur_val is not None:
+        out["duration"] = dur_val
+    return out
+
+
+def playlist_path(name: str) -> Path:
+    return PLAYLIST_DIR / f"{validate_name(name)}.json"
+
+
+def ensure_dir():
+    PLAYLIST_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(PLAYLIST_DIR, 0o775)
+    except OSError:
+        pass
+
+
+def load_playlist(name: str, create_default: bool = False) -> dict:
+    p = playlist_path(name)
+    if not p.exists():
+        if create_default and name == "default":
+            data = {"name": "default", "tracks": [], "updated_at": int(time.time())}
+            save_playlist("default", data)
+            return data
+        raise FileNotFoundError(f"playlist not found: {name}")
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    tracks = raw.get("tracks") if isinstance(raw, dict) else []
+    if not isinstance(tracks, list):
+        tracks = []
+    return {
+        "name": validate_name(name),
+        "tracks": tracks,
+        "updated_at": raw.get("updated_at") or int(p.stat().st_mtime),
+    }
+
+
+def save_playlist(name: str, data: dict) -> dict:
+    ensure_dir()
+    name = validate_name(name)
+    tracks = [validate_track(t) for t in (data.get("tracks") or [])]
+    payload = {
+        "name": name,
+        "tracks": tracks,
+        "updated_at": int(time.time()),
+    }
+    target = playlist_path(name)
+    tmp = PLAYLIST_DIR / f".{name}.{os.getpid()}.tmp"
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o664)
+    except OSError:
+        pass
+    os.replace(tmp, target)
+    return payload
+
+
+def list_playlists() -> list[dict]:
+    ensure_dir()
+    # Ensure 'default' always exists so users have an out-of-the-box playlist
+    default_p = playlist_path("default")
+    if not default_p.exists():
+        save_playlist("default", {"name": "default", "tracks": []})
+    items = []
+    for p in sorted(PLAYLIST_DIR.glob("*.json")):
+        if p.name.startswith("."):
+            continue
+        name = p.stem
+        if not NAME_RE.fullmatch(name):
+            continue
+        try:
+            data = load_playlist(name)
+            items.append({
+                "name": name,
+                "count": len(data["tracks"]),
+                "updated_at": data["updated_at"],
+            })
+        except Exception:
+            continue
+    # Put 'default' first
+    items.sort(key=lambda x: (0 if x["name"] == "default" else 1, x["name"]))
+    return items
+
+
+def import_from_source(source: str, ctx: str, cid: str = "") -> list[dict]:
+    source = validate_source(source)
+    ctx = (ctx or "").strip()
+    cid = (cid or "").strip()
+    if source == "file":
+        target_dir = Path(cid) if cid else MEDIA_DIR
+        if not target_dir.is_dir():
+            raise ValueError(f"directory not found: {target_dir}")
+        exts = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma"}
+        files = sorted(
+            [p for p in target_dir.rglob("*") if p.is_file() and p.suffix.lower() in exts],
+            key=lambda p: str(p).lower(),
+        )
+        return [validate_track({"source": "file", "id": str(p), "title": p.name}) for p in files]
+
+    helper = HELPER_MAP.get(source)
+    if not helper or not helper.exists():
+        raise FileNotFoundError(f"helper not found for {source}: {helper}")
+    cmd = [str(helper), "list", ctx]
+    if cid:
+        cmd.append(cid)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=45)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"{source} list failed (rc={res.returncode})")
+    tracks = []
+    for line in res.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if " " in line:
+            tid, title = line.split(" ", 1)
+        else:
+            tid, title = line, line
+        tracks.append(validate_track({"source": source, "id": tid, "title": title}))
+    return tracks
+
+
+def _load_json_dict(paths: tuple[Path, ...]) -> dict:
+    merged: dict = {}
+    # Load later paths first so /run overrides /var/lib if both exist
+    for p in reversed(paths):
+        try:
+            if p.is_file():
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    merged.update(data)
+        except Exception:
+            continue
+    return merged
+
+
+def _probe_local_duration(path_str: str, timeout: float = 2.0) -> float | None:
+    if not path_str or not os.path.isfile(path_str) or not Path(FFPROBE_BIN).exists():
+        return None
+    try:
+        res = subprocess.run(
+            [
+                FFPROBE_BIN,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                path_str,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if res.returncode == 0:
+            val = float((res.stdout or "").strip())
+            if val > 0:
+                return round(val, 1)
+    except Exception:
+        pass
+    return None
+
+
+def enrich_tracks_from_cache(tracks: list[dict], probe_local_limit: int = 30) -> list[dict]:
+    """Enrich missing duration (and artist when cached) from local metadata caches without network I/O."""
+    if not tracks:
+        return []
+
+    need_qqm = any(t.get("source") == "qqmusic" and (not t.get("duration") or not t.get("artist")) for t in tracks)
+    need_xyz = any(t.get("source") == "xiaoyuzhou" and not t.get("duration") for t in tracks)
+    need_xhs = any(t.get("source") == "xiaohongshu" and (not t.get("duration") or not t.get("artist")) for t in tracks)
+    qqm_cache = _load_json_dict(QQM_META_CACHE_FILES) if need_qqm else {}
+    xyz_cache = _load_json_dict(XYZ_META_CACHE_FILES) if need_xyz else {}
+    xyz_lower = {str(k).lower(): v for k, v in xyz_cache.items() if isinstance(v, dict)} if xyz_cache else {}
+    xhs_cache = _load_json_dict(XHS_META_CACHE_FILES) if need_xhs else {}
+    xhs_lower = {str(k).lower(): v for k, v in xhs_cache.items() if isinstance(v, dict)} if xhs_cache else {}
+
+    local_candidates = [
+        i for i, t in enumerate(tracks)
+        if t.get("source") == "file" and not t.get("duration") and t.get("id") and os.path.isfile(str(t.get("id")))
+    ]
+    allow_probe = 0 < len(local_candidates) <= max(0, int(probe_local_limit))
+    probe_start = time.monotonic()
+
+    enriched: list[dict] = []
+    for idx, orig in enumerate(tracks):
+        t = dict(orig)
+        src = t.get("source")
+        tid = str(t.get("id") or "")
+        has_dur = isinstance(t.get("duration"), (int, float)) and float(t["duration"]) > 0
+
+        if src == "qqmusic" and tid:
+            meta = qqm_cache.get(tid)
+            if isinstance(meta, dict):
+                if not has_dur:
+                    try:
+                        d = float(meta.get("duration") or 0)
+                        if d > 0:
+                            t["duration"] = round(d, 1)
+                            has_dur = True
+                    except (TypeError, ValueError):
+                        pass
+                if not t.get("artist") and meta.get("singer"):
+                    t["artist"] = clean_text(str(meta.get("singer")))
+        elif src == "xiaoyuzhou" and tid and not has_dur:
+            meta = xyz_cache.get(tid) or xyz_lower.get(tid.lower())
+            if isinstance(meta, dict):
+                try:
+                    d = float(meta.get("duration") or 0)
+                    if d > 0:
+                        t["duration"] = round(d, 1)
+                except (TypeError, ValueError):
+                    pass
+        elif src == "xiaohongshu" and tid:
+            meta = xhs_cache.get(tid) or xhs_lower.get(tid.lower())
+            if isinstance(meta, dict):
+                if not has_dur:
+                    try:
+                        d = float(meta.get("duration") or 0)
+                        if d > 0:
+                            t["duration"] = round(d, 1)
+                    except (TypeError, ValueError):
+                        pass
+                if not t.get("artist") and meta.get("author"):
+                    t["artist"] = clean_text(str(meta.get("author")))
+        elif src == "youtube" and tid and not has_dur:
+            if "/" not in tid and "\\" not in tid and ".." not in tid:
+                yt_file = YT_CACHE_DIR / f"{tid}.json"
+                try:
+                    if yt_file.is_file():
+                        ydata = json.loads(yt_file.read_text(encoding="utf-8"))
+                        if isinstance(ydata, dict):
+                            d = float(ydata.get("duration") or 0)
+                            if d > 0:
+                                t["duration"] = round(d, 1)
+                except Exception:
+                    pass
+        elif src == "file" and not has_dur and allow_probe and idx in local_candidates:
+            if (time.monotonic() - probe_start) < 4.0:
+                probed = _probe_local_duration(tid, timeout=2.0)
+                if probed:
+                    t["duration"] = probed
+
+        enriched.append(t)
+    return enriched
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print("usage: jam-playlist-helper <list-playlists|get|list|preview|create|delete|rename|add|add-json|remove|move|reorder|clear|import|add-search> ...", file=sys.stderr)
+        return 2
+    cmd = argv[1]
+    try:
+        if cmd == "list-playlists":
+            print(json.dumps({"playlists": list_playlists()}, ensure_ascii=False))
+            return 0
+
+        if cmd == "get":
+            name = argv[2] if len(argv) > 2 else "default"
+            data = load_playlist(name, create_default=(name == "default"))
+            data["tracks"] = enrich_tracks_from_cache(data["tracks"], probe_local_limit=20)
+            print(json.dumps(data, ensure_ascii=False))
+            return 0
+
+        if cmd == "preview":
+            if len(argv) < 4:
+                raise ValueError("usage: preview <source> <ctx> [cid]")
+            src = validate_source(argv[2])
+            ctx = argv[3]
+            cid = argv[4] if len(argv) > 4 else ""
+            tracks = import_from_source(src, ctx, cid)
+            tracks = enrich_tracks_from_cache(tracks, probe_local_limit=20)
+            print(json.dumps({
+                "source": src,
+                "ctx": ctx,
+                "cid": cid,
+                "count": len(tracks),
+                "tracks": tracks,
+            }, ensure_ascii=False))
+            return 0
+
+        if cmd == "list":
+            name = argv[2] if len(argv) > 2 else "default"
+            data = load_playlist(name, create_default=(name == "default"))
+            for t in data["tracks"]:
+                src = clean_text(t.get("source", ""))
+                tid = str(t.get("id", "")).replace("\t", " ").replace("\r", "").replace("\n", "")
+                title = clean_text(t.get("title", ""), fallback=tid)
+                print(f"{src}\t{tid}\t{title}")
+            return 0
+
+        if cmd == "create":
+            name = validate_name(argv[2])
+            if playlist_path(name).exists():
+                raise FileExistsError(f"playlist already exists: {name}")
+            data = save_playlist(name, {"name": name, "tracks": []})
+            print(json.dumps(data, ensure_ascii=False))
+            return 0
+
+        if cmd == "delete":
+            name = validate_name(argv[2])
+            if name == "default":
+                raise ValueError("cannot delete default playlist (use clear instead)")
+            p = playlist_path(name)
+            if not p.exists():
+                raise FileNotFoundError(f"playlist not found: {name}")
+            p.unlink()
+            print(json.dumps({"ok": True, "deleted": name}, ensure_ascii=False))
+            return 0
+
+        if cmd == "rename":
+            old_name = validate_name(argv[2])
+            new_name = validate_name(argv[3])
+            if old_name == "default":
+                raise ValueError("cannot rename default playlist")
+            old_p = playlist_path(old_name)
+            new_p = playlist_path(new_name)
+            if not old_p.exists():
+                raise FileNotFoundError(f"playlist not found: {old_name}")
+            if new_p.exists():
+                raise FileExistsError(f"target playlist already exists: {new_name}")
+            data = load_playlist(old_name)
+            save_playlist(new_name, data)
+            old_p.unlink()
+            print(json.dumps({"ok": True, "old": old_name, "new": new_name}, ensure_ascii=False))
+            return 0
+
+        if cmd == "add":
+            if len(argv) < 6:
+                raise ValueError("usage: add <name> <source> <id> <title> [artist] [duration]")
+            name, src, tid, title = argv[2], argv[3], argv[4], argv[5]
+            artist = argv[6] if len(argv) > 6 else ""
+            duration = argv[7] if len(argv) > 7 else None
+            data = load_playlist(name, create_default=(name == "default"))
+            pos = int(os.environ.get("JAM_ADD_POS", "-1"))
+            track = validate_track({
+                "source": src,
+                "id": tid,
+                "title": title,
+                "artist": artist,
+                "duration": duration,
+            })
+            [track] = enrich_tracks_from_cache([track], probe_local_limit=1)
+            if 0 <= pos <= len(data["tracks"]):
+                added_index = pos
+                data["tracks"].insert(pos, track)
+            else:
+                added_index = len(data["tracks"])
+                data["tracks"].append(track)
+            saved = save_playlist(name, data)
+            saved["added_index"] = added_index
+            saved["added_count"] = 1
+            print(json.dumps(saved, ensure_ascii=False))
+            return 0
+
+        if cmd == "add-json":
+            name = argv[2]
+            data = load_playlist(name, create_default=(name == "default"))
+            raw = json.loads(sys.stdin.read() or "[]")
+            items = raw if isinstance(raw, list) else [raw]
+            new_tracks = enrich_tracks_from_cache([validate_track(it) for it in items], probe_local_limit=10)
+            pos = int(os.environ.get("JAM_ADD_POS", "-1"))
+            if 0 <= pos <= len(data["tracks"]):
+                added_index = pos
+                data["tracks"][pos:pos] = new_tracks
+            else:
+                added_index = len(data["tracks"])
+                data["tracks"].extend(new_tracks)
+            saved = save_playlist(name, data)
+            saved["added_index"] = added_index
+            saved["added_count"] = len(new_tracks)
+            print(json.dumps(saved, ensure_ascii=False))
+            return 0
+
+        if cmd == "remove":
+            name = argv[2]
+            idx = int(argv[3])
+            data = load_playlist(name)
+            if idx < 0 or idx >= len(data["tracks"]):
+                raise IndexError(f"index out of range: {idx}")
+            removed = data["tracks"].pop(idx)
+            saved = save_playlist(name, data)
+            print(json.dumps({"playlist": saved, "removed": removed}, ensure_ascii=False))
+            return 0
+
+        if cmd == "move":
+            name = argv[2]
+            from_idx = int(argv[3])
+            to_idx = int(argv[4])
+            data = load_playlist(name)
+            n = len(data["tracks"])
+            if from_idx < 0 or from_idx >= n or to_idx < 0 or to_idx >= n:
+                raise IndexError(f"index out of range: {from_idx} -> {to_idx} (len={n})")
+            item = data["tracks"].pop(from_idx)
+            data["tracks"].insert(to_idx, item)
+            saved = save_playlist(name, data)
+            print(json.dumps(saved, ensure_ascii=False))
+            return 0
+
+        if cmd == "reorder":
+            name = argv[2]
+            data = load_playlist(name, create_default=(name == "default"))
+            raw = json.loads(sys.stdin.read() or "{}")
+            if isinstance(raw, dict) and "tracks" in raw:
+                new_tracks = [validate_track(t) for t in raw["tracks"]]
+            elif isinstance(raw, list):
+                if all(isinstance(x, int) for x in raw):
+                    if sorted(raw) != list(range(len(data["tracks"]))):
+                        raise ValueError("indices must be a permutation of 0..len-1")
+                    new_tracks = [data["tracks"][i] for i in raw]
+                else:
+                    new_tracks = [validate_track(t) for t in raw]
+            else:
+                raise ValueError("expected tracks list or permutation indices")
+            data["tracks"] = new_tracks
+            saved = save_playlist(name, data)
+            print(json.dumps(saved, ensure_ascii=False))
+            return 0
+
+        if cmd == "clear":
+            name = argv[2]
+            data = load_playlist(name, create_default=(name == "default"))
+            data["tracks"] = []
+            saved = save_playlist(name, data)
+            print(json.dumps(saved, ensure_ascii=False))
+            return 0
+
+        if cmd == "import":
+            if len(argv) < 5:
+                raise ValueError("usage: import <name> <source> <ctx> [cid]")
+            name, src, ctx = argv[2], argv[3], argv[4]
+            cid = argv[5] if len(argv) > 5 else ""
+            data = load_playlist(name, create_default=(name == "default"))
+            imported = enrich_tracks_from_cache(import_from_source(src, ctx, cid), probe_local_limit=20)
+            added_index = len(data["tracks"])
+            data["tracks"].extend(imported)
+            saved = save_playlist(name, data)
+            print(json.dumps({
+                "playlist": saved,
+                "imported": len(imported),
+                "added_index": added_index,
+                "added_count": len(imported),
+            }, ensure_ascii=False))
+            return 0
+
+        if cmd == "add-search":
+            if len(argv) < 5:
+                raise ValueError("usage: add-search <name> <source> <0_based_idx> [ctx]")
+            name, src, idx = argv[2], argv[3], int(argv[4])
+            ctx = argv[5] if len(argv) > 5 and argv[5] else "search-cache"
+            items = import_from_source(src, ctx, "")
+            if idx < 0 or idx >= len(items):
+                raise IndexError(f"搜索结果序号超出范围 (1..{len(items)})")
+            data = load_playlist(name, create_default=(name == "default"))
+            [chosen] = enrich_tracks_from_cache([items[idx]], probe_local_limit=5)
+            added_index = len(data["tracks"])
+            data["tracks"].append(chosen)
+            saved = save_playlist(name, data)
+            print(json.dumps({
+                "playlist": saved,
+                "added": chosen,
+                "added_index": added_index,
+                "added_count": 1,
+            }, ensure_ascii=False))
+            return 0
+
+        raise ValueError(f"unknown command: {cmd}")
+    except Exception as e:
+        print(json.dumps({"error": str(e)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

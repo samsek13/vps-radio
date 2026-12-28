@@ -1,0 +1,793 @@
+#!/usr/bin/env python3
+"""Idempotent backfill of historical radio-admin & radiod journald logs into audit.history.jsonl."""
+import argparse
+import ast
+import bisect
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+
+RE_JOURNAL = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s+\S+\s+([^\s\[:]+)(?:\[(\d+)\])?:\s+(.*)$"
+)
+RE_HTTP = re.compile(
+    r'^\[(\d\d:\d\d:\d\d)\]\s+(\S+)\s+"([A-Z]+)\s+(\S+)\s+HTTP/[^"]+"\s+(\d+)'
+)
+RE_PLATFORM_TRACK = re.compile(
+    r"^radiod:\s+(netease|soundcloud|bilibili|youtube|bandcamp|xiaoyuzhou|qqmusic|xiaohongshu|playlist)\[([^/\]]+)/[^\]]+\]\s+\d+/\d+:\s+(.*)$"
+)
+RE_FOLDER_TRACK = re.compile(r"^radiod:\s+folder\[[^\]]+\]\s+\d+/\d+:\s+(.*)$")
+RE_FILE_TRACK = re.compile(r"^radiod:\s+source=file\(([^)]+)\)")
+RE_UPLOAD_OK = re.compile(r"^library upload ok:\s+(.+?)\s+\(([^)]+)\)$")
+
+PRESET_SENT_TO_ID = {
+    "switch-to-netease daily": "daily",
+    "switch-to-netease fm": "fm",
+}
+
+PLAYLIST_OPS = {
+    "create",
+    "delete",
+    "rename",
+    "add",
+    "remove",
+    "move",
+    "reorder",
+    "clear",
+    "import",
+    "play",
+}
+
+IGNORED_GET_OR_READONLY_EXACT = {
+    "/",
+    "/index.html",
+    "/np",
+    "/np/leave",
+    "/api/status",
+    "/api/library",
+    "/api/playlists",
+    "/api/playlists/get",
+    "/api/logs",
+    "/api/logs/summary",
+    "/api/netease-status",
+    "/api/soundcloud-status",
+    "/api/qqmusic-status",
+    "/api/xiaohongshu-status",
+    "/api/netease-login-qr",
+    "/api/netease-login-check",
+    "/api/qqmusic-login-qr",
+    "/api/qqmusic-login-check",
+}
+
+ADMIN_POLL_MARKERS = (
+    '"GET /np',
+    '"POST /np/leave',
+    '"GET /api/status ',
+    '"GET /api/soundcloud-status ',
+    '"GET /api/netease-status ',
+    '"GET /api/qqmusic-status ',
+    '"GET /api/xiaohongshu-status ',
+    '"GET /api/library ',
+    '"GET /api/playlists',
+    '"GET /api/logs',
+    '"GET / HTTP/',
+    '"GET /index.html ',
+    "[idle-ctl]",
+    "-search HTTP/",
+    '"POST /api/playlists/resolve ',
+    "login-qr",
+    "login-check",
+)
+
+
+def _clean_str(val, max_len: int = 160) -> str:
+    if val is None:
+        return ""
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", str(val)).strip()
+    return s[:max_len]
+
+
+def _clean_id(val, max_len: int = 64) -> str:
+    if val is None:
+        return ""
+    s = re.sub(r"[^A-Za-z0-9_.:-]", "", str(val).strip())
+    return s[:max_len]
+
+
+def parse_timestamp(raw: str) -> float:
+    s = str(raw).strip()
+    if not s:
+        raise ValueError("empty timestamp")
+    try:
+        num = float(s)
+        if num >= 0:
+            return num
+    except ValueError:
+        pass
+    iso_s = (s[:-1] + "+00:00") if s.endswith(("Z", "z")) else s
+    dt = datetime.fromisoformat(iso_s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _classify_command(cmd: str, args: list[str]) -> tuple[str, str, str]:
+    if cmd in ("skip", "spotify-skip"):
+        return ("skip", "playback", "")
+    if cmd == "spotify-prev":
+        return ("prev", "playback", "")
+    if cmd in ("forward", "ffwd"):
+        sec = args[0] if args else "30"
+        return ("forward", "playback", f"+{sec}s")
+    if cmd == "seek":
+        return ("seek", "playback", args[0] if args else "")
+    if cmd == "mode":
+        return ("mode", "playback", args[0] if args else "")
+    if cmd == "speed":
+        return ("speed", "audio", f"{args[0]}x" if args else "")
+    if cmd == "volume":
+        return ("volume", "audio", f"{args[0]}x" if args else "")
+    if cmd == "spotify":
+        return ("switch_source", "source", "spotify")
+    if cmd in ("playlist", "playlist-play"):
+        pl_name = args[0] if args else "default"
+        return ("switch_source", "source", f"playlist:{pl_name}")
+    target = f"{cmd}:{args[0]}" if args else cmd
+    return ("switch_source", "source", target)
+
+
+def _strip_track_suffix(text: str) -> str:
+    s = re.sub(r"\s+\[0听众.*$", "", text)
+    s = re.sub(r"\s+pid=\d+$", "", s)
+    return s.strip()
+
+
+def _normalize_platform_track(raw_rest: str) -> str:
+    cleaned = _strip_track_suffix(raw_rest)
+    m_id = re.search(r"\s+\(id=([^)]+)\)$", cleaned)
+    if m_id:
+        title = cleaned[:m_id.start()].strip()
+        tid = m_id.group(1).strip()
+        return f"{tid} {title}".strip()
+    return cleaned
+
+
+def _iter_journal_lines(unit: str, file_path: Path | None, grep_arg: str | None = None):
+    if file_path is not None:
+        with file_path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                yield line.rstrip("\r\n")
+        return
+    cmd = ["journalctl", "-u", unit, "--no-pager", "-o", "short-iso-precise"]
+    if grep_arg:
+        cmd.append(f"--grep={grep_arg}")
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    try:
+        for line in proc.stdout:
+            yield line.rstrip("\r\n")
+    finally:
+        proc.stdout.close()
+        stderr = proc.stderr.read() if proc.stderr else ""
+        if proc.stderr:
+            proc.stderr.close()
+        rc = proc.wait()
+        if rc != 0:
+            raise RuntimeError(f"journalctl -u {unit} exited with {rc}: {stderr.strip()}")
+
+
+def parse_radiod_lines(lines, cutoff_ts: float) -> tuple[list[tuple[float, dict]], list[dict]]:
+    """Parse radiod journal lines into a track-state timeline and Spotify Connect takeover events."""
+    timeline: list[tuple[float, dict]] = []
+    takeovers: list[dict] = []
+
+    for line in lines:
+        if "radiod:" not in line:
+            continue
+        m = RE_JOURNAL.match(line)
+        if not m:
+            continue
+        ts_str, _proc, _pid, msg = m.groups()
+        if not msg.startswith("radiod:"):
+            continue
+        try:
+            ts = parse_timestamp(ts_str)
+        except ValueError:
+            continue
+
+        if msg == "radiod: 检测到 Spotify Connect (VPS Radio) 开始播放, 自动切换至 Spotify 音源":
+            if ts < cutoff_ts:
+                takeovers.append(
+                    {
+                        "_raw_ts": ts,
+                        "ts": round(ts, 3),
+                        "channel": "system",
+                        "actor": "spotify-connect",
+                        "actor_detail": {
+                            "user": "",
+                            "actor_header": "",
+                            "cid": "",
+                            "ip": "",
+                            "user_agent": "librespot",
+                        },
+                        "action": "switch_source",
+                        "category": "source",
+                        "target": "spotify",
+                        "command": "spotify-playing",
+                        "args": [],
+                        "sent": "spotify-playing",
+                        "status": "ok",
+                        "http_status": 200,
+                        "detail": "auto takeover via Spotify Connect (backfilled from journald)",
+                        "historical": True,
+                    }
+                )
+            continue
+
+        snap = None
+        if msg.startswith("radiod: spotify: "):
+            rest = msg[len("radiod: spotify: ") :].strip()
+            track = "" if rest == "stopped" else _clean_str(rest, 240)
+            snap = {"source": "spotify", "dir": "", "track": track}
+        elif msg.startswith("radiod: source=spotify"):
+            snap = {"source": "spotify", "dir": "", "track": ""}
+        elif msg.startswith("radiod: source=file("):
+            mf = RE_FILE_TRACK.match(msg)
+            if mf:
+                snap = {"source": "file", "dir": "", "track": _clean_str(mf.group(1), 240)}
+        elif msg.startswith("radiod: folder["):
+            mfo = RE_FOLDER_TRACK.match(msg)
+            if mfo:
+                snap = {"source": "folder", "dir": "", "track": _clean_str(_strip_track_suffix(mfo.group(1)), 240)}
+        else:
+            mp = RE_PLATFORM_TRACK.match(msg)
+            if mp:
+                plat, ctx, rest = mp.groups()
+                snap = {
+                    "source": _clean_str(plat, 32),
+                    "dir": _clean_str(ctx, 160),
+                    "track": _clean_str(_normalize_platform_track(rest), 240),
+                }
+
+        if snap is not None:
+            timeline.append((ts, snap))
+
+    timeline.sort(key=lambda pair: pair[0])
+    return timeline, takeovers
+
+
+def lookup_before(timeline: list[tuple[float, dict]], ts: float) -> dict | None:
+    if not timeline:
+        return None
+    ts_list = [pair[0] for pair in timeline]
+    idx = bisect.bisect_left(ts_list, ts) - 1
+    if idx < 0:
+        return None
+    snap = timeline[idx][1]
+    return {
+        "source": snap["source"],
+        "dir": snap["dir"],
+        "track": snap["track"],
+    }
+
+
+def _make_event(
+    ts: float,
+    channel: str,
+    actor: str,
+    action: str,
+    category: str,
+    *,
+    target: str = "",
+    command: str = "",
+    args: list[str] | None = None,
+    sent: str = "",
+    status: str = "ok",
+    http_status: int = 200,
+    detail: str = "backfilled from journald",
+    cid: str = "",
+    ip: str = "",
+    user_agent: str = "",
+) -> dict:
+    return {
+        "_raw_ts": ts,
+        "ts": round(ts, 3),
+        "channel": _clean_str(channel, 32) or "unknown",
+        "actor": _clean_str(actor, 96) or "unknown",
+        "actor_detail": {
+            "user": "",
+            "actor_header": "",
+            "cid": _clean_id(cid, 64),
+            "ip": _clean_str(ip, 64),
+            "user_agent": _clean_str(user_agent, 160),
+        },
+        "action": _clean_str(action, 48),
+        "category": _clean_str(category, 32),
+        "target": _clean_str(target, 256),
+        "command": _clean_str(command, 64),
+        "args": [_clean_str(a, 200) for a in (args or [])][:10],
+        "sent": _clean_str(sent, 300),
+        "status": _clean_str(status, 24) or "ok",
+        "http_status": int(http_status),
+        "detail": _clean_str(detail, 240),
+        "historical": True,
+    }
+
+
+def _preset_id_from_line(line: str) -> str:
+    if line in PRESET_SENT_TO_ID:
+        return PRESET_SENT_TO_ID[line]
+    if line.startswith("switch-to-folder /var/lib/radiod/media"):
+        return "library"
+    return line
+
+
+def _parse_stdout_action(ts: float, msg: str):
+    if msg.startswith("command ok: "):
+        rest = msg[len("command ok: ") :].strip()
+        if rest.startswith("forward "):
+            m = re.match(r"^forward\s+(\d+)\s+->\s+(.*)$", rest)
+            if m:
+                sec, fmsg = m.group(1), m.group(2).strip()
+                return (
+                    {("POST", "/api/command")},
+                    _make_event(
+                        ts, "admin", "admin(history)", "forward", "playback",
+                        target=f"+{sec}s", command="forward", args=[sec],
+                        sent=fmsg, status="ok", http_status=200,
+                        detail=f"{fmsg} (backfilled from journald)",
+                    ),
+                )
+        elif rest.startswith("speed "):
+            m = re.match(r"^speed\s+([0-9.]+)\s+->\s+(.*)$", rest)
+            if m:
+                sp, smsg = m.group(1), m.group(2).strip()
+                return (
+                    {("POST", "/api/command")},
+                    _make_event(
+                        ts, "admin", "admin(history)", "speed", "audio",
+                        target=f"{sp}x", command="speed", args=[sp],
+                        sent=smsg, status="ok", http_status=200,
+                        detail=f"{smsg} (backfilled from journald)",
+                    ),
+                )
+        m = re.match(r"^(\S+)\s+(\[.*\])$", rest)
+        if m:
+            cmd = m.group(1)
+            try:
+                raw_args = ast.literal_eval(m.group(2))
+            except (SyntaxError, ValueError):
+                raw_args = []
+            args = [str(x) for x in raw_args] if isinstance(raw_args, list) else []
+            action, category, target = _classify_command(cmd, args)
+            sent = f"{cmd} {' '.join(args)}".strip()
+            return (
+                {("POST", "/api/command")},
+                _make_event(
+                    ts, "admin", "admin(history)", action, category,
+                    target=target, command=cmd, args=args,
+                    sent=sent, status="ok", http_status=200,
+                ),
+            )
+    elif msg.startswith("public switch: "):
+        line = msg[len("public switch: ") :].strip()
+        if line == "skip":
+            ev = _make_event(
+                ts, "public", "listener(history)", "skip", "playback",
+                target="", command="skip", args=[], sent="skip",
+                status="ok", http_status=200,
+            )
+        else:
+            pid = _preset_id_from_line(line)
+            ev = _make_event(
+                ts, "public", "listener(history)", "switch_preset", "source",
+                target=pid, command="preset", args=[pid], sent=line,
+                status="ok", http_status=200,
+            )
+        return ({("POST", "/np/skip"), ("POST", "/np/preset")}, ev)
+    elif msg.startswith("public forward: "):
+        fmsg = msg[len("public forward: ") :].strip()
+        ev = _make_event(
+            ts, "public", "listener(history)", "forward", "playback",
+            target="+30s", command="forward", args=["30"], sent=fmsg,
+            status="ok", http_status=200,
+            detail=f"{fmsg} (backfilled from journald)",
+        )
+        return ({("POST", "/np/forward")}, ev)
+    elif msg.startswith("library upload ok: "):
+        mu = RE_UPLOAD_OK.match(msg)
+        if mu:
+            name, meta = mu.group(1).strip(), mu.group(2).strip()
+        else:
+            name, meta = msg[len("library upload ok: ") :].strip(), ""
+        detail = f"{meta} (backfilled from journald)" if meta else "backfilled from journald"
+        ev = _make_event(
+            ts, "admin", "admin(history)", "library_upload", "library",
+            target=name, command="library_upload", status="ok", http_status=200,
+            detail=detail,
+        )
+        return ({("POST", "/api/library/upload")}, ev)
+    elif msg.startswith("library delete ok: "):
+        name = msg[len("library delete ok: ") :].strip()
+        ev = _make_event(
+            ts, "admin", "admin(history)", "library_delete", "library",
+            target=name, command="library_delete", status="ok", http_status=200,
+        )
+        return ({("POST", "/api/library/delete")}, ev)
+    return None
+
+
+def _http_fallback_event(ts: float, meth: str, base_path: str, qs: dict, code: int) -> dict | None:
+    if meth not in ("POST", "GET"):
+        return None
+    if base_path in IGNORED_GET_OR_READONLY_EXACT or base_path.endswith("-search") or base_path == "/api/playlists/resolve":
+        return None
+
+    status = "ok" if 200 <= code < 300 else ("rejected" if 400 <= code < 500 else "error")
+    detail = "cooldown (backfilled from journald)" if code == 429 else "backfilled from journald"
+
+    if meth == "POST" and base_path in ("/np/skip", "/np/preset", "/np/forward"):
+        cid = _clean_id((qs.get("cid") or [""])[0], 64)
+        actor = f"listener:{cid[:8]}" if cid else "listener(history)"
+        if base_path == "/np/skip":
+            return _make_event(
+                ts, "public", actor, "skip", "playback",
+                command="skip", sent="skip", status=status, http_status=code, detail=detail, cid=cid,
+            )
+        if base_path == "/np/preset":
+            return _make_event(
+                ts, "public", actor, "switch_preset", "source",
+                command="preset", status=status, http_status=code, detail=detail, cid=cid,
+            )
+        return _make_event(
+            ts, "public", actor, "forward", "playback",
+            target="+30s", command="forward", args=["30"], status=status, http_status=code, detail=detail, cid=cid,
+        )
+
+    if meth != "POST":
+        return None
+
+    if base_path == "/api/command":
+        return _make_event(
+            ts, "admin", "admin(history)", "command", "control",
+            command="command", status=status, http_status=code, detail=detail,
+        )
+    if base_path == "/api/volume":
+        return _make_event(
+            ts, "admin", "admin(history)", "volume", "audio",
+            command="volume", status=status, http_status=code, detail=detail,
+        )
+    if base_path == "/api/speed":
+        return _make_event(
+            ts, "admin", "admin(history)", "speed", "audio",
+            command="speed", status=status, http_status=code, detail=detail,
+        )
+    if base_path == "/api/library/upload":
+        raw_fn = (qs.get("filename") or [""])[0]
+        fname = urllib.parse.unquote(raw_fn) if raw_fn else ""
+        return _make_event(
+            ts, "admin", "admin(history)", "library_upload", "library",
+            target=fname, command="library_upload", status=status, http_status=code, detail=detail,
+        )
+    if base_path == "/api/library/delete":
+        return _make_event(
+            ts, "admin", "admin(history)", "library_delete", "library",
+            command="library_delete", status=status, http_status=code, detail=detail,
+        )
+    if base_path.startswith("/api/playlists/"):
+        op = base_path[len("/api/playlists/") :].strip("/")
+        if op not in PLAYLIST_OPS:
+            return None
+        if op == "play":
+            return _make_event(
+                ts, "admin", "admin(history)", "switch_source", "source",
+                target="playlist", command="playlist-play", status=status, http_status=code, detail=detail,
+            )
+        return _make_event(
+            ts, "admin", "admin(history)", f"playlist_{op}", "playlist",
+            command=f"playlist_{op}", status=status, http_status=code, detail=detail,
+        )
+    if base_path == "/api/spotify-auth":
+        return _make_event(
+            ts, "admin", "admin(history)", "spotify_auth", "auth",
+            command="spotify-auth", status=status, http_status=code, detail=detail,
+        )
+    if base_path == "/api/qqmusic-login-cookie":
+        return _make_event(
+            ts, "admin", "admin(history)", "qqmusic_login", "auth",
+            target="cookie", command="qqmusic-login-cookie", status=status, http_status=code, detail=detail,
+        )
+    if base_path == "/api/qqmusic-logout":
+        return _make_event(
+            ts, "admin", "admin(history)", "qqmusic_logout", "auth",
+            target="qqmusic", command="qqmusic-logout", status=status, http_status=code, detail=detail,
+        )
+    if base_path == "/api/xiaohongshu-cookie":
+        return _make_event(
+            ts, "admin", "admin(history)", "xiaohongshu_cookie", "auth",
+            target="cookie", command="xiaohongshu-cookie", status=status, http_status=code, detail=detail,
+        )
+    if base_path == "/api/xiaohongshu-logout":
+        return _make_event(
+            ts, "admin", "admin(history)", "xiaohongshu_logout", "auth",
+            target="xiaohongshu", command="xiaohongshu-logout", status=status, http_status=code, detail=detail,
+        )
+    return None
+
+
+def parse_radio_admin_lines(lines, cutoff_ts: float) -> list[dict]:
+    """Parse radio-admin journal lines into structured audit events prior to cutoff_ts."""
+    events: list[dict] = []
+    pending_by_pid: dict[str, list[tuple[float, set[tuple[str, str]], dict]]] = {}
+
+    def _flush_expired(pid: str, now_ts: float):
+        q = pending_by_pid.get(pid)
+        if not q:
+            return
+        keep = []
+        for pts, routes, ev in q:
+            if now_ts - pts > 5.0:
+                events.append(ev)
+            else:
+                keep.append((pts, routes, ev))
+        if keep:
+            pending_by_pid[pid] = keep
+        else:
+            pending_by_pid.pop(pid, None)
+
+    for line in lines:
+        if any(marker in line for marker in ADMIN_POLL_MARKERS):
+            continue
+        m = RE_JOURNAL.match(line)
+        if not m:
+            continue
+        ts_str, proc, pid, msg = m.groups()
+        if proc == "systemd":
+            continue
+        try:
+            ts = parse_timestamp(ts_str)
+        except ValueError:
+            continue
+        if ts >= cutoff_ts:
+            continue
+
+        pid_key = pid or ""
+        _flush_expired(pid_key, ts)
+
+        parsed_stdout = _parse_stdout_action(ts, msg)
+        if parsed_stdout is not None:
+            routes, ev = parsed_stdout
+            pending_by_pid.setdefault(pid_key, []).append((ts, routes, ev))
+            continue
+
+        mh = RE_HTTP.match(msg)
+        if not mh:
+            continue
+        _hhmmss, _ip, meth, raw_path, code_s = mh.groups()
+        code = int(code_s)
+        url = urllib.parse.urlsplit(raw_path)
+        base_path = url.path
+        qs = urllib.parse.parse_qs(url.query)
+
+        if 200 <= code < 300 and pid_key in pending_by_pid:
+            q = pending_by_pid[pid_key]
+            match_idx = None
+            for idx, (pts, routes, _ev) in enumerate(q):
+                if 0.0 <= (ts - pts) <= 5.0 and (meth, base_path) in routes:
+                    match_idx = idx
+                    break
+            if match_idx is not None:
+                _pts, _routes, ev = q.pop(match_idx)
+                if not q:
+                    pending_by_pid.pop(pid_key, None)
+                if base_path.startswith("/np/"):
+                    cid = _clean_id((qs.get("cid") or [""])[0], 64)
+                    if cid:
+                        ev["actor"] = f"listener:{cid[:8]}"
+                        ev["actor_detail"]["cid"] = cid
+                events.append(ev)
+                continue
+
+        ev = _http_fallback_event(ts, meth, base_path, qs, code)
+        if ev is not None:
+            events.append(ev)
+
+    for q in pending_by_pid.values():
+        for _pts, _routes, ev in q:
+            events.append(ev)
+
+    return events
+
+
+def finalize_events(events: list[dict], timeline: list[tuple[float, dict]]) -> list[dict]:
+    """Attach before snapshots, canonical ISO timestamps, and deterministic IDs."""
+    ordered = sorted(
+        events,
+        key=lambda e: (
+            float(e.get("_raw_ts", e.get("ts")) or 0.0),
+            e.get("channel", ""),
+            e.get("action", ""),
+            e.get("command", ""),
+            e.get("target", ""),
+        ),
+    )
+    seq_counts: Counter = Counter()
+    finalized: list[dict] = []
+    for ev in ordered:
+        raw_ts = float(ev.get("_raw_ts", ev["ts"]))
+        ts = round(raw_ts, 3)
+        ts_ms = int(ts * 1000)
+        iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        base_key = (
+            ts_ms,
+            ev.get("channel", ""),
+            ev.get("action", ""),
+            ev.get("command", ""),
+            ev.get("target", ""),
+            ev.get("sent", ""),
+            int(ev.get("http_status", 200)),
+        )
+        seq = seq_counts[base_key]
+        seq_counts[base_key] += 1
+        digest_src = "|".join([*(str(x) for x in base_key), str(seq)]).encode("utf-8")
+        hid = f"hist-{ts_ms}-{hashlib.sha1(digest_src).hexdigest()[:8]}"
+
+        out = {
+            "id": hid,
+            "ts": ts,
+            "iso": iso,
+            "channel": ev["channel"],
+            "actor": ev["actor"],
+            "actor_detail": ev["actor_detail"],
+            "action": ev["action"],
+            "category": ev["category"],
+            "target": ev["target"],
+            "command": ev["command"],
+            "args": ev["args"],
+            "sent": ev["sent"],
+            "status": ev["status"],
+            "http_status": ev["http_status"],
+            "detail": ev["detail"],
+            "before": lookup_before(timeline, raw_ts),
+            "historical": True,
+        }
+        finalized.append(out)
+    return finalized
+
+
+def detect_cutoff_ts(until_raw: str | None, live_log: Path) -> float:
+    if until_raw and until_raw.strip():
+        return parse_timestamp(until_raw)
+    if live_log.exists():
+        earliest: float | None = None
+        try:
+            with live_log.open("r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    s = raw.strip()
+                    if not s:
+                        continue
+                    try:
+                        obj = json.loads(s)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict) and obj.get("ts") is not None:
+                        try:
+                            val = float(obj["ts"])
+                        except (TypeError, ValueError):
+                            continue
+                        if earliest is None or val < earliest:
+                            earliest = val
+        except OSError:
+            pass
+        if earliest is not None:
+            return earliest - 1.0
+    return time.time()
+
+
+def atomic_write_jsonl(path: Path, entries: list[dict]):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".audit.history.tmp.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            for item in entries:
+                f.write(json.dumps(item, ensure_ascii=False) + "\n")
+            f.flush()
+        try:
+            tmp_path.chmod(0o644)
+        except OSError:
+            pass
+        tmp_path.replace(path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def run_backfill(
+    output: Path,
+    live_log: Path,
+    until_raw: str | None = None,
+    radio_admin_file: Path | None = None,
+    radiod_file: Path | None = None,
+    dry_run: bool = False,
+) -> dict:
+    cutoff_ts = detect_cutoff_ts(until_raw, live_log)
+    timeline, takeovers = parse_radiod_lines(
+        _iter_journal_lines("radiod", radiod_file, grep_arg="radiod:"),
+        cutoff_ts=cutoff_ts,
+    )
+    admin_events = parse_radio_admin_lines(
+        _iter_journal_lines("radio-admin", radio_admin_file),
+        cutoff_ts=cutoff_ts,
+    )
+    entries = finalize_events([*takeovers, *admin_events], timeline)
+    if not dry_run:
+        atomic_write_jsonl(output, entries)
+
+    by_channel = Counter(e["channel"] for e in entries)
+    by_action = Counter(e["action"] for e in entries)
+    return {
+        "total": len(entries),
+        "timeline_points": len(timeline),
+        "cutoff_ts": cutoff_ts,
+        "earliest_iso": entries[0]["iso"] if entries else None,
+        "latest_iso": entries[-1]["iso"] if entries else None,
+        "by_channel": dict(by_channel.most_common()),
+        "by_action": dict(by_action.most_common()),
+        "output": str(output),
+        "dry_run": dry_run,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Backfill historical journald logs into audit.history.jsonl")
+    parser.add_argument(
+        "--output",
+        default="/var/lib/radiod/audit.history.jsonl",
+        help="Destination history archive JSONL path",
+    )
+    parser.add_argument(
+        "--live-log",
+        default=os.environ.get("RADIOD_AUDIT_LOG", "/var/lib/radiod/audit.jsonl"),
+        help="Live audit JSONL path (used to auto-detect --until cutoff)",
+    )
+    parser.add_argument("--until", default="", help="Cutoff timestamp (ISO-8601 or Unix seconds)")
+    parser.add_argument("--radio-admin-file", default="", help="Read radio-admin journal lines from file instead of journalctl")
+    parser.add_argument("--radiod-file", default="", help="Read radiod journal lines from file instead of journalctl")
+    parser.add_argument("--dry-run", action="store_true", help="Parse and print summary without writing output file")
+    args = parser.parse_args(argv)
+
+    summary = run_backfill(
+        output=Path(args.output),
+        live_log=Path(args.live_log),
+        until_raw=args.until or None,
+        radio_admin_file=Path(args.radio_admin_file) if args.radio_admin_file else None,
+        radiod_file=Path(args.radiod_file) if args.radiod_file else None,
+        dry_run=args.dry_run,
+    )
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2,6 +2,8 @@
 # 根路径 = 自托管播放页 (WHEP 主路 + HLS 备路); /admin = 管理面板 (basic_auth + Bearer 双层)
 # 媒体面 (WebRTC UDP 8189) 不走 Caddy, 不受影响
 radio.example.com {
+	encode zstd gzip
+
 	# WHEP 信令 (WebRTC): 浏览器 POST /whep → mediamtx :8889 的 /live/whep
 	handle /whep* {
 		rewrite * /live/whep
@@ -17,8 +19,8 @@ radio.example.com {
 		}
 	}
 
-	# Now Playing 公开只读: 播放页的音源/曲目显示 (radio-admin /np, 免鉴权, 无敏感信息)
-	handle /np {
+	# Now Playing 与公开控制 (/np, /np/skip, /np/preset, /np/forward, /np/leave): 免鉴权, 频控在后端兜底
+	handle /np* {
 		reverse_proxy 127.0.0.1:8811
 	}
 
@@ -32,6 +34,8 @@ radio.example.com {
 		reverse_proxy 127.0.0.1:8811 {
 			# 替换为 /var/lib/radiod/admin_token 中的 token
 			header_up Authorization "Bearer REPLACE_WITH_YOUR_ADMIN_TOKEN"
+			# 透传 Basic Auth 用户名给后端审计日志 (/api/logs), 支持多管理员账号区分
+			header_up X-Remote-User {http.auth.user.id}
 		}
 	}
 	redir /admin /admin/ 301
@@ -40,10 +44,26 @@ radio.example.com {
 	redir /live / 301
 	redir /live/ / 301
 
-	# 根路径: 自托管播放页
+	# 根路径: 自托管播放页 (零 CPU 预压缩 zstd/br/gzip + ?v= 资源 1年 immutable 缓存)
 	handle {
 		root * /var/www/jam
 		try_files {path} /index.html
-		file_server
+		@htmlPage {
+			path / *.html
+		}
+		header @htmlPage Cache-Control "public, max-age=60, must-revalidate"
+		@immutableAssets {
+			path *.js *.css *.webp *.png *.jpg *.woff2
+			query v=*
+		}
+		header @immutableAssets Cache-Control "public, max-age=31536000, immutable"
+		@staticAssets {
+			path *.js *.css *.webp *.png *.jpg *.woff2
+			not query v=*
+		}
+		header @staticAssets Cache-Control "public, max-age=604800, stale-while-revalidate=2592000"
+		file_server {
+			precompressed zstd br gzip
+		}
 	}
 }

@@ -42,6 +42,7 @@
   - ▶️ **YouTube**: 单视频、歌单、Shorts 短视频、关键词搜索；DASH Opus 160k 纯音频直接拉流；支持联动本地 Cloudflare WARP SOCKS5 代理出口，免疫机房 IP 人机拦截与 403 阻断；支持 >2h 自动换 Token 断点续播。
   - 🎸 **Bandcamp**: 单曲、专辑、艺人全库、关键词搜索；纯匿名 0 账号免登录；128kbps 原生 MP3 直推与多作品并发解析。
   - 🪐 **小宇宙播客 (Xiaoyuzhou FM)**: 单集点播、播客频道全集循环、关键词搜索（播客/单集混合搜索并支持展开频道最新单集）；纯匿名 0 账号免登录；原生 m4a/mp3 CDN 直链拉流与付费单集自动过滤。
+  - 📕 **小红书视频 (Xiaohongshu / RedNote)**: 视频笔记与有声实况图音频直推（优先提取无水印 `originVideoKey` 高音质原声 AAC，回退转码流）；纯匿名 0 账号免登录支持 `explore`、`discovery/item`、`rednote.com`、`xhslink.com/cn` 短链与 App 分享文案；纯图文笔记自动拦截；可选 Cookie 解锁博主主页展开。
   - ☁️ **SoundCloud**: 匿名 `client_id` 双 Surface 抓取与自愈刷新；支持用户 Likes 循环、歌单、关键词搜索。
   - 📁 **本地媒体库 (Folder)**: 本地目录音频全库随机（shuffle）或顺序（seq）播放，每轮播完重扫新曲。
   - 💿 **单个音频 (File)**: 指定单个音频无限循环，支持带起始时点（如 `radioctl file xxx.mp3 01:30`）。
@@ -51,9 +52,10 @@
   - 依托 ffmpeg `azmq` 滤镜，无需重启动进程即可实时按倍率无级调节音量（0.1x ~ 10.0x），并支持增益持久化。
 - **灵活的播放模式控制**: 
   - 支持 `repeat`（单曲循环）、`loop`（列表循环）、`seq`（列表顺序单次）、`shuffle`（乱序洗牌）热切换。
-- **双端控制体验**:
-  - **终端 CLI**: 完整的 `radioctl` 控制套件，普通用户权限即可执行。
+- **双端控制体验与操作审计**:
+  - **终端 CLI**: 完整的 `radioctl` 控制套件，普通用户权限即可执行（支持 `radioctl logs` 追查操作记录）。
   - **Web 管理面板**: 响应式管理后台 (`/admin`)，支持图形化点歌、搜索、换源、音量推子、服务状态监控与媒体库浏览。
+  - **操作审计日志 API**: 通过 `/admin/api/logs` 与 `/admin/api/logs/summary` 追溯“谁切了歌、谁换了音源”及听众/管理员/CLI 操作明细。
 - **现代化收听体验**:
   - 纯前端自托管播放页，优先走 WebRTC (WHEP) 达到 <1 秒极低延迟广播；网络波动时自动无缝降级到 HLS 缓冲路。
   - 支持实时“Now Playing”曲目信息展示与全站同时在线听众人数统计。
@@ -152,6 +154,7 @@ radioctl seek 01:30      # 当前曲目快进/跳转至指定时点 (支持 mm:s
 radioctl speed 1.25      # 动态调整播放倍速 (0.5 ~ 3.0，不变调变速，当前进度无缝接力)
 radioctl volume 1.2      # 动态调整音量倍率 (0.1 ~ 10.0)
 radioctl mode shuffle    # 切换播放循环规则 (repeat|loop|seq|shuffle)
+radioctl logs 20         # 查看最近 20 条操作审计日志 (谁切歌/换源/调音)
 ```
 
 ### 音源切换
@@ -207,6 +210,16 @@ radioctl xiaoyuzhou search "故事FM"                             # 搜索播客
 radioctl xiaoyuzhou play 1                                      # 播放搜索结果
 ```
 
+#### 6.5 小红书视频 (Xiaohongshu / RedNote)
+```bash
+radioctl xiaohongshu "https://www.xiaohongshu.com/explore/xxx"  # 智能点播视频/短链/分享文案 (默认 repeat 单曲循环)
+radioctl xhs "https://xhslink.com/o/xxx"                        # 短命令别名 xhs
+radioctl xiaohongshu user "https://www.xiaohongshu.com/user/profile/xxx" loop  # 博主主页视频循环 (需可选 Cookie)
+radioctl xiaohongshu status                                     # 查看当前匿名/Cookie 状态
+radioctl xiaohongshu cookie set "<cookie>"                      # 可选配置小红书 Cookie (0666)
+radioctl xiaohongshu cookie clear                               # 清除 Cookie，恢复免登录匿名模式
+```
+
 #### 7. SoundCloud
 ```bash
 radioctl soundcloud user likes:username   # 播放指定用户的 Likes 收藏列表
@@ -223,10 +236,10 @@ radioctl file /var/lib/radiod/media/bgm.mp3 00:30  # 单文件循环，从第 30
 
 ---
 
-## 📖 详细运维手册
+## 📖 详细运维与 API 手册
 
-如需了解完整的服务架构、通信管道协议、各音源的自愈机制与故障排查经验，请查阅：
-👉 **[`radio-runbook.md`](radio-runbook.md)**（内含超过 600 行的架构深度解读、踩坑排障全记录与 API 说明）。
+- 👉 **[`docs/api-manual.md`](docs/api-manual.md)** — 完整 HTTP API 手册（含操作审计日志 `/api/logs`、`/api/logs/summary`、公开与管理控制端点、认证与归因透传规范）。
+- 👉 **[`radio-runbook.md`](radio-runbook.md)** — 架构深度解读、踩坑排障全记录与日常运维速查。
 
 ---
 

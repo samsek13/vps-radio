@@ -5,6 +5,7 @@ test_spotify_helper.py — Unit test for spotify-helper
 import os
 import sys
 import json
+import threading
 import time
 import unittest
 from unittest.mock import patch, MagicMock
@@ -25,19 +26,43 @@ class TestSpotifyHelper(unittest.TestCase):
         self.test_resume_path = os.path.abspath(f"test_spotify_resume_{os.getpid()}.json")
         self.test_idle_flag_path = os.path.abspath(f"test_idle_on_{os.getpid()}")
         self.test_idle_lock_path = os.path.abspath(f"test_idle_lock_{os.getpid()}")
+        self.test_pos_file_path = os.path.abspath(f"test_spotify_pos_{os.getpid()}.json")
+        self._orig_settle = sp.PAUSE_SETTLE_SEC
+        self._orig_verify = sp.PLAY_VERIFY_SEC
         sp.CONFIG_PATH = self.test_cfg_path
         sp.RESUME_STATE_PATH = self.test_resume_path
         sp.IDLE_FLAG_PATH = self.test_idle_flag_path
         sp.IDLE_LOCK_PATH = self.test_idle_lock_path
+        sp.SPOTIFY_POS_FILE = self.test_pos_file_path
+        sp.PAUSE_SETTLE_SEC = 0.1
+        sp.PLAY_VERIFY_SEC = 0.1
 
     def tearDown(self):
-        for p in (self.test_cfg_path, self.test_resume_path, self.test_idle_flag_path, self.test_idle_lock_path):
+        sp.PAUSE_SETTLE_SEC = self._orig_settle
+        sp.PLAY_VERIFY_SEC = self._orig_verify
+        for p in (
+            self.test_cfg_path,
+            self.test_resume_path,
+            self.test_idle_flag_path,
+            self.test_idle_lock_path,
+            self.test_pos_file_path,
+        ):
             if os.path.exists(p):
                 os.remove(p)
 
     def _touch_idle_flag(self):
         with open(self.test_idle_flag_path, "w", encoding="utf-8") as f:
             f.write("")
+
+    def _write_local_pos(self, playing: bool, ts: float | None = None, track_id: str = "tr1"):
+        with open(self.test_pos_file_path, "w", encoding="utf-8") as f:
+            json.dump({
+                "track_id": track_id,
+                "pos_ms": 10000,
+                "duration_ms": 200000,
+                "playing": playing,
+                "ts": time.time() if ts is None else ts,
+            }, f)
 
     def _write_valid_cfg(self):
         sp.save_config({
@@ -570,6 +595,217 @@ class TestSpotifyHelper(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             sp.cmd_check_device()
         self.assertEqual(cm.exception.code, 23)
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_pause_aborts_if_idle_flag_removed_during_get_player(self, mock_req):
+        self._touch_idle_flag()
+
+        def fake_req(method, path, params=None, body=None):
+            if method == "GET" and path == "/me/player":
+                os.remove(self.test_idle_flag_path)
+                return {
+                    "is_playing": True,
+                    "progress_ms": 5000,
+                    "device": {"id": "vps_dev_1", "name": "VPS Radio", "is_active": True},
+                    "item": {"uri": "spotify:track:t1", "name": "Track 1"},
+                }
+            raise AssertionError(f"unexpected call: {method} {path}")
+
+        mock_req.side_effect = fake_req
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_pause(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(mock_req.call_count, 1)
+        self.assertFalse(os.path.exists(self.test_resume_path))
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_resume_does_not_trust_stale_playing_when_local_pos_paused(self, mock_req):
+        now = time.time()
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "context_uri": "spotify:playlist:pl1",
+            "track_uri": "spotify:track:tr1",
+            "track_name": "某種老朋友",
+            "position_ms": 147461,
+            "paused_by_idle": True,
+            "paused_at": int(now),
+            "paused_at_ts": now,
+        })
+        self._write_local_pos(playing=False, ts=now + 0.1)
+
+        def fake_req(method, path, params=None, body=None):
+            if method == "GET" and path == "/me/player":
+                return {
+                    "is_playing": True,
+                    "device": {"id": "vps_dev_1", "name": "VPS Radio", "is_active": True},
+                }
+            if method == "GET" and path == "/me/player/devices":
+                return {"devices": [{"id": "vps_dev_1", "name": "VPS Radio", "is_active": True}]}
+            if method == "PUT" and path == "/me/player/play":
+                self._write_local_pos(playing=True, ts=time.time())
+                return {}
+            raise AssertionError(f"unexpected call: {method} {path}")
+
+        mock_req.side_effect = fake_req
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+        play_calls = [c for c in mock_req.call_args_list if c.args[:2] == ("PUT", "/me/player/play")]
+        self.assertEqual(len(play_calls), 1)
+        self.assertFalse(sp.load_resume_state()["paused_by_idle"])
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_resume_waits_for_inflight_pause_to_land_and_resumes(self, mock_req):
+        sp.PAUSE_SETTLE_SEC = 1.0
+        sp.PLAY_VERIFY_SEC = 0.05
+        now = time.time()
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "track_uri": "spotify:track:tr1",
+            "position_ms": 50000,
+            "paused_by_idle": True,
+            "paused_at": int(now),
+            "paused_at_ts": now,
+        })
+        self._write_local_pos(playing=True, ts=now - 5.0)
+
+        def delayed_pause():
+            time.sleep(0.15)
+            self._write_local_pos(playing=False, ts=time.time())
+
+        t = threading.Thread(target=delayed_pause)
+        t.start()
+        try:
+            mock_req.side_effect = [
+                {"is_playing": True, "device": {"id": "vps_dev_1", "name": "VPS Radio", "is_active": True}},
+                {"devices": [{"id": "vps_dev_1", "name": "VPS Radio", "is_active": True}]},
+                {},
+                {},
+            ]
+            with self.assertRaises(SystemExit) as cm:
+                sp.cmd_play(idle_mode=True)
+            self.assertEqual(cm.exception.code, 0)
+        finally:
+            t.join(timeout=2.0)
+
+        play_calls = [c for c in mock_req.call_args_list if c.args[:2] == ("PUT", "/me/player/play")]
+        self.assertGreaterEqual(len(play_calls), 1)
+        self.assertFalse(sp.load_resume_state()["paused_by_idle"])
+
+    @patch("time.sleep")
+    @patch("spotify_helper._spotify_request")
+    def test_idle_resume_fast_path_retries_403_and_falls_back_to_snapshot_when_silent(self, mock_req, mock_sleep):
+        sp.PLAY_VERIFY_SEC = 0.05
+        now = time.time()
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "context_uri": "spotify:playlist:pl_fb",
+            "track_uri": "spotify:track:tr_fb",
+            "track_name": "Fallback Track",
+            "position_ms": 66000,
+            "paused_by_idle": True,
+            "paused_at": int(now),
+            "paused_at_ts": now,
+        })
+        self._write_local_pos(playing=False, ts=now)
+
+        mock_req.side_effect = [
+            {"is_playing": False, "device": {"id": "vps_dev_1", "name": "VPS Radio", "is_active": True}},
+            {"devices": [{"id": "vps_dev_1", "name": "VPS Radio", "is_active": True}]},
+            sp.SpotifyAPIError(403, "Restriction violated"),
+            {},
+            {},
+        ]
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+
+        play_calls = [c for c in mock_req.call_args_list if c.args[:2] == ("PUT", "/me/player/play")]
+        self.assertEqual(len(play_calls), 3)
+        self.assertIsNone(play_calls[0].kwargs.get("body"))
+        self.assertIsNone(play_calls[1].kwargs.get("body"))
+        self.assertEqual(
+            play_calls[2].kwargs.get("body"),
+            {
+                "context_uri": "spotify:playlist:pl_fb",
+                "offset": {"uri": "spotify:track:tr_fb"},
+                "position_ms": 66000,
+            },
+        )
+        self.assertFalse(sp.load_resume_state()["paused_by_idle"])
+
+    @patch("spotify_helper._spotify_request")
+    def test_idle_resume_aborts_before_play_if_idle_flag_returns(self, mock_req):
+        sp.PAUSE_SETTLE_SEC = 0.5
+        now = time.time()
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "track_uri": "spotify:track:tr1",
+            "paused_by_idle": True,
+            "paused_at": int(now),
+            "paused_at_ts": now,
+        })
+
+        def fake_req(method, path, params=None, body=None):
+            if method == "GET" and path == "/me/player":
+                self._touch_idle_flag()
+                return {
+                    "is_playing": True,
+                    "device": {"id": "vps_dev_1", "name": "VPS Radio", "is_active": True},
+                }
+            raise AssertionError(f"unexpected call: {method} {path}")
+
+        mock_req.side_effect = fake_req
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_play(idle_mode=True)
+        self.assertEqual(cm.exception.code, 0)
+        play_calls = [c for c in mock_req.call_args_list if c.args[:2] == ("PUT", "/me/player/play")]
+        self.assertEqual(play_calls, [])
+        self.assertTrue(sp.load_resume_state()["paused_by_idle"])
+
+    @patch("time.sleep")
+    @patch("spotify_helper._spotify_request")
+    def test_cmd_next_revives_expired_session_from_snapshot_on_404(self, mock_req, mock_sleep):
+        sp.save_resume_state({
+            "device_id": "vps_dev_1",
+            "context_uri": "spotify:playlist:pl_next",
+            "track_uri": "spotify:track:tr_old",
+            "position_ms": 147000,
+            "shuffle_state": True,
+            "paused_by_idle": False,
+        })
+        mock_req.side_effect = [
+            sp.SpotifyAPIError(404, "Player command failed: No active device found"),
+            {"devices": [{"id": "vps_dev_1", "name": "VPS Radio", "is_active": False}]},
+            {},
+            {},
+            {},
+            {},
+        ]
+        with self.assertRaises(SystemExit) as cm:
+            sp.cmd_next()
+        self.assertEqual(cm.exception.code, 0)
+        mock_req.assert_any_call(
+            "PUT",
+            "/me/player/play",
+            params={"device_id": "vps_dev_1"},
+            body={
+                "context_uri": "spotify:playlist:pl_next",
+                "offset": {"uri": "spotify:track:tr_old"},
+                "position_ms": 147000,
+            },
+        )
+        mock_req.assert_any_call(
+            "PUT",
+            "/me/player/shuffle",
+            params={"state": "true", "device_id": "vps_dev_1"},
+        )
+        mock_req.assert_any_call(
+            "POST",
+            "/me/player/next",
+            params={"device_id": "vps_dev_1"},
+        )
+        self.assertFalse(sp.load_resume_state()["paused_by_idle"])
 
 
 if __name__ == "__main__":

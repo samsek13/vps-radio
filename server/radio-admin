@@ -2,10 +2,15 @@
 """radio-admin — VPS Radio 管理面板后端
 仅监听 127.0.0.1:8811, 由 Caddy /admin 反代并加 basic_auth (服务自身再带 Bearer 校验双层防护)。
 依赖: python3 标准库 + 已部署的 netease-helper / qrencode; radiod 在跑 (cmd.fifo 存在)。
+完整接口说明详见仓库 docs/api-manual.md。
 
 端点:
   GET  /                  → 管理面板页 (admin-panel.html, 与本文件同目录部署)
-  GET  /api/status        → 放播状态 (source.state 解析) + 服务活性 + 网易登录布尔
+  GET  /np                → 公开只读 Now Playing + 在线人数心跳 (免 Bearer)
+  POST /np/skip|/np/preset|/np/forward → 公开听众切歌/预设/快进 (全局冷却 + 审计记录)
+  GET  /api/status        → 放播状态 (source.state 解析) + 服务活性 + 登录态布尔
+  GET  /api/logs          → 操作审计日志查询 (支持 action/channel/actor/ip/cid/since/until/q/format=jsonl)
+  GET  /api/logs/summary  → 操作审计日志统计聚合 (按动作/渠道/操作者排行)
   GET  /api/library       → 媒体库文件列表
   POST /api/library/upload→ 流式上传本地音频文件至媒体库 (支持 raw binary 与 multipart/form-data)
   POST /api/library/delete→ 删除媒体库内指定音频文件
@@ -13,21 +18,33 @@
   GET  /api/netease-login-qr      → qrencode PNG 二维码 (X-QR-Key 头带 unikey)
   GET  /api/netease-login-check?key= → 单次扫码状态轮询 {code}
   POST /api/command       → {cmd, args} 白名单映射写 cmd.fifo
+  POST /api/volume        → {volume} 实时总音量调整 (0.1 ~ 10.0)
+  POST /api/speed         → {speed} 播放倍速调整 (0.5 ~ 3.0)
   POST /api/netease-search→ {q} 代理 netease-helper search
 """
+import base64
 import json
+import math
 import os
 import re
+import secrets
 import shlex
 import shutil
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 LISTEN = ("127.0.0.1", 8811)
 CMD_FIFO = Path("/run/radiod/cmd.fifo")
@@ -40,6 +57,12 @@ FFMPEG_RELAY_OFFSET_FILE = Path("/run/radiod/ffmpeg.relay_offset")
 SPOTIFY_POS_FILE = Path("/run/radiod/spotify_pos.json")
 SPOTIFY_RESUME_FILE = Path("/var/lib/radiod/spotify_resume.json")
 XYZ_META_CACHE_FILE = Path("/run/radiod/xiaoyuzhou_meta_cache.json")
+QQM_META_CACHE_FILE = Path("/run/radiod/qqmusic_meta_cache.json")
+QQM_META_CACHE_LIB = Path("/var/lib/radiod/qqmusic_meta_cache.json")
+QQM_CRED_FILE = Path("/var/lib/radiod/qqmusic_cred.json")
+XHS_META_CACHE_FILE = Path("/run/radiod/xiaohongshu_meta_cache.json")
+XHS_META_CACHE_LIB = Path("/var/lib/radiod/xiaohongshu_meta_cache.json")
+XHS_COOKIE_FILE = Path("/var/lib/radiod/xiaohongshu_cookie")
 YT_CACHE_DIR = Path("/run/radiod/yt_cache")
 FIFO_BUF_SEC = (512 * 1024) / 176400.0  # 512KB s16le 44.1kHz stereo (~2.972s)
 IDLE_FLAG = Path("/run/radiod/idle.on")
@@ -56,6 +79,11 @@ BC_CACHE = Path("/run/radiod/bandcamp_search.cache")
 BC_HELPER = Path("/usr/local/bin/bandcamp-helper")
 XYZ_CACHE = Path("/run/radiod/xiaoyuzhou_search.cache")
 XYZ_HELPER = Path("/usr/local/bin/xiaoyuzhou-helper")
+QQM_CACHE = Path("/run/radiod/qqmusic_search.cache")
+QQM_HELPER = Path("/usr/local/bin/qqmusic-helper")
+XHS_HELPER = Path("/usr/local/bin/xiaohongshu-helper")
+PLAYLIST_HELPER = Path("/usr/local/bin/jam-playlist-helper")
+PLAYLIST_DIR = Path("/var/lib/radiod/playlists")
 MEDIA_DIR = Path("/var/lib/radiod/media")
 ALLOWED_AUDIO_EXTS = {".mp3", ".m4a", ".aac", ".flac", ".wav", ".ogg", ".opus", ".wma"}
 MAX_UPLOAD_BYTES = 500 * 1024 * 1024       # 单文件上限 500 MB
@@ -70,6 +98,50 @@ TOKEN_FILE = Path("/var/lib/radiod/admin_token")
 SPOTIFY_AUTH_FILE = Path("/var/lib/radiod/spotify_auth.json")
 SPOTIFY_HELPER = Path("/usr/local/bin/spotify-helper")
 PANEL_HTML = Path(__file__).with_name("admin-panel.html")
+AUDIT_LOG_FILE = Path(os.environ.get("RADIOD_AUDIT_LOG", "/var/lib/radiod/audit.jsonl"))
+AUDIT_HISTORY_LOG_ENV = os.environ.get("RADIOD_AUDIT_HISTORY_LOG", "").strip()
+AUDIT_MAX_BYTES = 2 * 1024 * 1024
+AUDIT_KEEP_ENTRIES = 3000
+_audit_lock = threading.Lock()
+
+
+def _audit_history_file() -> Path:
+    env_path = os.environ.get("RADIOD_AUDIT_HISTORY_LOG", "").strip() or AUDIT_HISTORY_LOG_ENV
+    if env_path:
+        return Path(env_path)
+    return AUDIT_LOG_FILE.with_name("audit.history.jsonl")
+
+_playlist_preview_lock = threading.Lock()
+_playlist_preview_cache: dict[str, dict] = {}
+_PLAYLIST_PREVIEW_TTL = 600.0
+_PLAYLIST_PREVIEW_MAX = 20
+
+
+def _store_playlist_preview(payload: dict) -> str:
+    now = time.monotonic()
+    with _playlist_preview_lock:
+        expired = [k for k, v in _playlist_preview_cache.items() if now - v.get("ts", 0.0) > _PLAYLIST_PREVIEW_TTL]
+        for k in expired:
+            _playlist_preview_cache.pop(k, None)
+        while len(_playlist_preview_cache) >= _PLAYLIST_PREVIEW_MAX:
+            oldest = min(_playlist_preview_cache.items(), key=lambda kv: kv[1].get("ts", 0.0))[0]
+            _playlist_preview_cache.pop(oldest, None)
+        token = secrets.token_hex(12)
+        _playlist_preview_cache[token] = {"ts": now, **payload}
+        return token
+
+
+def _pop_playlist_preview(token: str) -> dict | None:
+    if not token:
+        return None
+    now = time.monotonic()
+    with _playlist_preview_lock:
+        item = _playlist_preview_cache.pop(token, None)
+    if not item:
+        return None
+    if now - item.get("ts", 0.0) > _PLAYLIST_PREVIEW_TTL:
+        return None
+    return item
 
 # ---- 在线人数统计 ----
 # 每次客户端调 /np 时更新; 优先使用客户端上报的 cid (避免同一浏览器多标签重复计入)
@@ -195,6 +267,18 @@ ALLOWED_COMMANDS = {
     "xiaoyuzhou-episode": lambda a: f"switch-to-xiaoyuzhou episode {a[0]} {a[1] if len(a) > 1 else 'repeat'}",
     "xiaoyuzhou-podcast": lambda a: f"switch-to-xiaoyuzhou podcast {a[0]} {a[1] if len(a) > 1 else 'loop'}",
     "xiaoyuzhou-play": lambda a: f"switch-to-xiaoyuzhou search {a[0]} {a[1] if len(a) > 1 else 'loop'}",
+    "qqmusic-smart": lambda a: f"switch-to-qqmusic {a[0]} {a[1]} {a[2] if len(a) > 2 else 'loop'}",
+    "qqmusic-song": lambda a: f"switch-to-qqmusic song {a[0]} {a[1] if len(a) > 1 else 'repeat'}",
+    "qqmusic-playlist": lambda a: f"switch-to-qqmusic playlist {a[0]} {a[1] if len(a) > 1 else 'loop'}",
+    "qqmusic-album": lambda a: f"switch-to-qqmusic album {a[0]} {a[1] if len(a) > 1 else 'loop'}",
+    "qqmusic-singer": lambda a: f"switch-to-qqmusic singer {a[0]} {a[1] if len(a) > 1 else 'loop'}",
+    "qqmusic-toplist": lambda a: f"switch-to-qqmusic toplist {a[0]} {a[1] if len(a) > 1 else 'loop'}",
+    "qqmusic-play": lambda a: f"switch-to-qqmusic search {a[0]} {a[1] if len(a) > 1 else 'repeat'}",
+    "xiaohongshu-smart": lambda a: f"switch-to-xiaohongshu {a[0]} {a[1]} {a[2] if len(a) > 2 else 'repeat'}",
+    "xiaohongshu-video": lambda a: f"switch-to-xiaohongshu video {a[0]} {a[1] if len(a) > 1 else 'repeat'}",
+    "xiaohongshu-user": lambda a: f"switch-to-xiaohongshu user {a[0]} {a[1] if len(a) > 1 else 'loop'}",
+    "playlist": lambda a: f"switch-to-playlist {a[0] if a else 'default'} 0 {a[1] if len(a) > 1 else 'loop'}",
+    "playlist-play": lambda a: f"switch-to-playlist {a[0] if a else 'default'} {a[1] if len(a) > 1 else '0'} loop",
     "mode": lambda a: f"mode {a[0]}",
     "skip": lambda a: "skip",
     "seek": lambda a: f"seek {a[0]}",
@@ -209,7 +293,7 @@ ALLOWED_COMMANDS = {
 NUM_ID_CMDS = {
     "netease-playlist", "netease-album", "netease-podcast", "netease-program", "netease-song", "netease-play",
     "soundcloud-playlist", "soundcloud-track", "soundcloud-play", "bilibili-play", "youtube-play", "bandcamp-play",
-    "xiaoyuzhou-play"
+    "xiaoyuzhou-play", "qqmusic-play"
 }
 # order 参数命令
 ORDER_CMDS = {
@@ -218,7 +302,10 @@ ORDER_CMDS = {
     "soundcloud-play", "bilibili-video", "bilibili-fav", "bilibili-season", "bilibili-play",
     "youtube-smart", "youtube-video", "youtube-playlist", "youtube-play",
     "bandcamp-smart", "bandcamp-track", "bandcamp-album", "bandcamp-artist", "bandcamp-play",
-    "xiaoyuzhou-smart", "xiaoyuzhou-episode", "xiaoyuzhou-podcast", "xiaoyuzhou-play"
+    "xiaoyuzhou-smart", "xiaoyuzhou-episode", "xiaoyuzhou-podcast", "xiaoyuzhou-play",
+    "qqmusic-smart", "qqmusic-song", "qqmusic-playlist", "qqmusic-album", "qqmusic-singer", "qqmusic-toplist", "qqmusic-play",
+    "xiaohongshu-smart", "xiaohongshu-video", "xiaohongshu-user",
+    "playlist"
 }
 # 用户 permalink 参数命令 (arg0 = [A-Za-z0-9_-]+)
 PERMALINK_CMDS = {"soundcloud-likes"}
@@ -302,7 +389,75 @@ def xiaoyuzhou_cover(eid: str) -> str | None:
     return _cover(f"xyz:{eid.lower()}", f)
 
 
+def qqmusic_cover(songmid: str) -> str | None:
+    if not re.fullmatch(r"[0-9A-Za-z]{8,20}", songmid):
+        return None
+    def f():
+        for p in (QQM_META_CACHE_FILE, QQM_META_CACHE_LIB, Path("/tmp/qqmusic_meta_cache.json")):
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    c = (data.get(songmid) or {}).get("cover")
+                    if c:
+                        return c
+                except Exception:
+                    pass
+        r = subprocess.run([str(QQM_HELPER), "cover", songmid], capture_output=True, text=True, timeout=6)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+        return None
+    return _cover(f"qqm:{songmid}", f)
+
+
+def xiaohongshu_cover(note_id: str) -> str | None:
+    if not re.fullmatch(r"[0-9a-fA-F]{24}", note_id):
+        return None
+    nid = note_id.lower()
+    def f():
+        for p in (XHS_META_CACHE_FILE, XHS_META_CACHE_LIB, Path("/tmp/xiaohongshu_meta_cache.json")):
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    c = (data.get(nid) or {}).get("cover")
+                    if c:
+                        return str(c).replace("http://", "https://") if str(c).startswith("http://") else str(c)
+                except Exception:
+                    pass
+        r = subprocess.run([str(XHS_HELPER), "cover", nid], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+        return None
+    return _cover(f"xhs:{nid}", f)
+
+
+def _parse_playlist_src_file(src_file: str) -> tuple[str, str, str]:
+    """Parse 'sub_src:sub_id title' from radiod playlist source.state."""
+    if ":" not in (src_file or ""):
+        return "", "", src_file or ""
+    sub_src, rest = src_file.split(":", 1)
+    if sub_src == "file":
+        if rest.startswith("/"):
+            # Try to match an existing file path prefix if title follows after space
+            p = Path(rest)
+            if p.exists():
+                return "file", str(p), p.name
+            for ext in ALLOWED_AUDIO_EXTS:
+                idx = rest.lower().find(ext + " ")
+                if idx != -1:
+                    fp = rest[:idx + len(ext)]
+                    return "file", fp, rest[idx + len(ext) + 1:]
+        sub_id, _, sub_title = rest.partition(" ")
+        return "file", sub_id, sub_title or sub_id
+    sub_id, _, sub_title = rest.partition(" ")
+    return sub_src, sub_id, sub_title or sub_id
+
+
 def np_cover(src: dict) -> str | None:
+    if src.get("name") == "playlist":
+        sub_src, sub_id, sub_title = _parse_playlist_src_file(src.get("file") or "")
+        if sub_src:
+            return np_cover({"name": sub_src, "file": f"{sub_id} {sub_title}"})
+        return None
     fid = (src.get("file") or "").split(" ", 1)[0]
     if src.get("name") == "netease":
         return netease_cover(fid)
@@ -310,6 +465,10 @@ def np_cover(src: dict) -> str | None:
         return soundcloud_cover(fid)
     if src.get("name") == "xiaoyuzhou":
         return xiaoyuzhou_cover(fid)
+    if src.get("name") == "qqmusic":
+        return qqmusic_cover(fid)
+    if src.get("name") == "xiaohongshu":
+        return xiaohongshu_cover(fid)
     return None
 
 
@@ -629,6 +788,227 @@ def resolve_xiaoyuzhou_input(raw: str, prefer_kind: str = "") -> tuple[str, str]
     if m_hex:
         return m_hex.group(1).lower(), (prefer_kind if prefer_kind in ("episode", "podcast") else "episode")
     raise ValueError(f"无法识别小宇宙链接、ID 或播客: {text[:60]}")
+
+
+def resolve_qqmusic_input(raw: str, prefer_kind: str = "") -> tuple[str, str]:
+    """
+    智能解析 QQ音乐输入 (单曲/歌单/专辑/歌手/榜单链接、短链、App 分享文案、ID、歌名)。
+    返回 (clean_id, inferred_type: 'song' | 'playlist' | 'album' | 'singer' | 'toplist')。
+    """
+    text = raw.strip().strip("'\"")
+    if not text:
+        raise ValueError("请输入 QQ音乐链接、ID 或歌名")
+    cmd = [str(QQM_HELPER), "resolve", text]
+    if prefer_kind:
+        cmd.append(prefer_kind)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=14)
+        if r.returncode == 0 and r.stdout.strip():
+            data = json.loads(r.stdout.strip())
+            cid = str(data.get("id") or "").strip()
+            kind = str(data.get("type") or "").strip()
+            if cid and kind in ("song", "playlist", "album", "singer", "toplist"):
+                return cid, kind
+        err_lines = (r.stderr or "").strip().splitlines()
+        msg = err_lines[-1] if err_lines else f"无法识别 QQ音乐输入: {text[:60]}"
+        raise ValueError(msg.replace("qqmusic-helper: 错误: ", "").replace("qqmusic-helper: ", ""))
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(f"解析 QQ音乐输入失败: {e}")
+
+
+def resolve_xiaohongshu_input(raw: str, prefer_kind: str = "") -> tuple[str, str]:
+    """
+    智能解析小红书 / RedNote 输入 (explore / discovery/item / user/profile / xhslink 短链 / 分享文案 / 24位ID)。
+    返回 (clean_id, inferred_type: 'video' | 'user')。
+    """
+    text = raw.strip().strip("'\"")
+    if not text:
+        raise ValueError("请输入小红书视频链接、xhslink 短链或博主主页")
+    cmd = [str(XHS_HELPER), "resolve", text]
+    if prefer_kind in ("video", "user"):
+        cmd.append(prefer_kind)
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=16)
+        if r.returncode == 0 and r.stdout.strip():
+            data = json.loads(r.stdout.strip())
+            cid = str(data.get("id") or "").strip().lower()
+            kind = str(data.get("type") or "").strip().lower()
+            if cid and kind in ("video", "user"):
+                return cid, kind
+        err_lines = (r.stderr or "").strip().splitlines()
+        msg = err_lines[-1] if err_lines else f"无法识别小红书输入: {text[:60]}"
+        raise ValueError(msg.replace("xiaohongshu-helper: 错误: ", "").replace("xiaohongshu-helper: ", ""))
+    except ValueError:
+        raise
+    except Exception as e:
+        raise ValueError(f"解析小红书输入失败: {e}")
+
+
+def _expand_short_url(url: str, timeout: int = 8) -> str:
+    """安全展开 http/https 短链，返回最终跳转目标 URL。"""
+    u = (url or "").strip()
+    if not (u.startswith("http://") or u.startswith("https://")):
+        raise ValueError("仅支持 http/https 短链重定向")
+    req = urllib.request.Request(u, headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.geturl() or u
+    except urllib.error.HTTPError as e:
+        final_u = e.geturl() or e.headers.get("Location") or ""
+        if final_u and final_u != u:
+            return final_u
+        raise ValueError(f"短链跳转返回 HTTP {e.code}")
+    except Exception as e:
+        raise ValueError(f"短链重定向失败: {e}")
+
+
+def _match_url_source(url: str) -> str | None:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+    except Exception:
+        return None
+    if not host:
+        return None
+    if host in ("music.163.com", "y.music.163.com", "163cn.tv", "163.fm") or host.endswith(".music.163.com"):
+        return "netease"
+    if host in ("y.qq.com", "c.y.qq.com", "c6.y.qq.com", "u.y.qq.com", "i.y.qq.com") or host.endswith(".y.qq.com"):
+        return "qqmusic"
+    if host in ("bilibili.com", "b23.tv", "acg.tv") or host.endswith(".bilibili.com"):
+        return "bilibili"
+    if host in ("youtube.com", "youtu.be", "music.youtube.com") or host.endswith(".youtube.com") or host.endswith(".youtu.be"):
+        return "youtube"
+    if host in ("soundcloud.com", "on.soundcloud.com", "snd.sc") or host.endswith(".soundcloud.com"):
+        return "soundcloud"
+    if host == "bandcamp.com" or host.endswith(".bandcamp.com"):
+        return "bandcamp"
+    if host in ("xiaoyuzhoufm.com", "xyzfm.link") or host.endswith(".xiaoyuzhoufm.com"):
+        return "xiaoyuzhou"
+    if host in ("xiaohongshu.com", "rednote.com", "xhslink.com", "xhslink.cn") or host.endswith(".xiaohongshu.com") or host.endswith(".rednote.com"):
+        return "xiaohongshu"
+    return None
+
+
+def _resolve_media_file_candidate(raw_clean: str) -> Path | None:
+    if not raw_clean:
+        return None
+    try:
+        media_root = MEDIA_DIR.resolve()
+    except Exception:
+        media_root = MEDIA_DIR
+    p = Path(raw_clean)
+    if p.is_absolute():
+        try:
+            rp = p.resolve()
+            if rp.is_relative_to(media_root) and (rp.is_file() or rp.is_dir()):
+                return rp
+        except Exception:
+            return None
+        return None
+    rel = MEDIA_DIR / raw_clean
+    try:
+        r_rel = rel.resolve()
+        if r_rel.is_relative_to(media_root) and (r_rel.is_file() or r_rel.is_dir()):
+            return r_rel
+    except Exception:
+        pass
+    if "/" not in raw_clean and "\\" not in raw_clean and MEDIA_DIR.is_dir():
+        matches = []
+        try:
+            for item in MEDIA_DIR.rglob("*"):
+                if item.is_file() and item.name == raw_clean:
+                    matches.append(item)
+                    if len(matches) > 1:
+                        break
+        except Exception:
+            pass
+        if len(matches) == 1:
+            return matches[0].resolve()
+    return None
+
+
+_BARE_KNOWN_URL_RE = re.compile(
+    r"(?:^|(?<=[\s:：'\"(（]))((?:[a-zA-Z0-9-]+\.)?(?:163\.com|163cn\.tv|163\.fm|qq\.com|bilibili\.com|b23\.tv|acg\.tv|youtube\.com|youtu\.be|soundcloud\.com|snd\.sc|bandcamp\.com|xiaoyuzhoufm\.com|xyzfm\.link|xiaohongshu\.com|rednote\.com|xhslink\.com|xhslink\.cn|url\.cn|t\.cn)/[^\s)）'\"<>]+)",
+    re.I,
+)
+
+
+def _normalize_bare_url_in_text(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text or re.search(r"https?://", text, re.I):
+        return text
+    return _BARE_KNOWN_URL_RE.sub(lambda m: "https://" + m.group(1), text, count=1)
+
+
+def _maybe_expand_generic_shortlink(raw: str) -> str:
+    text = _normalize_bare_url_in_text(raw)
+    m_u = re.search(r"https?://[^\s)）'\"<>]+", text)
+    if not m_u:
+        return raw
+    u = m_u.group(0)
+    host = (urllib.parse.urlparse(u).hostname or "").lower()
+    if host in ("url.cn", "t.cn") or host.endswith(".url.cn") or host.endswith(".t.cn"):
+        expanded = _expand_short_url(u)
+        return text.replace(u, expanded, 1)
+    return raw
+
+
+def detect_playlist_source(raw: str) -> tuple[str | None, list[str], str]:
+    """
+    跨平台智能识别音源。
+    返回 (detected_source, candidates, reason)。
+    能唯一确定的返回 (source, [], reason)；存在歧义返回 (None, candidates, reason)；
+    明确不支持的外链直接抛 ValueError。
+    """
+    text = _normalize_bare_url_in_text(raw)
+    if not text:
+        raise ValueError("请输入链接、ID 或歌名")
+
+    m_url = re.search(r"https?://[^\s)）'\"<>]+", text)
+    url = m_url.group(0) if m_url else ""
+
+    if url:
+        src = _match_url_source(url)
+        if src:
+            return src, [], "url"
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if host in ("url.cn", "t.cn") or host.endswith(".url.cn") or host.endswith(".t.cn"):
+            expanded = _expand_short_url(url)
+            src2 = _match_url_source(expanded)
+            if src2:
+                return src2, [], "url"
+        raise ValueError(f"暂不支持该链接所属平台 ({host or url[:40]})")
+
+    clean = text.strip("'\"")
+    if "soundcloud://" in text.lower():
+        return "soundcloud", [], "scheme"
+    if re.search(r"BV[0-9A-Za-z]{10}", clean) or re.fullmatch(r"av\d+", clean, re.I) or re.fullmatch(r"ml\d+", clean, re.I):
+        return "bilibili", [], "id"
+    if re.fullmatch(r"(?:PL|OLAK5uy_|UU|FL|RD)[A-Za-z0-9_-]{10,}", clean):
+        return "youtube", [], "playlist_id"
+    if re.fullmatch(r"[0-9a-fA-F]{24}", clean):
+        return "xiaoyuzhou", [], "hex_id"
+    if re.fullmatch(r"00[0-9A-Za-z]{12}", clean):
+        return "qqmusic", [], "songmid"
+
+    try:
+        media_root_str = str(MEDIA_DIR.resolve())
+    except Exception:
+        media_root_str = str(MEDIA_DIR)
+    if clean.startswith(str(MEDIA_DIR)) or clean.startswith(media_root_str):
+        return "file", [], "media_file"
+    if _resolve_media_file_candidate(clean) is not None:
+        return "file", [], "media_file"
+    if ("/" in clean or "\\" in clean) and Path(clean).suffix.lower() in ALLOWED_AUDIO_EXTS:
+        return "file", [], "media_file"
+
+    if re.fullmatch(r"\d+", clean):
+        return None, ["netease", "qqmusic", "soundcloud", "bilibili"], "纯数字 ID 无法唯一区分平台，请选择所属音源"
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", clean) and re.search(r"[A-Za-z]", clean):
+        return None, ["youtube", "netease", "qqmusic", "bilibili"], "可能是 YouTube 视频 ID 或关键词，请选择所属音源"
+
+    return None, ["netease", "qqmusic", "xiaoyuzhou", "bilibili", "youtube", "soundcloud", "bandcamp", "file"], "未检测到平台链接，请选择要搜索或解析的音源"
 
 
 def parse_time_point(raw: str) -> str | None:
@@ -1170,6 +1550,488 @@ def _stream_multipart_file(chunks_iter, boundary: str, tmp_fp, max_file_bytes: i
                 raise UploadBadRequestError("multipart 文件体未正常结束")
 
 
+# ---- 操作审计日志 (who did what) ----
+def _clean_audit_str(val, max_len: int = 160) -> str:
+    if val is None:
+        return ""
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", str(val)).strip()
+    return s[:max_len]
+
+
+def _clean_audit_id(val, max_len: int = 64) -> str:
+    if val is None:
+        return ""
+    s = re.sub(r"[^A-Za-z0-9_.:-]", "", str(val).strip())
+    return s[:max_len]
+
+
+def _current_source_snapshot() -> dict | None:
+    try:
+        raw = STATE_FILE.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    fields = raw.split("|")
+    name = _clean_audit_str(fields[0] if len(fields) > 0 else "", 32)
+    dir_ = _clean_audit_str(fields[1] if len(fields) > 1 else "", 160)
+    track = _clean_audit_str(fields[2] if len(fields) > 2 else "", 240)
+    if not name:
+        return None
+    return {"source": name, "dir": dir_, "track": track}
+
+
+def _classify_command(cmd: str, args: list[str]) -> tuple[str, str, str]:
+    if cmd in ("skip", "spotify-skip"):
+        return ("skip", "playback", "")
+    if cmd == "spotify-prev":
+        return ("prev", "playback", "")
+    if cmd in ("forward", "ffwd"):
+        sec = args[0] if args else "30"
+        return ("forward", "playback", f"+{sec}s")
+    if cmd == "seek":
+        return ("seek", "playback", args[0] if args else "")
+    if cmd == "mode":
+        return ("mode", "playback", args[0] if args else "")
+    if cmd == "speed":
+        return ("speed", "audio", f"{args[0]}x" if args else "")
+    if cmd == "volume":
+        return ("volume", "audio", f"{args[0]}x" if args else "")
+    if cmd == "spotify":
+        return ("switch_source", "source", "spotify")
+    if cmd in ("playlist", "playlist-play"):
+        pl_name = args[0] if args else "default"
+        return ("switch_source", "source", f"playlist:{pl_name}")
+    target = f"{cmd}:{args[0]}" if args else cmd
+    return ("switch_source", "source", target)
+
+
+def _trim_audit_file_unlocked(path: Path, keep_entries: int):
+    try:
+        raw_lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    except OSError:
+        return
+    if len(raw_lines) <= keep_entries:
+        return
+    kept = raw_lines[-keep_entries:]
+    tmp = path.parent / f".audit.jsonl.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        tmp.write_text("\n".join(kept) + "\n", encoding="utf-8")
+        try:
+            tmp.chmod(0o666)
+        except OSError:
+            pass
+        tmp.replace(path)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def record_audit_event(
+    channel: str,
+    actor: str,
+    actor_detail: dict | None = None,
+    action: str = "",
+    category: str = "",
+    target: str = "",
+    command: str = "",
+    args: list | None = None,
+    sent: str = "",
+    status: str = "ok",
+    http_status: int = 200,
+    detail: str = "",
+    before: dict | None = None,
+) -> dict | None:
+    ts = round(time.time(), 3)
+    iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    ad = actor_detail if isinstance(actor_detail, dict) else {}
+    clean_before = None
+    if isinstance(before, dict):
+        clean_before = {
+            "source": _clean_audit_str(before.get("source", ""), 32),
+            "dir": _clean_audit_str(before.get("dir", ""), 160),
+            "track": _clean_audit_str(before.get("track", ""), 240),
+        }
+    entry = {
+        "id": f"{int(ts * 1000)}-{secrets.token_hex(4)}",
+        "ts": ts,
+        "iso": iso,
+        "channel": _clean_audit_str(channel, 32) or "unknown",
+        "actor": _clean_audit_str(actor, 96) or "unknown",
+        "actor_detail": {
+            "user": _clean_audit_str(ad.get("user", ""), 64),
+            "actor_header": _clean_audit_str(ad.get("actor_header", ""), 64),
+            "cid": _clean_audit_id(ad.get("cid", ""), 64),
+            "ip": _clean_audit_str(ad.get("ip", ""), 64),
+            "user_agent": _clean_audit_str(ad.get("user_agent", ""), 160),
+        },
+        "action": _clean_audit_str(action, 48),
+        "category": _clean_audit_str(category, 32),
+        "target": _clean_audit_str(target, 256),
+        "command": _clean_audit_str(command, 64),
+        "args": [_clean_audit_str(a, 200) for a in (args or [])][:10],
+        "sent": _clean_audit_str(sent, 300),
+        "status": _clean_audit_str(status, 24) or "ok",
+        "http_status": int(http_status),
+        "detail": _clean_audit_str(detail, 240),
+        "before": clean_before,
+    }
+    try:
+        # 父目录不存在时直接跳过 (避免 Windows 单元测试创建 D:\var\lib\radiod)
+        if not AUDIT_LOG_FILE.parent.is_dir():
+            return entry
+        line = json.dumps(entry, ensure_ascii=False) + "\n"
+        need_trim = False
+        with _audit_lock:
+            with AUDIT_LOG_FILE.open("a", encoding="utf-8") as f:
+                if fcntl is not None:
+                    try:
+                        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                    except OSError:
+                        pass
+                try:
+                    f.write(line)
+                    f.flush()
+                finally:
+                    if fcntl is not None:
+                        try:
+                            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+                        except OSError:
+                            pass
+            try:
+                AUDIT_LOG_FILE.chmod(0o666)
+            except OSError:
+                pass
+            try:
+                need_trim = AUDIT_LOG_FILE.stat().st_size > AUDIT_MAX_BYTES
+            except OSError:
+                need_trim = False
+            if need_trim:
+                _trim_audit_file_unlocked(AUDIT_LOG_FILE, AUDIT_KEEP_ENTRIES)
+    except Exception as e:
+        print(f"audit log warning: {e}", flush=True)
+    return entry
+
+
+def _param_str(params: dict, key: str, default: str = "") -> str:
+    val = params.get(key)
+    if val is None:
+        return default
+    if isinstance(val, (list, tuple)):
+        return str(val[0]) if val else default
+    return str(val)
+
+
+def _parse_time_filter(raw: str, now: float) -> float:
+    s = str(raw).strip()
+    if not s:
+        raise ValueError("时间过滤参数不能为空")
+    m_rel = re.fullmatch(r"(\d+(?:\.\d+)?)([smhdw])", s, re.IGNORECASE)
+    if m_rel:
+        unit_sec = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0, "w": 604800.0}[m_rel.group(2).lower()]
+        val = float(m_rel.group(1))
+        if not math.isfinite(val):
+            raise ValueError(f"无效时间参数: {s}")
+        return now - val * unit_sec
+    try:
+        num = float(s)
+        if math.isfinite(num) and num >= 0:
+            return num
+    except ValueError:
+        pass
+    try:
+        iso_s = (s[:-1] + "+00:00") if s.endswith(("Z", "z")) else s
+        dt = datetime.fromisoformat(iso_s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        pass
+    raise ValueError(f"无效时间参数: {s} (支持 Unix 秒、ISO-8601 或相对时间如 1h/30m/7d)")
+
+
+def _read_jsonl_file(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    entries = []
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                s = raw.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except ValueError:
+                    continue
+                if isinstance(obj, dict):
+                    entries.append(obj)
+    except OSError:
+        return []
+    return entries
+
+
+def read_audit_entries() -> list[dict]:
+    merged: list[dict] = []
+    by_id_idx: dict[str, int] = {}
+    for path in (_audit_history_file(), AUDIT_LOG_FILE):
+        for obj in _read_jsonl_file(path):
+            eid = str(obj.get("id") or "").strip()
+            if eid:
+                if eid in by_id_idx:
+                    merged[by_id_idx[eid]] = obj
+                else:
+                    by_id_idx[eid] = len(merged)
+                    merged.append(obj)
+            else:
+                merged.append(obj)
+    return merged
+
+
+def _filter_audit_entries(entries: list[dict], params: dict) -> tuple[list[dict], dict]:
+    now = time.time()
+    applied: dict[str, object] = {}
+
+    since_raw = _param_str(params, "since", "").strip()
+    until_raw = _param_str(params, "until", "").strip()
+    since_ts = _parse_time_filter(since_raw, now) if since_raw else None
+    until_ts = _parse_time_filter(until_raw, now) if until_raw else None
+    if since_ts is not None:
+        applied["since"] = since_raw
+    if until_ts is not None:
+        applied["until"] = until_raw
+
+    def _split_set(key: str) -> set[str]:
+        raw = _param_str(params, key, "").strip()
+        if not raw:
+            return set()
+        vals = {x.strip().lower() for x in raw.split(",") if x.strip()}
+        if vals:
+            applied[key] = sorted(vals)
+        return vals
+
+    f_actions = _split_set("action")
+    f_categories = _split_set("category")
+    f_channels = _split_set("channel")
+    f_statuses = _split_set("status")
+
+    f_origin = _param_str(params, "origin", "all").strip().lower() or "all"
+    if f_origin not in ("all", "live", "history"):
+        raise ValueError("origin 参数仅支持 all、live 或 history")
+    if f_origin != "all":
+        applied["origin"] = f_origin
+
+    f_actor = _param_str(params, "actor", "").strip().lower()
+    f_ip = _param_str(params, "ip", "").strip().lower()
+    f_cid = _param_str(params, "cid", "").strip().lower()
+    f_q = _param_str(params, "q", "").strip().lower()
+    if f_actor:
+        applied["actor"] = f_actor
+    if f_ip:
+        applied["ip"] = f_ip
+    if f_cid:
+        applied["cid"] = f_cid
+    if f_q:
+        applied["q"] = f_q
+
+    matched = []
+    for e in entries:
+        try:
+            ets = float(e.get("ts") or 0)
+        except (TypeError, ValueError):
+            ets = 0.0
+        if since_ts is not None and ets < since_ts:
+            continue
+        if until_ts is not None and ets > until_ts:
+            continue
+
+        e_action = str(e.get("action") or "").lower()
+        e_cat = str(e.get("category") or "").lower()
+        e_chan = str(e.get("channel") or "").lower()
+        e_status = str(e.get("status") or "").lower()
+        if f_actions and e_action not in f_actions:
+            continue
+        if f_categories and e_cat not in f_categories:
+            continue
+        if f_channels and e_chan not in f_channels:
+            continue
+        if f_statuses and e_status not in f_statuses:
+            continue
+
+        is_hist = bool(e.get("historical"))
+        if f_origin == "history" and not is_hist:
+            continue
+        if f_origin == "live" and is_hist:
+            continue
+
+        ad = e.get("actor_detail") if isinstance(e.get("actor_detail"), dict) else {}
+        e_actor = str(e.get("actor") or "").lower()
+        e_user = str(ad.get("user") or "").lower()
+        e_ahdr = str(ad.get("actor_header") or "").lower()
+        e_cid = str(ad.get("cid") or "").lower()
+        e_ip = str(ad.get("ip") or "").lower()
+
+        if f_actor:
+            if not any(f_actor in fld for fld in (e_actor, e_user, e_ahdr, e_cid, e_ip)):
+                continue
+        if f_ip and not (e_ip == f_ip or e_ip.startswith(f_ip)):
+            continue
+        if f_cid and not (e_cid == f_cid or e_cid.startswith(f_cid)):
+            continue
+        if f_q:
+            bf = e.get("before") if isinstance(e.get("before"), dict) else {}
+            hay_parts = (
+                e_actor,
+                e_user,
+                e_ahdr,
+                e_cid,
+                e_ip,
+                e_action,
+                e_cat,
+                str(e.get("command") or "").lower(),
+                " ".join(str(x).lower() for x in (e.get("args") or [])),
+                str(e.get("target") or "").lower(),
+                str(e.get("sent") or "").lower(),
+                str(e.get("detail") or "").lower(),
+                str(bf.get("source") or "").lower(),
+                str(bf.get("dir") or "").lower(),
+                str(bf.get("track") or "").lower(),
+            )
+            if not any(f_q in part for part in hay_parts):
+                continue
+
+        matched.append(e)
+    return matched, applied
+
+
+def query_audit_logs(params: dict) -> dict:
+    order = _param_str(params, "order", "desc").strip().lower() or "desc"
+    if order not in ("asc", "desc"):
+        raise ValueError("order 参数仅支持 asc 或 desc")
+
+    limit_raw = _param_str(params, "limit", "50").strip() or "50"
+    try:
+        limit = int(limit_raw)
+    except ValueError:
+        raise ValueError("limit 必须为正整数")
+    if limit <= 0:
+        raise ValueError("limit 必须大于 0")
+    limit = min(500, limit)
+
+    offset_raw = _param_str(params, "offset", "0").strip() or "0"
+    try:
+        offset = int(offset_raw)
+    except ValueError:
+        raise ValueError("offset 必须为非负整数")
+    if offset < 0:
+        raise ValueError("offset 不能小于 0")
+
+    fmt = _param_str(params, "format", "json").strip().lower() or "json"
+    if fmt not in ("json", "jsonl"):
+        raise ValueError("format 仅支持 json 或 jsonl")
+
+    matched, applied = _filter_audit_entries(read_audit_entries(), params)
+    indexed = list(enumerate(matched))
+    indexed.sort(key=lambda pair: (float(pair[1].get("ts") or 0.0), pair[0]), reverse=(order == "desc"))
+    ordered = [pair[1] for pair in indexed]
+    total = len(ordered)
+    page = ordered[offset:offset + limit]
+    return {
+        "ok": True,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "order": order,
+        "format": fmt,
+        "has_more": (offset + len(page)) < total,
+        "filters": applied,
+        "entries": page,
+    }
+
+
+def summarize_audit_logs(params: dict) -> dict:
+    top_raw = _param_str(params, "top", "20").strip() or "20"
+    try:
+        top = int(top_raw)
+    except ValueError:
+        raise ValueError("top 必须为正整数")
+    if top <= 0:
+        raise ValueError("top 必须大于 0")
+    top = min(100, top)
+
+    matched, applied = _filter_audit_entries(read_audit_entries(), params)
+    by_action: dict[str, int] = {}
+    by_category: dict[str, int] = {}
+    by_channel: dict[str, int] = {}
+    by_status: dict[str, int] = {}
+    actor_map: dict[tuple[str, str], dict] = {}
+    min_ts: float | None = None
+    max_ts: float | None = None
+
+    for e in matched:
+        act = str(e.get("action") or "unknown")
+        cat = str(e.get("category") or "unknown")
+        chan = str(e.get("channel") or "unknown")
+        st = str(e.get("status") or "unknown")
+        actor = str(e.get("actor") or "unknown")
+        try:
+            ets = float(e.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            ets = 0.0
+        iso = str(e.get("iso") or "")
+
+        if ets > 0:
+            min_ts = ets if min_ts is None else min(min_ts, ets)
+            max_ts = ets if max_ts is None else max(max_ts, ets)
+
+        by_action[act] = by_action.get(act, 0) + 1
+        by_category[cat] = by_category.get(cat, 0) + 1
+        by_channel[chan] = by_channel.get(chan, 0) + 1
+        by_status[st] = by_status.get(st, 0) + 1
+
+        key = (actor, chan)
+        rec = actor_map.get(key)
+        if rec is None:
+            rec = {
+                "actor": actor,
+                "channel": chan,
+                "count": 0,
+                "last_ts": ets,
+                "last_iso": iso,
+                "actions": {},
+            }
+            actor_map[key] = rec
+        rec["count"] += 1
+        if ets >= rec["last_ts"]:
+            rec["last_ts"] = ets
+            rec["last_iso"] = iso
+        rec["actions"][act] = rec["actions"].get(act, 0) + 1
+
+    def _sorted_counts(d: dict[str, int]) -> dict[str, int]:
+        return dict(sorted(d.items(), key=lambda kv: (-kv[1], kv[0])))
+
+    actors = sorted(actor_map.values(), key=lambda item: (-item["count"], -item["last_ts"], item["actor"]))[:top]
+    for item in actors:
+        item["actions"] = _sorted_counts(item["actions"])
+
+    return {
+        "ok": True,
+        "total": len(matched),
+        "filters": applied,
+        "window": {
+            "earliest_ts": min_ts,
+            "latest_ts": max_ts,
+        },
+        "by_action": _sorted_counts(by_action),
+        "by_category": _sorted_counts(by_category),
+        "by_channel": _sorted_counts(by_channel),
+        "by_status": _sorted_counts(by_status),
+        "by_actor": actors,
+    }
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "radio-admin/1.0"
     protocol_version = "HTTP/1.1"
@@ -1204,6 +2066,67 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         token = read_token()
         return bool(token) and auth == f"Bearer {token}"
+
+    def _extract_actor(self, channel: str, req_body: dict | None = None) -> tuple[str, dict]:
+        ip = _clean_audit_str((self.headers.get("X-Forwarded-For") or self.client_address[0]).split(",")[0].strip(), 64)
+        user_agent = _clean_audit_str(self.headers.get("User-Agent", ""), 160)
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        raw_cid = (qs.get("cid") or [None])[0] or self.headers.get("X-Client-Id")
+        if not raw_cid and isinstance(req_body, dict):
+            raw_cid = req_body.get("cid")
+        cid = _clean_audit_id(raw_cid, 64)
+
+        raw_actor_hdr = self.headers.get("X-Actor")
+        if not raw_actor_hdr and isinstance(req_body, dict) and isinstance(req_body.get("actor"), str):
+            raw_actor_hdr = req_body.get("actor")
+        actor_header = _clean_audit_str(raw_actor_hdr, 64)
+
+        remote_user = ""
+        if channel == "admin":
+            remote_user = _clean_audit_str(self.headers.get("X-Remote-User", ""), 64)
+            if remote_user and actor_header and actor_header != remote_user:
+                actor = f"{remote_user}({actor_header})"
+            elif remote_user:
+                actor = remote_user
+            elif actor_header:
+                actor = actor_header
+            elif ip:
+                actor = f"admin@{ip}"
+            else:
+                actor = "admin"
+        else:
+            # 公开端点绝不采信 X-Remote-User，防止听众伪造管理员身份
+            if actor_header and cid:
+                actor = f"listener:{actor_header}({cid[:8]})"
+            elif cid:
+                actor = f"listener:{cid[:8]}"
+            elif actor_header and ip:
+                actor = f"listener:{actor_header}({ip})"
+            elif actor_header:
+                actor = f"listener:{actor_header}"
+            elif ip:
+                actor = f"listener:{ip}"
+            else:
+                actor = "listener:unknown"
+
+        return actor, {
+            "user": remote_user,
+            "actor_header": actor_header,
+            "cid": cid,
+            "ip": ip,
+            "user_agent": user_agent,
+        }
+
+    def _audit(self, channel: str, action: str, category: str, req_body: dict | None = None, **kwargs):
+        actor, detail = self._extract_actor(channel, req_body=req_body)
+        return record_audit_event(
+            channel=channel,
+            actor=actor,
+            actor_detail=detail,
+            action=action,
+            category=category,
+            **kwargs,
+        )
 
     def handle_listener_leave(self):
         qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
@@ -1284,28 +2207,45 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authed():
             self._json(401, {"error": "unauthorized"})
             return
-        if self.path == "/" or self.path == "/index.html":
+        parsed_path = urllib.parse.urlparse(self.path).path
+        if parsed_path == "/" or parsed_path == "/index.html":
             try:
                 self._bytes(200, PANEL_HTML.read_bytes(), "text/html; charset=utf-8")
             except OSError:
                 self._json(500, {"error": "panel html missing"})
-        elif self.path == "/api/status":
+        elif parsed_path == "/api/status":
             _, count = sync_listener_state()
             st = radio_status()
             st["_now"] = int(time.time())
             # 在线人数: 只读统计 (不计入管理员自身, 管理面板不走 /np)
             st["listeners"] = count
             self._json(200, st)
-        elif self.path == "/api/library":
+        elif parsed_path == "/api/logs":
+            self.api_logs()
+        elif parsed_path == "/api/logs/summary":
+            self.api_logs_summary()
+        elif parsed_path == "/api/library":
             self._json(200, library())
-        elif self.path == "/api/netease-status":
+        elif parsed_path == "/api/netease-status":
             self._json(200, netease_status())
-        elif self.path == "/api/soundcloud-status":
+        elif parsed_path == "/api/soundcloud-status":
             self._json(200, soundcloud_status())
-        elif self.path == "/api/netease-login-qr":
+        elif parsed_path == "/api/netease-login-qr":
             self.api_netease_qr()
-        elif self.path.startswith("/api/netease-login-check"):
+        elif parsed_path == "/api/netease-login-check":
             self.api_netease_login_check()
+        elif parsed_path == "/api/qqmusic-status":
+            self._json(200, qqmusic_status())
+        elif parsed_path == "/api/qqmusic-login-qr":
+            self.api_qqmusic_qr()
+        elif parsed_path == "/api/qqmusic-login-check":
+            self.api_qqmusic_login_check()
+        elif parsed_path == "/api/xiaohongshu-status":
+            self._json(200, xiaohongshu_status())
+        elif parsed_path == "/api/playlists":
+            self.api_playlists()
+        elif parsed_path == "/api/playlists/get":
+            self.api_playlist_get()
         else:
             self._json(404, {"error": "not found"})
 
@@ -1348,8 +2288,40 @@ class Handler(BaseHTTPRequestHandler):
             self.api_bandcamp_search()
         elif parsed_path == "/api/xiaoyuzhou-search":
             self.api_xiaoyuzhou_search()
+        elif parsed_path == "/api/qqmusic-search":
+            self.api_qqmusic_search()
+        elif parsed_path == "/api/qqmusic-login-cookie":
+            self.api_qqmusic_login_cookie()
+        elif parsed_path == "/api/qqmusic-logout":
+            self.api_qqmusic_logout()
+        elif parsed_path == "/api/xiaohongshu-cookie":
+            self.api_xiaohongshu_cookie()
+        elif parsed_path == "/api/xiaohongshu-logout":
+            self.api_xiaohongshu_logout()
         elif parsed_path == "/api/spotify-auth":
             self.api_spotify_auth()
+        elif parsed_path == "/api/playlists/create":
+            self.api_playlist_create()
+        elif parsed_path == "/api/playlists/delete":
+            self.api_playlist_delete()
+        elif parsed_path == "/api/playlists/rename":
+            self.api_playlist_rename()
+        elif parsed_path == "/api/playlists/resolve":
+            self.api_playlist_resolve()
+        elif parsed_path == "/api/playlists/add":
+            self.api_playlist_add()
+        elif parsed_path == "/api/playlists/remove":
+            self.api_playlist_remove()
+        elif parsed_path == "/api/playlists/move":
+            self.api_playlist_move()
+        elif parsed_path == "/api/playlists/reorder":
+            self.api_playlist_reorder()
+        elif parsed_path == "/api/playlists/clear":
+            self.api_playlist_clear()
+        elif parsed_path == "/api/playlists/import":
+            self.api_playlist_import()
+        elif parsed_path == "/api/playlists/play":
+            self.api_playlist_play()
         else:
             self._json(404, {"error": "not found"})
 
@@ -1357,40 +2329,105 @@ class Handler(BaseHTTPRequestHandler):
         """公开端点: /np/preset {"id"} 切频道, /np/skip 下一首, /np/forward 快进 30 秒。
         白名单命令直接写 cmd.fifo; 全局冷却 NP_CMD_COOLDOWN/NP_FORWARD_COOLDOWN 秒, 超限 429。"""
         global _np_cmd_ts, _np_forward_ts
-        is_fwd = (self.path == "/np/forward")
+        parsed_path = urllib.parse.urlparse(self.path).path
+        req = None
+        cl_raw = self.headers.get("Content-Length")
+        if cl_raw:
+            try:
+                cl = int(cl_raw)
+                if cl > 65536:
+                    self.close_connection = True
+                    return self._json(413, {"error": "payload too large"}, {"Connection": "close"})
+                if cl > 0:
+                    parsed_body = json.loads(self.rfile.read(cl))
+                    if isinstance(parsed_body, dict):
+                        req = parsed_body
+            except (ValueError, KeyError, OSError):
+                req = None
+
+        before = _current_source_snapshot()
+        is_fwd = (parsed_path == "/np/forward")
         if is_fwd:
             with _np_cmd_lock:
                 wait = NP_FORWARD_COOLDOWN - (time.time() - _np_forward_ts)
                 if wait > 0:
+                    self._audit(
+                        "public", "forward", "playback", req_body=req,
+                        target="+30s", command="forward", args=["30"],
+                        status="rejected", http_status=429,
+                        detail=f"cooldown {round(wait, 1)}s", before=before,
+                    )
                     return self._json(429, {"error": "cooldown", "retry_after": round(wait, 1)})
                 ok, msg = execute_forward(30)
                 if not ok:
+                    self._audit(
+                        "public", "forward", "playback", req_body=req,
+                        target="+30s", command="forward", args=["30"],
+                        status="error", http_status=500,
+                        detail=msg, before=before,
+                    )
                     return self._json(500, {"error": msg})
                 _np_forward_ts = time.time()
+            self._audit(
+                "public", "forward", "playback", req_body=req,
+                target="+30s", command="forward", args=["30"],
+                sent=msg, status="ok", http_status=200,
+                detail=msg, before=before,
+            )
             print(f"public forward: {msg}", flush=True)
             return self._json(200, {"ok": True, "sent": msg})
 
-        if self.path == "/np/skip":
+        if parsed_path == "/np/skip":
             line = "skip"
+            action, category, target, cmd_name, cmd_args = "skip", "playback", "", "skip", []
         else:
-            req = self._read_json()
             pid = str((req or {}).get("id", ""))
             line = next((c for i, _, c in PUBLIC_PRESETS if i == pid), None)
             if not line:
+                self._audit(
+                    "public", "switch_preset", "source", req_body=req,
+                    target=pid, command="preset", args=[pid] if pid else [],
+                    status="rejected", http_status=400,
+                    detail="unknown preset", before=before,
+                )
                 return self._json(400, {"error": "unknown preset"})
+            action, category, target, cmd_name, cmd_args = "switch_preset", "source", pid, "preset", [pid]
         limit = NP_CMD_COOLDOWN
         with _np_cmd_lock:
             wait = limit - (time.time() - _np_cmd_ts)
             if wait > 0:
+                self._audit(
+                    "public", action, category, req_body=req,
+                    target=target, command=cmd_name, args=cmd_args, sent=line,
+                    status="rejected", http_status=429,
+                    detail=f"cooldown {round(wait, 1)}s", before=before,
+                )
                 return self._json(429, {"error": "cooldown", "retry_after": round(wait, 1)})
             if not CMD_FIFO.exists():
+                self._audit(
+                    "public", action, category, req_body=req,
+                    target=target, command=cmd_name, args=cmd_args, sent=line,
+                    status="error", http_status=503,
+                    detail="radiod not running (no cmd.fifo)", before=before,
+                )
                 return self._json(503, {"error": "radiod not running (no cmd.fifo)"})
             try:
                 with CMD_FIFO.open("w") as f:
                     f.write(line + "\n")
             except OSError as e:
+                self._audit(
+                    "public", action, category, req_body=req,
+                    target=target, command=cmd_name, args=cmd_args, sent=line,
+                    status="error", http_status=500,
+                    detail=f"fifo write failed: {e}", before=before,
+                )
                 return self._json(500, {"error": f"fifo write failed: {e}"})
             _np_cmd_ts = time.time()
+        self._audit(
+            "public", action, category, req_body=req,
+            target=target, command=cmd_name, args=cmd_args, sent=line,
+            status="ok", http_status=200, before=before,
+        )
         print(f"public switch: {line}", flush=True)
         self._json(200, {"ok": True, "sent": line})
 
@@ -1401,6 +2438,26 @@ class Handler(BaseHTTPRequestHandler):
             return None
 
     # ---- 端点实现 ----
+    def api_logs(self):
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        try:
+            res = query_audit_logs(qs)
+        except ValueError as e:
+            return self._json(400, {"error": str(e)})
+        if res.get("format") == "jsonl":
+            lines = "\n".join(json.dumps(item, ensure_ascii=False) for item in res["entries"])
+            body = (lines + "\n").encode("utf-8") if lines else b""
+            return self._bytes(200, body, "application/x-ndjson; charset=utf-8")
+        res.pop("format", None)
+        self._json(200, res)
+
+    def api_logs_summary(self):
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        try:
+            res = summarize_audit_logs(qs)
+        except ValueError as e:
+            return self._json(400, {"error": str(e)})
+        self._json(200, res)
     def api_command(self):
         req = self._read_json()
         if not isinstance(req, dict):
@@ -1412,6 +2469,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(400, {"error": "args must be list of strings"})
         if len(args) > 2:
             return self._json(400, {"error": "too many args"})
+        before = _current_source_snapshot()
         # 智能解析: NetEase 分享文本/短链/链接/纯歌名，或 SoundCloud 完整链接/短链/嵌入代码
         if cmd in ("netease-playlist", "netease-album", "netease-podcast", "netease-program", "netease-song") and args:
             try:
@@ -1559,6 +2617,82 @@ class Handler(BaseHTTPRequestHandler):
             cmd = f"xiaoyuzhou-{target_kind}"
             args = [clean_val, ord_choice]
 
+        elif cmd in ("qqmusic-smart", "qqmusic-song", "qqmusic-playlist", "qqmusic-album", "qqmusic-singer", "qqmusic-toplist"):
+            if cmd == "qqmusic-toplist" and not args:
+                args = ["4", "loop"]
+            if not args:
+                return self._json(400, {"error": "缺少 QQ音乐目标参数"})
+            raw_target = args[0]
+            req_order = args[1] if len(args) > 1 and args[1] in ("repeat", "loop", "seq", "shuffle") else None
+            prefer_k = "" if cmd == "qqmusic-smart" else cmd.split("-", 1)[1]
+            try:
+                clean_val, inferred_kind = resolve_qqmusic_input(raw_target, prefer_kind=prefer_k)
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+            target_kind = inferred_kind if cmd == "qqmusic-smart" else prefer_k
+            ord_choice = req_order if req_order else ("repeat" if target_kind == "song" else "loop")
+            # 静默预检: 确保单曲/列表在当前节点与登录态下确有可播曲目，避免无效切换打断当前播放
+            try:
+                if target_kind == "song":
+                    r_chk = subprocess.run([str(QQM_HELPER), "resolve-url", clean_val], capture_output=True, text=True, timeout=12)
+                    if r_chk.returncode != 0:
+                        err_detail = (r_chk.stderr or "").strip().splitlines()[-1:]
+                        err_msg = (err_detail[0] if err_detail else f"QQ音乐单曲 #{clean_val} 暂不可播 (VIP/地区版权受限)").replace("qqmusic-helper: 错误: ", "").replace("qqmusic-helper: ", "")
+                        return self._json(400, {"error": err_msg})
+                else:
+                    r_chk = subprocess.run([str(QQM_HELPER), "list", target_kind, clean_val], capture_output=True, text=True, timeout=20)
+                    if r_chk.returncode != 0 or not r_chk.stdout.strip():
+                        err_detail = (r_chk.stderr or "").strip().splitlines()[-1:]
+                        err_msg = (err_detail[0] if err_detail else f"QQ音乐 {target_kind} #{clean_val} 无可播曲目 (为空或均受 VIP/地区限制)").replace("qqmusic-helper: 错误: ", "").replace("qqmusic-helper: ", "")
+                        return self._json(400, {"error": err_msg})
+            except subprocess.TimeoutExpired:
+                return self._json(400, {"error": "QQ音乐预检超时，请稍后重试"})
+            except Exception:
+                pass
+            cmd = f"qqmusic-{target_kind}"
+            args = [clean_val, ord_choice]
+
+        elif cmd in ("xiaohongshu-smart", "xiaohongshu-video", "xiaohongshu-user"):
+            if not args:
+                return self._json(400, {"error": "缺少小红书链接或 ID"})
+            raw_target = args[0]
+            req_order = args[1] if len(args) > 1 and args[1] in ("repeat", "loop", "seq", "shuffle") else None
+            prefer_k = "" if cmd == "xiaohongshu-smart" else cmd.split("-", 1)[1]
+            try:
+                clean_val, inferred_kind = resolve_xiaohongshu_input(raw_target, prefer_kind=prefer_k)
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+            target_kind = inferred_kind if cmd == "xiaohongshu-smart" else prefer_k
+            ord_choice = req_order if req_order else ("repeat" if target_kind == "video" else "loop")
+            # 静默预检: 确认该笔记为视频（非纯图文）且可访问，避免无效切换打断线上播放
+            try:
+                r_chk = subprocess.run([str(XHS_HELPER), "list", target_kind, clean_val], capture_output=True, text=True, timeout=20)
+                if r_chk.returncode != 0 or not r_chk.stdout.strip():
+                    err_detail = (r_chk.stderr or "").strip().splitlines()[-1:]
+                    err_msg = (
+                        err_detail[0] if err_detail else f"小红书 {target_kind} #{clean_val} 暂不可播"
+                    ).replace("xiaohongshu-helper: 错误: ", "").replace("xiaohongshu-helper: ", "")
+                    return self._json(400, {"error": err_msg})
+            except subprocess.TimeoutExpired:
+                return self._json(400, {"error": "小红书预检超时，请稍后重试"})
+            except Exception as e:
+                return self._json(500, {"error": f"小红书预检异常: {e}"})
+            cmd = f"xiaohongshu-{target_kind}"
+            args = [clean_val, ord_choice]
+
+        elif cmd in ("playlist", "playlist-play"):
+            pl_name = args[0] if args else "default"
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", pl_name):
+                return self._json(400, {"error": "播放列表名非法 (仅支持字母/数字/_/-)"})
+            if cmd == "playlist-play" and len(args) > 1 and not args[1].isdigit():
+                return self._json(400, {"error": "playlist-play 起始下标需为非负整数"})
+            try:
+                r_chk = subprocess.run([str(PLAYLIST_HELPER), "list", pl_name], capture_output=True, text=True, timeout=5)
+                if r_chk.returncode != 0 or not r_chk.stdout.strip():
+                    return self._json(400, {"error": f"播放列表 '{pl_name}' 为空或不存在"})
+            except Exception as e:
+                return self._json(500, {"error": f"playlist check failed: {e}"})
+
         elif cmd == "mode":
             if not args or args[0] not in ("repeat", "loop", "seq", "shuffle"):
                 return self._json(400, {"error": "mode must be repeat|loop|seq|shuffle"})
@@ -1616,7 +2750,17 @@ class Handler(BaseHTTPRequestHandler):
                 sec = int(raw_sec)
             ok, msg = execute_forward(sec)
             if not ok:
+                self._audit(
+                    "admin", "forward", "playback", req_body=req,
+                    target=f"+{sec}s", command=cmd, args=[str(sec)],
+                    status="error", http_status=500, detail=msg, before=before,
+                )
                 return self._json(500, {"error": msg})
+            self._audit(
+                "admin", "forward", "playback", req_body=req,
+                target=f"+{sec}s", command=cmd, args=[str(sec)],
+                sent=msg, status="ok", http_status=200, detail=msg, before=before,
+            )
             print(f"command ok: forward {sec} -> {msg}", flush=True)
             return self._json(200, {"ok": True, "sent": msg})
 
@@ -1626,7 +2770,17 @@ class Handler(BaseHTTPRequestHandler):
             sp = float(args[0])
             ok, msg = execute_speed(sp)
             if not ok:
+                self._audit(
+                    "admin", "speed", "audio", req_body=req,
+                    target=f"{sp}x", command="speed", args=[str(sp)],
+                    status="rejected", http_status=400, detail=msg, before=before,
+                )
                 return self._json(400, {"error": msg})
+            self._audit(
+                "admin", "speed", "audio", req_body=req,
+                target=f"{round(sp, 2)}x", command="speed", args=[str(round(sp, 2))],
+                sent=msg, status="ok", http_status=200, detail=msg, before=before,
+            )
             print(f"command ok: speed {sp} -> {msg}", flush=True)
             return self._json(200, {"ok": True, "speed": round(sp, 2), "sent": msg})
 
@@ -1672,7 +2826,7 @@ class Handler(BaseHTTPRequestHandler):
                 args[1] = norm_time
         # 搜索点歌下标越界校验 (0基): 对应缓存不存在/为空 → 先搜索; 超行数 → 明确报错。
         # 此前越界下标在 radiod 侧静默钳到 [0,total) 头部播错歌 (2026-09-15 硬化)
-        if cmd in ("netease-play", "soundcloud-play", "bilibili-play", "youtube-play", "bandcamp-play", "xiaoyuzhou-play"):
+        if cmd in ("netease-play", "soundcloud-play", "bilibili-play", "youtube-play", "bandcamp-play", "xiaoyuzhou-play", "qqmusic-play"):
             if cmd == "netease-play":
                 cache = NETEASE_CACHE
             elif cmd == "bilibili-play":
@@ -1683,26 +2837,58 @@ class Handler(BaseHTTPRequestHandler):
                 cache = BC_CACHE
             elif cmd == "xiaoyuzhou-play":
                 cache = XYZ_CACHE
+            elif cmd == "qqmusic-play":
+                cache = QQM_CACHE
             else:
                 cache = SC_CACHE
             try:
-                total = sum(1 for _ in cache.open())
+                lines = [l.strip() for l in cache.open() if l.strip()]
+                total = len(lines)
             except OSError:
+                lines = []
                 total = 0
             if total == 0:
                 return self._json(400, {"error": "无搜索缓存, 请先搜索"})
             if int(args[0]) >= total:
                 return self._json(400, {"error": f"序号超出搜索结果 (共 {total} 条)"})
+            if cmd == "qqmusic-play":
+                ord_choice = args[1] if len(args) > 1 else "repeat"
+                if ord_choice == "repeat":
+                    mid = lines[int(args[0])].split()[0]
+                    try:
+                        r_chk = subprocess.run([str(QQM_HELPER), "resolve-url", mid], capture_output=True, text=True, timeout=10)
+                        if r_chk.returncode == 22:
+                            return self._json(400, {"error": f"该 QQ音乐曲目暂不可播 (VIP/地区受限): #{mid}，请选择无 🔒 曲目或使用列表循环跳过"})
+                    except Exception:
+                        pass
         line = ALLOWED_COMMANDS[cmd](args)
         if len(line) > 4096:
             return self._json(400, {"error": "command too long"})
+        act_name, act_cat, act_target = _classify_command(cmd, args)
         if not CMD_FIFO.exists():
+            self._audit(
+                "admin", act_name, act_cat, req_body=req,
+                target=act_target, command=cmd, args=args, sent=line,
+                status="error", http_status=503,
+                detail="radiod not running (no cmd.fifo)", before=before,
+            )
             return self._json(503, {"error": "radiod not running (no cmd.fifo)"})
         try:
             with CMD_FIFO.open("w") as f:
                 f.write(line + "\n")
         except OSError as e:
+            self._audit(
+                "admin", act_name, act_cat, req_body=req,
+                target=act_target, command=cmd, args=args, sent=line,
+                status="error", http_status=500,
+                detail=f"fifo write failed: {e}", before=before,
+            )
             return self._json(500, {"error": f"fifo write failed: {e}"})
+        self._audit(
+            "admin", act_name, act_cat, req_body=req,
+            target=act_target, command=cmd, args=args, sent=line,
+            status="ok", http_status=200, before=before,
+        )
         print(f"command ok: {cmd} {args}", flush=True)
         self._json(200, {"ok": True, "sent": line})
 
@@ -1806,6 +2992,11 @@ class Handler(BaseHTTPRequestHandler):
                 "codec": probe_info.get("codec"),
                 "renamed": renamed,
             }
+            self._audit(
+                "admin", "library_upload", "library", req_body=None,
+                target=target.name,
+                detail=f"{st.st_size} bytes, codec={info['codec']}",
+            )
             print(
                 f"library upload ok: {target.name} ({st.st_size} bytes, codec={info['codec']}, dur={info['duration']})",
                 flush=True,
@@ -1851,6 +3042,7 @@ class Handler(BaseHTTPRequestHandler):
             target.unlink()
         except OSError as e:
             return self._json(500, {"error": f"删除失败: {e}"})
+        self._audit("admin", "library_delete", "library", req_body=req, target=target.name)
         print(f"library delete ok: {target.name}", flush=True)
         self._json(200, {"ok": True, "deleted": target.name})
 
@@ -1865,6 +3057,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             return self._json(400, {"error": "音量倍数需为有效数字"})
         vol = round(vol, 2)
+        before = _current_source_snapshot()
         ok, msg = send_zmq_volume(vol)
         try:
             VOL_FILE.write_text(str(vol))
@@ -1877,6 +3070,12 @@ class Handler(BaseHTTPRequestHandler):
                     f.write(f"volume {vol}\n")
             except OSError:
                 pass
+        self._audit(
+            "admin", "volume", "audio", req_body=req,
+            target=f"{vol}x", command="volume", args=[str(vol)], sent=f"volume {vol}",
+            status="ok", http_status=200,
+            detail="" if ok else f"已存盘，总线未立即响应: {msg}", before=before,
+        )
         if not ok:
             return self._json(200, {"ok": True, "volume": vol, "warning": f"已存盘，但总线未立即响应: {msg}"})
         self._json(200, {"ok": True, "volume": vol})
@@ -1892,9 +3091,20 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, TypeError):
             return self._json(400, {"error": "播放倍速需为有效数字"})
         sp = round(sp, 2)
+        before = _current_source_snapshot()
         ok, msg = execute_speed(sp)
         if not ok:
+            self._audit(
+                "admin", "speed", "audio", req_body=req,
+                target=f"{sp}x", command="speed", args=[str(sp)],
+                status="error", http_status=500, detail=msg, before=before,
+            )
             return self._json(500, {"error": msg})
+        self._audit(
+            "admin", "speed", "audio", req_body=req,
+            target=f"{sp}x", command="speed", args=[str(sp)],
+            sent=msg, status="ok", http_status=200, detail=msg, before=before,
+        )
         self._json(200, {"ok": True, "speed": sp, "message": msg})
 
 
@@ -1997,6 +3207,102 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(502, {"error": (r.stderr or r.stdout or "search failed").strip()[:300]})
         self._json(200, {"output": r.stdout})
 
+    def api_qqmusic_search(self):
+        req = self._read_json()
+        if not isinstance(req, dict):
+            return self._json(400, {"error": "bad json"})
+        q = (req.get("q") or "").strip()
+        if not q or len(q) > 128:
+            return self._json(400, {"error": "bad query"})
+        try:
+            r = subprocess.run([str(QQM_HELPER), "search", q], capture_output=True, text=True, timeout=25)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return self._json(502, {"error": f"search failed: {e}"})
+        if r.returncode != 0:
+            return self._json(502, {"error": (r.stderr or r.stdout or "search failed").strip()[:300]})
+        self._json(200, {"output": r.stdout})
+
+    def api_qqmusic_qr(self):
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        qr_type = (qs.get("type") or ["qq"])[0].lower()
+        if qr_type not in ("qq", "wx"):
+            return self._json(400, {"error": "type must be qq or wx"})
+        try:
+            r = subprocess.run([str(QQM_HELPER), "login-qr", qr_type], capture_output=True, text=True, timeout=15)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return self._json(502, {"error": f"qr failed: {e}"})
+        if r.returncode != 0:
+            return self._json(502, {"error": (r.stderr or r.stdout or "login-qr failed").strip()[:300]})
+        try:
+            obj = json.loads(r.stdout)
+            img_bytes = base64.b64decode(obj["image_b64"])
+            self._bytes(200, img_bytes, obj.get("mimetype") or "image/png", {"X-QR-Key": obj["key"]})
+        except Exception as e:
+            return self._json(502, {"error": f"qr decode failed: {e}"})
+
+    def api_qqmusic_login_check(self):
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        key = (qs.get("key") or [""])[0]
+        if not key:
+            return self._json(400, {"error": "missing key"})
+        try:
+            r = subprocess.run([str(QQM_HELPER), "login-check", key], capture_output=True, text=True, timeout=15)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return self._json(502, {"error": f"check failed: {e}"})
+        if r.returncode in (0, 1, 24):
+            try:
+                obj = json.loads(r.stdout.strip())
+                if r.returncode == 0 and isinstance(obj, dict) and (obj.get("code") == 0 or obj.get("logged_in") is True):
+                    self._audit("admin", "qqmusic_login", "auth", req_body=None, target="qr")
+                return self._json(200, obj)
+            except Exception:
+                pass
+        self._json(502, {"error": (r.stderr or r.stdout or "check failed").strip()[:300]})
+
+    def api_qqmusic_login_cookie(self):
+        req = self._read_json()
+        cookie = (req.get("cookie") or "").strip() if isinstance(req, dict) else ""
+        if not cookie:
+            return self._json(400, {"error": "Cookie 不能为空"})
+        try:
+            r = subprocess.run([str(QQM_HELPER), "login-cookie", cookie], capture_output=True, text=True, timeout=15)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return self._json(502, {"error": f"cookie 验证失败: {e}"})
+        if r.returncode == 0:
+            self._audit("admin", "qqmusic_login", "auth", req_body=None, target="cookie")
+            return self._json(200, {"ok": True, "message": r.stdout.strip()})
+        return self._json(400, {"error": (r.stderr or r.stdout or "Cookie 无效").replace("qqmusic-helper: 错误: ", "").strip()[:300]})
+
+    def api_qqmusic_logout(self):
+        try:
+            subprocess.run([str(QQM_HELPER), "logout"], capture_output=True, text=True, timeout=10)
+            self._audit("admin", "qqmusic_logout", "auth", req_body=None, target="qqmusic")
+            self._json(200, {"ok": True})
+        except Exception as e:
+            self._json(500, {"error": str(e)})
+
+    def api_xiaohongshu_cookie(self):
+        req = self._read_json()
+        cookie = (req.get("cookie") or "").strip() if isinstance(req, dict) else ""
+        if not cookie:
+            return self._json(400, {"error": "Cookie 不能为空"})
+        try:
+            r = subprocess.run([str(XHS_HELPER), "cookie-set", cookie], capture_output=True, text=True, timeout=10)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return self._json(502, {"error": f"保存小红书 Cookie 失败: {e}"})
+        if r.returncode == 0:
+            self._audit("admin", "xiaohongshu_cookie", "auth", req_body=None, target="cookie")
+            return self._json(200, {"ok": True, "message": r.stdout.strip()})
+        return self._json(400, {"error": (r.stderr or r.stdout or "Cookie 无效").replace("xiaohongshu-helper: 错误: ", "").strip()[:300]})
+
+    def api_xiaohongshu_logout(self):
+        try:
+            r = subprocess.run([str(XHS_HELPER), "cookie-clear"], capture_output=True, text=True, timeout=10)
+            self._audit("admin", "xiaohongshu_logout", "auth", req_body=None, target="xiaohongshu")
+            return self._json(200, {"ok": True, "message": (r.stdout or "已清除").strip()})
+        except Exception as e:
+            return self._json(500, {"error": f"清除小红书 Cookie 失败: {e}"})
+
     def api_netease_qr(self):
         """helper login-qr-url → PNG 二维码 + unikey 头"""
         try:
@@ -2028,6 +3334,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(502, {"error": f"check failed: {e}"})
         # rc: 0=803 成功 / 1=等待(801/802) / 24=过期
         if r.returncode == 0:
+            self._audit("admin", "netease_login", "auth", req_body=None, target="qr")
             self._json(200, {"code": 803, "message": "登录成功"})
         elif r.returncode == 24:
             self._json(200, {"code": 800, "message": "二维码已过期"})
@@ -2049,6 +3356,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "client_id, client_secret, refresh_token 均不能为空"})
             r = subprocess.run([str(SPOTIFY_HELPER), "auth-set", cid, csec, refresh], capture_output=True, text=True, timeout=15)
             if r.returncode == 0:
+                self._audit("admin", "spotify_auth", "auth", req_body=None, target="set")
                 return self._json(200, {"ok": True, "msg": "Spotify 凭据已保存并验证成功"})
             else:
                 return self._json(400, {"error": (r.stderr or r.stdout or "验证失败").strip()[:300]})
@@ -2061,6 +3369,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "code, client_id, client_secret 不能为空"})
             r = subprocess.run([str(SPOTIFY_HELPER), "auth-exchange", code, cid, csec, ruri], capture_output=True, text=True, timeout=15)
             if r.returncode == 0:
+                self._audit("admin", "spotify_auth", "auth", req_body=None, target="exchange")
                 return self._json(200, {"ok": True, "msg": "Spotify 授权成功并已保存"})
             else:
                 return self._json(400, {"error": (r.stderr or r.stdout or "交换 Token 失败").strip()[:300]})
@@ -2076,6 +3385,523 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": (r.stderr or "生成授权 URL 失败").strip()[:300]})
         else:
             self._json(400, {"error": f"未知 action: {action}"})
+
+    # ---- JAM 跨源播放列表 ----
+    def _playlist_run(self, helper_args: list[str], stdin_data=None, timeout: int = 45, extra_env: dict | None = None):
+        if not PLAYLIST_HELPER.exists():
+            return None, "jam-playlist-helper missing"
+        env = None
+        if extra_env:
+            env = os.environ.copy()
+            env.update({str(k): str(v) for k, v in extra_env.items()})
+        try:
+            r = subprocess.run(
+                [str(PLAYLIST_HELPER), *helper_args],
+                input=json.dumps(stdin_data, ensure_ascii=False) if stdin_data is not None else None,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            return None, "playlist helper timeout"
+        except Exception as e:
+            return None, str(e)
+        if r.returncode != 0:
+            err_raw = (r.stderr or r.stdout or "").strip()
+            try:
+                err_obj = json.loads(err_raw)
+                return None, err_obj.get("error") or err_raw
+            except Exception:
+                return None, err_raw or f"helper failed (rc={r.returncode})"
+        try:
+            return json.loads(r.stdout or "{}"), None
+        except Exception as e:
+            return None, f"bad helper json: {e}"
+
+    def api_playlists(self):
+        data, err = self._playlist_run(["list-playlists"], timeout=10)
+        if err:
+            return self._json(500, {"error": err})
+        self._json(200, data)
+
+    def api_playlist_get(self):
+        q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        name = (q.get("name") or ["default"])[0].strip() or "default"
+        data, err = self._playlist_run(["get", name], timeout=10)
+        if err:
+            code = 404 if "not found" in err else 400
+            return self._json(code, {"error": err})
+        self._json(200, data)
+
+    def api_playlist_create(self):
+        req = self._read_json() or {}
+        name = str(req.get("name") or "").strip()
+        data, err = self._playlist_run(["create", name], timeout=10)
+        if err:
+            return self._json(400, {"error": err})
+        self._audit("admin", "playlist_create", "playlist", req_body=req, target=name)
+        self._json(200, data)
+
+    def api_playlist_delete(self):
+        req = self._read_json() or {}
+        name = str(req.get("name") or "").strip()
+        data, err = self._playlist_run(["delete", name], timeout=10)
+        if err:
+            return self._json(400, {"error": err})
+        self._audit("admin", "playlist_delete", "playlist", req_body=req, target=name)
+        self._json(200, data)
+
+    def api_playlist_rename(self):
+        req = self._read_json() or {}
+        old_name = str(req.get("old_name") or "").strip()
+        new_name = str(req.get("new_name") or "").strip()
+        data, err = self._playlist_run(["rename", old_name, new_name], timeout=10)
+        if err:
+            return self._json(400, {"error": err})
+        self._audit("admin", "playlist_rename", "playlist", req_body=req, target=f"{old_name}->{new_name}")
+        self._json(200, data)
+
+    def _resolve_smart_playlist_input(self, source: str, raw_input: str) -> tuple[str, str, str, str]:
+        """Resolve user-pasted URL/ID for adding to a JAM playlist. Returns (kind, clean_id, title, helper_ctx)."""
+        src = source.strip().lower()
+        raw = _normalize_bare_url_in_text(raw_input)
+        if not raw:
+            raise ValueError("请输入链接、ID 或文件名")
+        if src == "file":
+            p = _resolve_media_file_candidate(raw.strip("'\""))
+            if not p:
+                raise ValueError(f"媒体库中未找到文件: {raw}")
+            if p.is_dir():
+                return "folder", str(p), p.name, "folder"
+            return "track", str(p), p.name, "file"
+        if src == "netease":
+            cid, kind = resolve_netease_input(raw)
+            if kind == "program":
+                return "track", cid, "", "program"
+            if kind in ("song", ""):
+                return "track", cid, "", "song"
+            return kind, cid, "", kind
+        if src == "soundcloud":
+            cid, kind = resolve_soundcloud_input(raw)
+            if kind in ("track", ""):
+                return "track", cid, "", "track"
+            return kind, cid, "", kind
+        if src == "youtube":
+            cid, kind = resolve_youtube_input(raw)
+            if kind == "video":
+                return "track", cid, "", "video"
+            return kind, cid, "", kind
+        if src == "bandcamp":
+            cid, kind = resolve_bandcamp_input(raw)
+            if kind == "track":
+                return "track", cid, "", "track"
+            return kind, cid, "", kind
+        if src == "xiaoyuzhou":
+            cid, kind = resolve_xiaoyuzhou_input(raw)
+            if kind == "episode":
+                return "track", cid, "", "episode"
+            return kind, cid, "", kind
+        if src == "qqmusic":
+            cid, kind = resolve_qqmusic_input(raw)
+            if kind == "song":
+                return "track", cid, "", "song"
+            return kind, cid, "", kind
+        if src == "xiaohongshu":
+            cid, kind = resolve_xiaohongshu_input(raw)
+            if kind == "video":
+                return "track", cid, "", "video"
+            return kind, cid, "", kind
+        if src == "bilibili":
+            bili_target = raw.strip("'\"")
+            m_u = re.search(
+                r"(https?://[^\s)）'\"<>]+|(?:b23\.tv|acg\.tv|www\.bilibili\.com|bilibili\.com|space\.bilibili\.com)/[^\s)）'\"<>]+)",
+                bili_target,
+                re.I,
+            )
+            if m_u:
+                u = m_u.group(1)
+                if not (u.startswith("http://") or u.startswith("https://")):
+                    u = "https://" + u
+                host = (urllib.parse.urlparse(u).hostname or "").lower()
+                if host in ("b23.tv", "acg.tv", "url.cn", "t.cn") or host.endswith(".b23.tv"):
+                    bili_target = _expand_short_url(u)
+                else:
+                    bili_target = u
+            m_bv = re.search(r"(BV[0-9A-Za-z]{10})", bili_target)
+            if m_bv:
+                if re.search(r"[?&]p=\d+", bili_target):
+                    m_clean = re.search(r"https?://[^\s)）'\"<>]+", bili_target)
+                    return "track", (m_clean.group(0) if m_clean else m_bv.group(1)), "", "video"
+                return "track", m_bv.group(1), "", "video"
+            m_ml = re.search(r"(?:fid=|media_id=|ml|favorites/)(\d+)", bili_target, re.I)
+            if m_ml:
+                return "fav", m_ml.group(1), "", "fav"
+            if "lists" in bili_target.lower() or re.search(r"(?:season_id=|sid=|series_id=|series/)(\d+)", bili_target, re.I):
+                m_clean = re.search(r"https?://[^\s)）'\"<>]+", bili_target)
+                if m_clean:
+                    return "season", m_clean.group(0), "", "season"
+                m_sid = re.search(r"(?:season_id=|sid=|series_id=|series/)(\d+)", bili_target, re.I) or re.search(r"\b(\d+)\b", bili_target)
+                if m_sid:
+                    return "season", m_sid.group(1), "", "season"
+            if re.fullmatch(r"\d+", raw.strip()):
+                return "fav", raw.strip(), "", "fav"
+            raise ValueError(f"无法识别哔哩哔哩链接或 BV 号: {raw}（请粘贴视频/收藏夹/合集链接或 BV 号，或使用左侧 B站搜索）")
+        raise ValueError(f"不支持的音源: {source}")
+
+    def api_playlist_resolve(self):
+        req = self._read_json()
+        if not isinstance(req, dict):
+            return self._json(400, {"error": "bad json"})
+        name = str(req.get("name") or "default").strip() or "default"
+        raw_input = str(req.get("input") or "").strip()
+        source = str(req.get("source") or "").strip().lower()
+        explicit_ctx = str(req.get("ctx") or "").strip().lower()
+        explicit_cid = str(req.get("cid") or "").strip()
+        commit_single = bool(req.get("commit_single", False))
+
+        if raw_input:
+            try:
+                raw_input = _maybe_expand_generic_shortlink(raw_input)
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+            if not source or source == "auto":
+                try:
+                    detected, candidates, reason = detect_playlist_source(raw_input)
+                except ValueError as e:
+                    return self._json(400, {"error": str(e)})
+                if not detected:
+                    return self._json(200, {
+                        "status": "ambiguous",
+                        "input": raw_input,
+                        "candidates": candidates,
+                        "reason": reason,
+                    })
+                source = detected
+            try:
+                kind, clean_id, inferred_title, helper_ctx = self._resolve_smart_playlist_input(source, raw_input)
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+        elif source and explicit_ctx:
+            helper_ctx = explicit_ctx
+            kind = explicit_ctx
+            clean_id = explicit_cid
+            inferred_title = ""
+            if source == "soundcloud" and helper_ctx == "likes" and clean_id:
+                clean_id = resolve_soundcloud_user(clean_id)
+        else:
+            return self._json(400, {"error": "缺少 input 或 source/ctx 参数"})
+
+        if source == "file" and kind == "track":
+            dur = _get_local_duration(clean_id)
+            item = {
+                "source": "file",
+                "id": clean_id,
+                "title": inferred_title or Path(clean_id).name,
+            }
+            if dur and dur > 0:
+                item["duration"] = dur
+            tracks = [item]
+        else:
+            args = ["preview", source, helper_ctx]
+            if clean_id:
+                args.append(clean_id)
+            p_data, err = self._playlist_run(args, timeout=55)
+            if err:
+                return self._json(400, {"error": err})
+            tracks = (p_data or {}).get("tracks") or []
+
+        if not tracks:
+            return self._json(400, {"error": "未解析到任何可播曲目"})
+
+        if len(tracks) == 1 and commit_single:
+            data, err = self._playlist_run(["add-json", name], stdin_data=tracks, timeout=15)
+            if err:
+                return self._json(400, {"error": err})
+            added_idx = data.get("added_index")
+            if not isinstance(added_idx, int):
+                added_idx = max(0, len(data.get("tracks") or []) - 1)
+            t0 = tracks[0] if isinstance(tracks[0], dict) else {}
+            self._audit(
+                "admin", "playlist_add", "playlist", req_body=req,
+                target=name, detail=f"{t0.get('source', source)}:{t0.get('title') or t0.get('id', '')}",
+            )
+            return self._json(200, {
+                "status": "added",
+                "source": source,
+                "kind": kind,
+                "added_index": added_idx,
+                "added_count": 1,
+                "playlist": data,
+            })
+
+        dur_sum = 0.0
+        has_any_dur = False
+        for t in tracks:
+            d = t.get("duration")
+            if isinstance(d, (int, float)) and d > 0:
+                dur_sum += float(d)
+                has_any_dur = True
+        known_dur = round(dur_sum, 1) if has_any_dur else None
+
+        token = _store_playlist_preview({
+            "name": name,
+            "source": source,
+            "kind": kind,
+            "ctx": helper_ctx,
+            "cid": clean_id,
+            "tracks": tracks,
+        })
+        return self._json(200, {
+            "status": "confirm",
+            "source": source,
+            "kind": kind,
+            "ctx": helper_ctx,
+            "cid": clean_id,
+            "count": len(tracks),
+            "preview_token": token,
+            "sample": tracks[:5],
+            "total_duration": known_dur,
+        })
+
+    def api_playlist_add(self):
+        req = self._read_json()
+        if not isinstance(req, dict):
+            return self._json(400, {"error": "bad json"})
+        name = str(req.get("name") or "default").strip() or "default"
+        pos = req.get("position")
+        if pos is not None and (not isinstance(pos, int) or isinstance(pos, bool) or pos < 0):
+            return self._json(400, {"error": "position must be non-negative integer"})
+        extra_env = {"JAM_ADD_POS": str(pos)} if pos is not None else None
+
+        preview_token = str(req.get("preview_token") or "").strip()
+        if preview_token:
+            cached = _pop_playlist_preview(preview_token)
+            if not cached:
+                return self._json(400, {"error": "预览已过期，请重新粘贴解析"})
+            tracks = cached.get("tracks") or []
+            data, err = self._playlist_run(["add-json", name], stdin_data=tracks, timeout=30, extra_env=extra_env)
+            if err:
+                return self._json(400, {"error": err})
+            self._audit(
+                "admin", "playlist_add", "playlist", req_body=req,
+                target=name, detail=f"preview import ({len(tracks)} tracks)",
+            )
+            return self._json(200, {
+                "playlist": data,
+                "imported": len(tracks),
+                "added_index": data.get("added_index", 0),
+                "added_count": data.get("added_count", len(tracks)),
+            })
+
+        if isinstance(req.get("tracks"), list):
+            data, err = self._playlist_run(["add-json", name], stdin_data=req["tracks"], timeout=15, extra_env=extra_env)
+            if err:
+                return self._json(400, {"error": err})
+            self._audit(
+                "admin", "playlist_add", "playlist", req_body=req,
+                target=name, detail=f"tracks={len(req['tracks'])}",
+            )
+            return self._json(200, data)
+
+        if isinstance(req.get("search_index"), int):
+            src = str(req.get("source") or "").strip().lower()
+            s_idx = req["search_index"]
+            s_ctx = str(req.get("ctx") or "search-cache").strip() or "search-cache"
+            data, err = self._playlist_run(["add-search", name, src, str(s_idx), s_ctx], timeout=20)
+            if err:
+                return self._json(400, {"error": err})
+            self._audit(
+                "admin", "playlist_add", "playlist", req_body=req,
+                target=name, detail=f"search {src}[{s_idx}]",
+            )
+            return self._json(200, data)
+
+        source = str(req.get("source") or "").strip().lower()
+        tid = str(req.get("id") or "").strip()
+        raw_input = str(req.get("input") or "").strip()
+        title = str(req.get("title") or "").strip()
+        artist = str(req.get("artist") or "").strip()
+        duration = req.get("duration")
+
+        if not tid and raw_input:
+            if not source or source == "auto":
+                try:
+                    detected, candidates, reason = detect_playlist_source(raw_input)
+                except ValueError as e:
+                    return self._json(400, {"error": str(e)})
+                if not detected:
+                    return self._json(400, {"error": reason, "ambiguous": True, "candidates": candidates})
+                source = detected
+            try:
+                kind, resolved_id, inferred_title, helper_ctx = self._resolve_smart_playlist_input(source, raw_input)
+            except ValueError as e:
+                return self._json(400, {"error": str(e)})
+            if source == "file" and kind == "track":
+                tid = resolved_id
+                if not title and inferred_title:
+                    title = inferred_title
+            else:
+                args = ["import", name, source, helper_ctx]
+                if resolved_id:
+                    args.append(resolved_id)
+                data, err = self._playlist_run(args, timeout=45)
+                if err:
+                    return self._json(400, {"error": err})
+                self._audit(
+                    "admin", "playlist_add", "playlist", req_body=req,
+                    target=name, detail=f"import {source}:{helper_ctx}:{resolved_id}",
+                )
+                return self._json(200, data)
+
+        if not source or not tid:
+            return self._json(400, {"error": "缺少 source 或 id/input"})
+
+        if source == "file" and (duration is None or duration == ""):
+            duration = _get_local_duration(tid)
+
+        item = {
+            "source": source,
+            "id": tid,
+            "title": title or tid,
+            "artist": artist,
+            "duration": duration,
+        }
+        data, err = self._playlist_run(["add-json", name], stdin_data=[item], timeout=15, extra_env=extra_env)
+        if err:
+            return self._json(400, {"error": err})
+        self._audit(
+            "admin", "playlist_add", "playlist", req_body=req,
+            target=name, detail=f"{source}:{title or tid}",
+        )
+        self._json(200, data)
+
+    def api_playlist_remove(self):
+        req = self._read_json() or {}
+        name = str(req.get("name") or "default").strip() or "default"
+        idx = req.get("index")
+        if not isinstance(idx, int):
+            return self._json(400, {"error": "index must be integer"})
+        data, err = self._playlist_run(["remove", name, str(idx)], timeout=10)
+        if err:
+            return self._json(400, {"error": err})
+        removed = data.get("removed") if isinstance(data, dict) else None
+        r_title = removed.get("title", "") if isinstance(removed, dict) else ""
+        self._audit(
+            "admin", "playlist_remove", "playlist", req_body=req,
+            target=name, detail=f"index={idx} {r_title}".strip(),
+        )
+        self._json(200, data)
+
+    def api_playlist_move(self):
+        req = self._read_json() or {}
+        name = str(req.get("name") or "default").strip() or "default"
+        from_i = req.get("from")
+        to_i = req.get("to")
+        if not isinstance(from_i, int) or not isinstance(to_i, int):
+            return self._json(400, {"error": "from and to must be integers"})
+        data, err = self._playlist_run(["move", name, str(from_i), str(to_i)], timeout=10)
+        if err:
+            return self._json(400, {"error": err})
+        self._audit(
+            "admin", "playlist_move", "playlist", req_body=req,
+            target=name, detail=f"{from_i}->{to_i}",
+        )
+        self._json(200, data)
+
+    def api_playlist_reorder(self):
+        req = self._read_json() or {}
+        name = str(req.get("name") or "default").strip() or "default"
+        payload = req.get("tracks") if "tracks" in req else req.get("indices")
+        if not isinstance(payload, list):
+            return self._json(400, {"error": "tracks or indices list required"})
+        data, err = self._playlist_run(["reorder", name], stdin_data=payload, timeout=15)
+        if err:
+            return self._json(400, {"error": err})
+        self._audit(
+            "admin", "playlist_reorder", "playlist", req_body=req,
+            target=name, detail=f"count={len(payload)}",
+        )
+        self._json(200, data)
+
+    def api_playlist_clear(self):
+        req = self._read_json() or {}
+        name = str(req.get("name") or "default").strip() or "default"
+        data, err = self._playlist_run(["clear", name], timeout=10)
+        if err:
+            return self._json(400, {"error": err})
+        self._audit("admin", "playlist_clear", "playlist", req_body=req, target=name)
+        self._json(200, data)
+
+    def api_playlist_import(self):
+        req = self._read_json() or {}
+        name = str(req.get("name") or "default").strip() or "default"
+        source = str(req.get("source") or "").strip().lower()
+        ctx = str(req.get("ctx") or "").strip()
+        cid = str(req.get("cid") or "").strip()
+        if not source or not ctx:
+            return self._json(400, {"error": "source and ctx required"})
+        args = ["import", name, source, ctx]
+        if cid:
+            args.append(cid)
+        data, err = self._playlist_run(args, timeout=45)
+        if err:
+            return self._json(400, {"error": err})
+        self._audit(
+            "admin", "playlist_import", "playlist", req_body=req,
+            target=name, detail=f"{source}:{ctx}:{cid}",
+        )
+        self._json(200, data)
+
+    def api_playlist_play(self):
+        req = self._read_json() or {}
+        name = str(req.get("name") or "default").strip() or "default"
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+            return self._json(400, {"error": "播放列表名非法"})
+        idx = req.get("index", 0)
+        if not isinstance(idx, int) or idx < 0:
+            idx = 0
+        order = str(req.get("order") or "loop").strip().lower()
+        if order not in ("repeat", "loop", "seq", "shuffle"):
+            order = "loop"
+        data, err = self._playlist_run(["get", name], timeout=10)
+        if err:
+            return self._json(400, {"error": err})
+        tracks = data.get("tracks") or []
+        if not tracks:
+            return self._json(400, {"error": f"播放列表 '{name}' 为空"})
+        if idx >= len(tracks):
+            idx = 0
+        before = _current_source_snapshot()
+        line = f"switch-to-playlist {name} {idx} {order}"
+        if not CMD_FIFO.exists():
+            self._audit(
+                "admin", "switch_source", "source", req_body=req,
+                target=f"playlist:{name}[{idx}]", command="playlist-play",
+                args=[name, str(idx), order], sent=line,
+                status="error", http_status=503,
+                detail="radiod not running (no cmd.fifo)", before=before,
+            )
+            return self._json(503, {"error": "radiod not running (no cmd.fifo)"})
+        try:
+            with CMD_FIFO.open("w") as f:
+                f.write(line + "\n")
+        except OSError as e:
+            self._audit(
+                "admin", "switch_source", "source", req_body=req,
+                target=f"playlist:{name}[{idx}]", command="playlist-play",
+                args=[name, str(idx), order], sent=line,
+                status="error", http_status=500,
+                detail=f"fifo write failed: {e}", before=before,
+            )
+            return self._json(500, {"error": f"fifo write failed: {e}"})
+        self._audit(
+            "admin", "switch_source", "source", req_body=req,
+            target=f"playlist:{name}[{idx}]", command="playlist-play",
+            args=[name, str(idx), order], sent=line,
+            status="ok", http_status=200, before=before,
+        )
+        self._json(200, {"ok": True, "sent": line})
 
 
 # ---- 数据采集 ----
@@ -2220,6 +4046,13 @@ def resolve_track_duration(src: dict | None) -> float | None:
         return None
     src_name = src.get("name") or ""
     src_file = src.get("file") or ""
+    if src_name == "playlist":
+        sub_src, sub_id, sub_title = _parse_playlist_src_file(src_file)
+        if sub_src == "file" and sub_id:
+            return _get_local_duration(sub_id)
+        if sub_src and sub_id:
+            return resolve_track_duration({"name": sub_src, "file": f"{sub_id} {sub_title}"})
+        return None
     first_tok = src_file.split(" ", 1)[0].strip() if src_file else ""
 
     # 1. 优先读取 helper/ffmpeg 写入的时长文件 (校验 key 与当前曲目一致)
@@ -2238,7 +4071,7 @@ def resolve_track_duration(src: dict | None) -> float | None:
     if src_name in ("file", "folder") and src_file:
         return _get_local_duration(src_file)
 
-    # 3. 小宇宙本地元数据缓存
+    # 3. 小宇宙 / QQ音乐 本地元数据缓存
     if src_name == "xiaoyuzhou" and first_tok:
         if XYZ_META_CACHE_FILE.exists():
             try:
@@ -2248,6 +4081,29 @@ def resolve_track_duration(src: dict | None) -> float | None:
                     return round(d_val, 1)
             except Exception:
                 pass
+
+    if src_name == "qqmusic" and first_tok:
+        for p in (QQM_META_CACHE_FILE, QQM_META_CACHE_LIB):
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    d_val = float((data.get(first_tok) or {}).get("duration") or 0)
+                    if d_val > 0:
+                        return round(d_val, 1)
+                except Exception:
+                    pass
+
+    if src_name == "xiaohongshu" and first_tok:
+        key_l = first_tok.lower()
+        for p in (XHS_META_CACHE_FILE, XHS_META_CACHE_LIB):
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    d_val = float((data.get(key_l) or {}).get("duration") or 0)
+                    if d_val > 0:
+                        return round(d_val, 1)
+                except Exception:
+                    pass
 
     # 4. YouTube 本地直链缓存
     if src_name == "youtube" and first_tok:
@@ -2501,6 +4357,15 @@ def radio_status():
     except OSError:
         st["netease_logged_in"] = False
     try:
+        qqm_c = json.loads(QQM_CRED_FILE.read_text())
+        st["qqmusic_logged_in"] = bool(isinstance(qqm_c, dict) and qqm_c.get("musickey"))
+    except Exception:
+        st["qqmusic_logged_in"] = False
+    try:
+        st["xiaohongshu_cookie_configured"] = XHS_COOKIE_FILE.is_file() and bool(XHS_COOKIE_FILE.read_text(encoding="utf-8").strip())
+    except OSError:
+        st["xiaohongshu_cookie_configured"] = False
+    try:
         sp_cfg = json.loads(SPOTIFY_AUTH_FILE.read_text())
         st["spotify_auth_ready"] = bool(sp_cfg.get("client_id") and sp_cfg.get("refresh_token"))
     except Exception:
@@ -2535,6 +4400,27 @@ def netease_status():
         return {"output": (r.stdout or r.stderr).strip(), "logged_in": r.returncode == 0}
     except (subprocess.TimeoutExpired, OSError) as e:
         return {"output": f"查询失败: {e}", "logged_in": False}
+
+
+def qqmusic_status():
+    try:
+        r = subprocess.run([str(QQM_HELPER), "login-status"], capture_output=True, text=True, timeout=15)
+        return {"output": (r.stdout or r.stderr).strip(), "logged_in": r.returncode == 0}
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return {"output": f"查询失败: {e}", "logged_in": False}
+
+
+def xiaohongshu_status():
+    configured = False
+    try:
+        configured = XHS_COOKIE_FILE.is_file() and bool(XHS_COOKIE_FILE.read_text(encoding="utf-8").strip())
+    except OSError:
+        configured = False
+    try:
+        r = subprocess.run([str(XHS_HELPER), "status"], capture_output=True, text=True, timeout=10)
+        return {"output": (r.stdout or r.stderr).strip(), "configured": configured}
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return {"output": f"查询失败: {e}", "configured": configured}
 
 
 def soundcloud_status():

@@ -49,18 +49,35 @@
 #   radioctl xiaoyuzhou podcast <链接/ID> [模式] # 小宇宙播客全集循环
 #   radioctl xiaoyuzhou search <关键词>   # 小宇宙播客/单集搜索 (编号列表)
 #   radioctl xiaoyuzhou play <序号> [模式] # 播放上次小宇宙搜索结果的第 n 项
-#   radioctl skip                        # folder/netease/soundcloud/bilibili/youtube/bandcamp/xiaoyuzhou=跳到下一首, file=单曲重头播
+#   radioctl qqmusic [链接/ID/歌名] [模式] # QQ音乐智能点播 (自动识别单曲/歌单/专辑/歌手/榜单/歌名)
+#   radioctl qqmusic song <ID/链接/歌名> [模式] # QQ音乐单曲点播
+#   radioctl qqmusic playlist <ID/链接> [模式] # QQ音乐歌单循环
+#   radioctl qqmusic album <MID/链接> [模式]   # QQ音乐专辑循环
+#   radioctl qqmusic singer <MID/链接> [模式]  # QQ音乐歌手热门循环
+#   radioctl qqmusic toplist [榜单ID] [模式]   # QQ音乐官方榜单 (默认 4=流行指数榜)
+#   radioctl qqmusic search <关键词>      # QQ音乐搜索 (编号列表, 🔒=受限不可播)
+#   radioctl qqmusic play <序号> [模式]   # 播放上次 QQ音乐搜索结果的第 n 首
+#   radioctl qqmusic login [qq|wx]       # QQ音乐扫码登录 (支持 QQ/微信，解锁 VIP)
+#   radioctl qqmusic login-status|status # 检查 QQ音乐登录态与接口健康
+#   radioctl xiaohongshu [链接/文案/ID] [模式] # 小红书 / RedNote 视频智能点播 (免登录匿名主路)
+#   radioctl xiaohongshu video <链接/文案/ID> [模式] # 小红书单视频点播 (默认 repeat)
+#   radioctl xiaohongshu user <主页链接/ID> [模式]   # 小红书博主主页视频循环 (需可选 Cookie)
+#   radioctl xiaohongshu cookie [set <cookie>|clear|status] # 管理可选小红书 Cookie
+#   radioctl xiaohongshu status          # 查看小红书解析模式与 Cookie 状态
+#   radioctl skip                        # folder/netease/soundcloud/bilibili/youtube/bandcamp/xiaoyuzhou/qqmusic/xiaohongshu=跳到下一首, file=单曲重头播
 #   radioctl forward [秒数]              # 当前曲目快进 (默认 30 秒)
 #   radioctl seek <时点>                 # 从指定时点播放当前曲目 (如 01:30 或 90)
 #   radioctl speed [倍率]                # 查看或设置播放倍速 (0.5 ~ 3.0, 如 1.25 或 1.5)
 #   radioctl volume [倍数]               # 查看或设置音量放大倍数 (如 1.5)
 #   radioctl ls                          # 列出媒体库 (/var/lib/radiod/media)
 #   radioctl upload-hint                 # 提示 scp 命令行
+#   radioctl logs [条数]                 # 查看最近操作审计日志 (默认 20 条)
 set -uo pipefail
 
 CMD_FIFO="/run/radiod/cmd.fifo"
 STATE_FILE="/run/radiod/source.state"
 CMD_RESULT="/run/radiod/cmd.result"   # radiod 写的最近命令处理结果 (status 末行展示)
+AUDIT_LOG="${RADIOD_AUDIT_LOG:-/var/lib/radiod/audit.jsonl}"
 MEDIA_DIR="/var/lib/radiod/media"
 NETEASE_HELPER="/usr/local/bin/netease-helper"
 SEARCH_CACHE="/run/radiod/netease_search.cache"
@@ -76,9 +93,112 @@ BC_HELPER="/usr/local/bin/bandcamp-helper"
 BC_SEARCH_CACHE="/run/radiod/bandcamp_search.cache"
 XYZ_HELPER="/usr/local/bin/xiaoyuzhou-helper"
 XYZ_SEARCH_CACHE="/run/radiod/xiaoyuzhou_search.cache"
+QQM_HELPER="/usr/local/bin/qqmusic-helper"
+QQM_SEARCH_CACHE="/run/radiod/qqmusic_search.cache"
+XHS_HELPER="/usr/local/bin/xiaohongshu-helper"
+PLAYLIST_HELPER="/usr/local/bin/jam-playlist-helper"
 SPOTIFY_HELPER="/usr/local/bin/spotify-helper"
 
-usage() { sed -n '2,57p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,69p' "$0"; exit "${1:-0}"; }
+
+audit_log_cli() {
+    local line="${1:-}"
+    local cli_user="${SUDO_USER:-${USER:-$(id -un 2>/dev/null || echo cli)}}"
+    local cli_ip="${SSH_CLIENT:-}"
+    python3 -c '
+import json, os, re, secrets, sys, time
+from datetime import datetime, timezone
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+audit_path, state_path, line, cli_user, cli_ip = sys.argv[1:6]
+if not line.strip():
+    sys.exit(0)
+if not os.path.isdir(os.path.dirname(os.path.abspath(audit_path))):
+    sys.exit(0)
+
+def clean(v, n=160):
+    return re.sub(r"[\x00-\x1f\x7f]+", " ", str(v or "")).strip()[:n]
+
+before = None
+try:
+    with open(state_path, "r", encoding="utf-8", errors="replace") as sf:
+        raw = sf.read().strip()
+    if raw:
+        flds = raw.split("|")
+        if flds and flds[0]:
+            before = {
+                "source": clean(flds[0], 32),
+                "dir": clean(flds[1] if len(flds) > 1 else "", 160),
+                "track": clean(flds[2] if len(flds) > 2 else "", 240),
+            }
+except OSError:
+    pass
+
+parts = line.strip().split()
+cmd = parts[0]
+args = parts[1:]
+if cmd == "skip":
+    action, category, target = "skip", "playback", ""
+elif cmd == "spotify-prev":
+    action, category, target = "prev", "playback", ""
+elif cmd == "forward":
+    sec_arg = args[0] if args else "30"
+    action, category, target = "forward", "playback", f"+{sec_arg}s"
+elif cmd == "seek":
+    action, category, target = "seek", "playback", args[0] if args else ""
+elif cmd == "mode":
+    action, category, target = "mode", "playback", args[0] if args else ""
+elif cmd == "speed":
+    action, category, target = "speed", "audio", f"{args[0]}x" if args else ""
+elif cmd == "volume":
+    action, category, target = "volume", "audio", f"{args[0]}x" if args else ""
+elif cmd == "switch-to-spotify":
+    action, category, target = "switch_source", "source", "spotify"
+elif cmd.startswith("switch-to-"):
+    sk = cmd[len("switch-to-"):]
+    action, category, target = "switch_source", "source", f"{sk}:{args[0]}" if args else sk
+else:
+    action, category, target = cmd, "control", " ".join(args)
+
+ip = cli_ip.split()[0] if cli_ip.strip() else "local"
+ts = round(time.time(), 3)
+iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+entry = {
+    "id": f"{int(ts * 1000)}-{secrets.token_hex(4)}",
+    "ts": ts,
+    "iso": iso,
+    "channel": "cli",
+    "actor": clean(f"cli:{cli_user}", 96),
+    "actor_detail": {"user": clean(cli_user, 64), "actor_header": "", "cid": "", "ip": clean(ip, 64), "user_agent": "radioctl"},
+    "action": clean(action, 48),
+    "category": clean(category, 32),
+    "target": clean(target, 256),
+    "command": clean(cmd, 64),
+    "args": [clean(a, 200) for a in args][:10],
+    "sent": clean(line, 300),
+    "status": "ok",
+    "http_status": 200,
+    "detail": "",
+    "before": before,
+}
+with open(audit_path, "a", encoding="utf-8") as f:
+    if fcntl is not None:
+        try: fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        except OSError: pass
+    try:
+        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        f.flush()
+    finally:
+        if fcntl is not None:
+            try: fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except OSError: pass
+try: os.chmod(audit_path, 0o666)
+except OSError: pass
+' "$AUDIT_LOG" "$STATE_FILE" "$line" "$cli_user" "$cli_ip" 2>/dev/null || true
+}
 
 send() {  # 往命令 FIFO 写一行; 无 FIFO 时给出可操作提示
     if [ ! -p "$CMD_FIFO" ]; then
@@ -86,6 +206,7 @@ send() {  # 往命令 FIFO 写一行; 无 FIFO 时给出可操作提示
         exit 1
     fi
     printf '%s\n' "$1" > "$CMD_FIFO" || { echo "写入命令失败" >&2; exit 1; }
+    audit_log_cli "$1"
 }
 
 # 绝对路径化 (radioctl 预检需要; 处理空格由协议端保证)
@@ -187,6 +308,32 @@ case "${1:-status}" in
                     esac
                     echo "当前音源: xiaoyuzhou ($order) — $ctx_pretty"
                     echo "  第 $((idx + 1))/$total 集: ${file#* } (id=${file%% *})"
+                    ;;
+                qqmusic)
+                    ctx_pretty="$dir"
+                    case "$dir" in
+                        song:*)     ctx_pretty="QQ音乐单曲 #${dir#song:}" ;;
+                        playlist:*) ctx_pretty="QQ音乐歌单 #${dir#playlist:}" ;;
+                        album:*)    ctx_pretty="QQ音乐专辑 #${dir#album:}" ;;
+                        singer:*)   ctx_pretty="QQ音乐歌手 #${dir#singer:}" ;;
+                        toplist:*)  ctx_pretty="QQ音乐榜单 #${dir#toplist:}" ;;
+                        search)     ctx_pretty="QQ音乐搜索点歌" ;;
+                    esac
+                    echo "当前音源: qqmusic ($order) — $ctx_pretty"
+                    echo "  第 $((idx + 1))/$total 首: ${file#* } (id=${file%% *})"
+                    ;;
+                xiaohongshu)
+                    ctx_pretty="$dir"
+                    case "$dir" in
+                        video:*) ctx_pretty="小红书视频 #${dir#video:}" ;;
+                        user:*)  ctx_pretty="小红书博主 #${dir#user:}" ;;
+                    esac
+                    echo "当前音源: xiaohongshu ($order) — $ctx_pretty"
+                    echo "  第 $((idx + 1))/$total 个: ${file#* } (id=${file%% *})"
+                    ;;
+                playlist)
+                    echo "当前音源: playlist ($order) — 播放列表: $dir"
+                    echo "  第 $((idx + 1))/$total 首: ${file#* } (${file%% *})"
                     ;;
                 *) echo "当前音源: $name" ;;
             esac
@@ -924,6 +1071,238 @@ if m_id: print(m_id.group(1)); sys.exit(0)
                 ;;
         esac
         ;;
+    qqmusic|qq)
+        sub="${2:-}"; shift 2 || true
+        case "$sub" in
+            status) exec "$QQM_HELPER" status ;;
+            login)  exec "$QQM_HELPER" login "${1:-qq}" ;;
+            login-status) exec "$QQM_HELPER" login-status ;;
+            login-cookie)
+                [ $# -ge 1 ] || { echo "用法: radioctl qqmusic login-cookie '<Cookie串>'" >&2; exit 1; }
+                exec "$QQM_HELPER" login-cookie "$*"
+                ;;
+            logout) exec "$QQM_HELPER" logout ;;
+            song)
+                [ $# -ge 1 ] || { echo "用法: radioctl qqmusic song <歌名/MID/ID/链接> [repeat|loop|seq|shuffle]" >&2; exit 1; }
+                raw="$1"; ord="${2:-repeat}"
+                res=$("$QQM_HELPER" resolve "$raw" song 2>/dev/null || true)
+                mid=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("id",""))' "$res" 2>/dev/null || true)
+                [ -n "$mid" ] || { echo "无法解析 QQ音乐单曲: $raw" >&2; exit 1; }
+                if ! "$QQM_HELPER" resolve-url "$mid" >/dev/null 2>&1; then
+                    echo "QQ音乐单曲 #$mid 暂不可播 (VIP/地区版权受限或已下架)，请搜索点播其它版本或扫码登录" >&2
+                    exit 1
+                fi
+                line=$("$QQM_HELPER" list song "$mid" 2>/dev/null || true)
+                echo "QQ音乐单曲 #$mid: ${line#* }, 切换中 ($ord)..."
+                send "switch-to-qqmusic song $mid $ord"
+                ;;
+            playlist|album|singer)
+                [ $# -ge 1 ] || { echo "用法: radioctl qqmusic $sub <ID/链接> [repeat|loop|seq|shuffle]" >&2; exit 1; }
+                raw="$1"; ord="${2:-loop}"
+                res=$("$QQM_HELPER" resolve "$raw" "$sub" 2>/dev/null || true)
+                cid=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("id",""))' "$res" 2>/dev/null || true)
+                [ -n "$cid" ] || { echo "无法解析 QQ音乐 $sub: $raw" >&2; exit 1; }
+                n=$("$QQM_HELPER" list "$sub" "$cid" 2>/dev/null | grep -c . || true)
+                [ "${n:-0}" -gt 0 ] || { echo "QQ音乐 $sub #$cid 无可播曲目 (为空或全部受 VIP/地区限制)" >&2; exit 1; }
+                echo "QQ音乐 $sub #$cid: $n 首可播 ($ord), 切换中..."
+                send "switch-to-qqmusic $sub $cid $ord"
+                ;;
+            toplist)
+                raw="${1:-4}"; ord="${2:-loop}"
+                case "$raw" in
+                    repeat|loop|seq|shuffle) ord="$raw"; raw="4" ;;
+                esac
+                res=$("$QQM_HELPER" resolve "$raw" toplist 2>/dev/null || true)
+                cid=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("id",""))' "$res" 2>/dev/null || true)
+                [ -n "$cid" ] || { echo "无法解析 QQ音乐榜单: $raw" >&2; exit 1; }
+                n=$("$QQM_HELPER" list toplist "$cid" 2>/dev/null | grep -c . || true)
+                [ "${n:-0}" -gt 0 ] || { echo "QQ音乐榜单 #$cid 无可播曲目" >&2; exit 1; }
+                echo "QQ音乐榜单 #$cid: $n 首可播 ($ord), 切换中..."
+                send "switch-to-qqmusic toplist $cid $ord"
+                ;;
+            search)
+                [ $# -ge 1 ] || { echo "用法: radioctl qqmusic search <关键词>" >&2; exit 1; }
+                "$QQM_HELPER" search "$@"
+                ;;
+            play)
+                [ "$#" -ge 1 ] || { echo "用法: radioctl qqmusic play <序号> [repeat|loop|seq|shuffle]" >&2; exit 1; }
+                idx="$1"; ord="${2:-repeat}"
+                case "$idx" in ''|*[!0-9]*) echo "序号需为数字: $idx" >&2; exit 1 ;; esac
+                [ -s "$QQM_SEARCH_CACHE" ] || { echo "无搜索缓存, 先 radioctl qqmusic search <关键词>" >&2; exit 1; }
+                total=$(grep -c . "$QQM_SEARCH_CACHE")
+                [ "$idx" -ge 1 ] && [ "$idx" -le "$total" ] || { echo "序号超范围 (1 ~ $total)" >&2; exit 1; }
+                if [ "$ord" = "repeat" ]; then
+                    line=$(sed -n "${idx}p" "$QQM_SEARCH_CACHE")
+                    mid="${line%% *}"
+                    if ! "$QQM_HELPER" resolve-url "$mid" >/dev/null 2>&1; then
+                        echo "第 $idx 首 (${line#* }) 暂不可播 (VIP/地区受限)，请选择无 🔒 曲目或使用列表循环跳过" >&2
+                        exit 1
+                    fi
+                fi
+                send "switch-to-qqmusic search $(( idx - 1 )) $ord"
+                ;;
+            *)
+                if [ -n "$sub" ]; then
+                    ord=""
+                    query="$sub"
+                    if [ $# -ge 1 ]; then
+                        last_arg="${!#}"
+                        case "$last_arg" in
+                            repeat|loop|seq|shuffle)
+                                ord="$last_arg"
+                                if [ $# -gt 1 ]; then
+                                    rest_args=("${@:1:$#-1}")
+                                    query="$sub ${rest_args[*]}"
+                                fi
+                                ;;
+                            *)
+                                query="$sub $*"
+                                ;;
+                        esac
+                    fi
+                    res=$("$QQM_HELPER" resolve "$query" 2>/dev/null || true)
+                    kind=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("type",""))' "$res" 2>/dev/null || true)
+                    cid=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("id",""))' "$res" 2>/dev/null || true)
+                    if [ -n "$kind" ] && [ -n "$cid" ]; then
+                        if [ "$kind" = "song" ]; then
+                            [ -z "$ord" ] && ord="repeat"
+                            if ! "$QQM_HELPER" resolve-url "$cid" >/dev/null 2>&1; then
+                                echo "QQ音乐单曲 #$cid 暂不可播 (VIP/地区版权受限)" >&2
+                                exit 1
+                            fi
+                            line=$("$QQM_HELPER" list song "$cid" 2>/dev/null || true)
+                            echo "智能识别为 QQ音乐单曲 #$cid: ${line#* } ($ord), 切换中..."
+                        else
+                            [ -z "$ord" ] && ord="loop"
+                            n=$("$QQM_HELPER" list "$kind" "$cid" 2>/dev/null | grep -c . || true)
+                            [ "${n:-0}" -gt 0 ] || { echo "QQ音乐 $kind #$cid 无可播曲目 (均受 VIP/地区限制)" >&2; exit 1; }
+                            echo "智能识别为 QQ音乐 $kind #$cid: $n 首可播 ($ord), 切换中..."
+                        fi
+                        send "switch-to-qqmusic $kind $cid $ord"
+                    else
+                        echo "用法: radioctl qqmusic [链接/ID/歌名]|song|playlist|album|singer|toplist|search|play|login|login-status|status" >&2
+                        exit 1
+                    fi
+                else
+                    echo "用法: radioctl qqmusic [链接/ID/歌名]|song|playlist|album|singer|toplist|search|play|login|login-status|status" >&2
+                    exit 1
+                fi
+                ;;
+        esac
+        ;;
+    xiaohongshu|xhs)
+        sub="${2:-}"; shift 2 || true
+        case "$sub" in
+            video)
+                [ $# -ge 1 ] || { echo "用法: radioctl xiaohongshu video <链接/短链/文案/ID> [repeat|loop|seq|shuffle]" >&2; exit 1; }
+                raw="$1"; ord="${2:-repeat}"
+                line=$("$XHS_HELPER" list video "$raw" 2>/tmp/xhs_err.$$ || true)
+                if [ -z "$line" ]; then
+                    cat /tmp/xhs_err.$$ >&2 2>/dev/null || echo "无法解析或获取小红书视频: $raw" >&2
+                    rm -f /tmp/xhs_err.$$
+                    exit 1
+                fi
+                rm -f /tmp/xhs_err.$$
+                nid="${line%% *}"
+                echo "小红书视频 #$nid: ${line#* }, 切换中 ($ord)..."
+                send "switch-to-xiaohongshu video $nid $ord"
+                ;;
+            user)
+                [ $# -ge 1 ] || { echo "用法: radioctl xiaohongshu user <主页链接/ID> [repeat|loop|seq|shuffle]" >&2; exit 1; }
+                raw="$1"; ord="${2:-loop}"
+                lines=$("$XHS_HELPER" list user "$raw" 2>/tmp/xhs_err.$$ || true)
+                if [ -z "$lines" ]; then
+                    cat /tmp/xhs_err.$$ >&2 2>/dev/null || echo "无法解析或获取小红书博主主页: $raw" >&2
+                    rm -f /tmp/xhs_err.$$
+                    exit 1
+                fi
+                rm -f /tmp/xhs_err.$$
+                n=$(grep -c . <<<"$lines")
+                res=$("$XHS_HELPER" resolve "$raw" user 2>/dev/null || true)
+                uid=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("id",""))' "$res" 2>/dev/null || echo "$raw")
+                echo "小红书博主 #$uid: $n 个视频 ($ord), 切换中..."
+                send "switch-to-xiaohongshu user $uid $ord"
+                ;;
+            cookie)
+                act="${1:-status}"; shift || true
+                case "$act" in
+                    set)
+                        [ $# -ge 1 ] || { echo "用法: radioctl xiaohongshu cookie set <cookie>" >&2; exit 1; }
+                        "$XHS_HELPER" cookie-set "$@"
+                        ;;
+                    clear|rm|logout)
+                        "$XHS_HELPER" cookie-clear
+                        ;;
+                    status|"")
+                        "$XHS_HELPER" cookie-status
+                        ;;
+                    *)
+                        "$XHS_HELPER" cookie-set "$act" "$@"
+                        ;;
+                esac
+                ;;
+            status)
+                "$XHS_HELPER" status
+                ;;
+            *)
+                if [ -n "$sub" ]; then
+                    ord=""
+                    query="$sub"
+                    if [ $# -ge 1 ]; then
+                        last_arg="${!#}"
+                        case "$last_arg" in
+                            repeat|loop|seq|shuffle)
+                                ord="$last_arg"
+                                if [ $# -gt 1 ]; then
+                                    rest_args=("${@:1:$#-1}")
+                                    query="$sub ${rest_args[*]}"
+                                fi
+                                ;;
+                            *)
+                                query="$sub $*"
+                                ;;
+                        esac
+                    fi
+                    res=$("$XHS_HELPER" resolve "$query" 2>/tmp/xhs_err.$$ || true)
+                    kind=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("type",""))' "$res" 2>/dev/null || true)
+                    cid=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d.get("id",""))' "$res" 2>/dev/null || true)
+                    if [ -n "$kind" ] && [ -n "$cid" ]; then
+                        rm -f /tmp/xhs_err.$$
+                        if [ "$kind" = "video" ]; then
+                            [ -z "$ord" ] && ord="repeat"
+                            line=$("$XHS_HELPER" list video "$cid" 2>/tmp/xhs_err.$$ || true)
+                            if [ -z "$line" ]; then
+                                cat /tmp/xhs_err.$$ >&2 2>/dev/null || echo "小红书视频 #$cid 暂不可播" >&2
+                                rm -f /tmp/xhs_err.$$
+                                exit 1
+                            fi
+                            rm -f /tmp/xhs_err.$$
+                            echo "智能识别为小红书视频 #$cid: ${line#* } ($ord), 切换中..."
+                        else
+                            [ -z "$ord" ] && ord="loop"
+                            lines=$("$XHS_HELPER" list user "$cid" 2>/tmp/xhs_err.$$ || true)
+                            if [ -z "$lines" ]; then
+                                cat /tmp/xhs_err.$$ >&2 2>/dev/null || echo "小红书博主 #$cid 暂无可播视频" >&2
+                                rm -f /tmp/xhs_err.$$
+                                exit 1
+                            fi
+                            rm -f /tmp/xhs_err.$$
+                            n=$(grep -c . <<<"$lines")
+                            echo "智能识别为小红书博主 #$cid: $n 个视频 ($ord), 切换中..."
+                        fi
+                        send "switch-to-xiaohongshu $kind $cid $ord"
+                    else
+                        cat /tmp/xhs_err.$$ >&2 2>/dev/null || echo "用法: radioctl xiaohongshu [链接/文案/ID]|video|user|cookie|status" >&2
+                        rm -f /tmp/xhs_err.$$
+                        exit 1
+                    fi
+                else
+                    echo "用法: radioctl xiaohongshu [链接/文案/ID]|video|user|cookie|status" >&2
+                    exit 1
+                fi
+                ;;
+        esac
+        ;;
     mode)
         [ $# -ge 2 ] || { echo "用法: radioctl mode repeat|loop|seq|shuffle (支持别名: 单曲|循环|顺序|随机)" >&2; exit 1; }
         if [ -r "$STATE_FILE" ]; then
@@ -953,7 +1332,9 @@ if m_id: print(m_id.group(1)); sys.exit(0)
             if [ "$_name" = "spotify" ]; then
                 if [ -x "$SPOTIFY_HELPER" ]; then
                     "$SPOTIFY_HELPER" forward "$sec"
-                    exit $?
+                    _fwd_rc=$?
+                    [ "$_fwd_rc" -eq 0 ] && audit_log_cli "forward $sec"
+                    exit "$_fwd_rc"
                 else
                     echo "错误: 未安装 spotify-helper" >&2
                     exit 1
@@ -999,7 +1380,9 @@ with fifo.open("w") as f:
     f.write(f"seek {hms}\n")
 print(f"已快进 {sec} 秒至 {hms}")
 ' "$sec"
-                exit 0
+                _fwd_rc=$?
+                [ "$_fwd_rc" -eq 0 ] && audit_log_cli "forward $sec"
+                exit "$_fwd_rc"
             fi
         fi
         send "forward $sec"
@@ -1106,6 +1489,9 @@ with fifo.open("w") as f:
     f.write(f"seek {hms}\n")
 print(f"播放倍速已调整为 {sp}x (从 {hms} 无缝续播)")
 ' "$raw_sp"
+            _sp_rc=$?
+            [ "$_sp_rc" -eq 0 ] && audit_log_cli "speed $raw_sp"
+            exit "$_sp_rc"
         else
             cur="$(cat /var/lib/radiod/play_speed 2>/dev/null || cat /run/radiod/play_speed 2>/dev/null || echo '1.0')"
             echo "当前播放倍速: ${cur}x (设置请运行: radioctl speed <倍率>，支持 0.5 ~ 3.0)"
@@ -1133,6 +1519,128 @@ print(f"播放倍速已调整为 {sp}x (从 {hms} 无缝续播)")
         echo "  1. scp <本地文件> ubuntu@<YOUR_VPS_IP>:/tmp/"
         echo "  2. sudo mv /tmp/<文件> $MEDIA_DIR/ && sudo chown radiod: $MEDIA_DIR/<文件>"
         echo "然后播放: radioctl file $MEDIA_DIR/<文件>   或整库随机: radioctl folder"
+        ;;
+    logs)
+        n="${2:-20}"
+        if ! [[ "$n" =~ ^[0-9]+$ ]] || [ "$n" -le 0 ]; then
+            echo "用法: radioctl logs [正整数条数，默认 20]" >&2
+            exit 1
+        fi
+        python3 -c '
+import json, os, sys
+from datetime import datetime
+live_path, limit = sys.argv[1], int(sys.argv[2])
+hist_path = os.environ.get("RADIOD_AUDIT_HISTORY_LOG", "").strip() or os.path.join(
+    os.path.dirname(os.path.abspath(live_path)), "audit.history.jsonl"
+)
+paths = [p for p in (hist_path, live_path) if p and os.path.isfile(p)]
+if not paths:
+    print("暂无操作审计日志:", live_path)
+    sys.exit(0)
+items = []
+by_id = {}
+for path in paths:
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            s = raw.strip()
+            if not s:
+                continue
+            try:
+                obj = json.loads(s)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            eid = str(obj.get("id") or "").strip()
+            if eid:
+                if eid in by_id:
+                    items[by_id[eid]] = obj
+                else:
+                    by_id[eid] = len(items)
+                    items.append(obj)
+            else:
+                items.append(obj)
+if not items:
+    print("审计日志为空")
+    sys.exit(0)
+items.sort(key=lambda e: float(e.get("ts") or 0))
+for e in reversed(items[-limit:]):
+    ts_str = datetime.fromtimestamp(float(e.get("ts") or 0)).strftime("%Y-%m-%d %H:%M:%S")
+    chan = e.get("channel") or "-"
+    actor = e.get("actor") or "-"
+    act = e.get("action") or "-"
+    tgt = e.get("target") or ""
+    st = e.get("status") or "ok"
+    bf = e.get("before") or {}
+    bf_txt = ""
+    if isinstance(bf, dict) and bf.get("source"):
+        b_src = bf.get("source")
+        tr = bf.get("track") or bf.get("dir") or ""
+        bf_txt = f" | before: {b_src}" + (f" ({tr[:40]})" if tr else "")
+    tgt_txt = f" {tgt}" if tgt else ""
+    print(f"{ts_str} [{chan}] {actor} -> {act}{tgt_txt} [{st}]{bf_txt}")
+' "$AUDIT_LOG" "$n"
+        ;;
+    playlist)
+        sub="${2:-list}"
+        case "$sub" in
+            list|ls)
+                "$PLAYLIST_HELPER" list-playlists
+                ;;
+            show|get)
+                "$PLAYLIST_HELPER" get "${3:-default}"
+                ;;
+            create)
+                [ $# -ge 3 ] || { echo "用法: radioctl playlist create <名称>" >&2; exit 2; }
+                "$PLAYLIST_HELPER" create "$3"
+                ;;
+            delete|rm)
+                [ $# -ge 3 ] || { echo "用法: radioctl playlist delete <名称>" >&2; exit 2; }
+                "$PLAYLIST_HELPER" delete "$3"
+                ;;
+            rename)
+                [ $# -ge 4 ] || { echo "用法: radioctl playlist rename <旧名> <新名>" >&2; exit 2; }
+                "$PLAYLIST_HELPER" rename "$3" "$4"
+                ;;
+            add)
+                [ $# -ge 6 ] || { echo "用法: radioctl playlist add <列表名> <source> <id> <标题> [艺术家] [时长]" >&2; exit 2; }
+                "$PLAYLIST_HELPER" add "$3" "$4" "$5" "$6" "${7:-}" "${8:-}"
+                ;;
+            remove)
+                [ $# -ge 4 ] || { echo "用法: radioctl playlist remove <列表名> <0基下标>" >&2; exit 2; }
+                "$PLAYLIST_HELPER" remove "$3" "$4"
+                ;;
+            move)
+                [ $# -ge 5 ] || { echo "用法: radioctl playlist move <列表名> <from_idx> <to_idx>" >&2; exit 2; }
+                "$PLAYLIST_HELPER" move "$3" "$4" "$5"
+                ;;
+            clear)
+                "$PLAYLIST_HELPER" clear "${3:-default}"
+                ;;
+            import)
+                [ $# -ge 5 ] || { echo "用法: radioctl playlist import <列表名> <source> <ctx> [cid]" >&2; exit 2; }
+                "$PLAYLIST_HELPER" import "$3" "$4" "$5" "${6:-}"
+                ;;
+            play)
+                name="${3:-default}"
+                arg4="${4:-loop}"
+                arg5="${5:-}"
+                if [ -n "$arg5" ]; then
+                    send "switch-to-playlist $name $arg4 $arg5"
+                    echo "已切到播放列表: $name (起始 #$arg5, 模式 $arg4)"
+                elif [[ "$arg4" =~ ^[0-9]+$ ]]; then
+                    send "switch-to-playlist $name $arg4 loop"
+                    echo "已切到播放列表: $name (起始 #$arg4, 模式 loop)"
+                else
+                    send "switch-to-playlist $name 0 $arg4"
+                    echo "已切到播放列表: $name (模式 $arg4)"
+                fi
+                ;;
+            *)
+                echo "用法: radioctl playlist <list|show|create|delete|rename|add|remove|move|clear|import|play> ..." >&2
+                exit 2
+                ;;
+        esac
         ;;
     song)       shift; exec "$0" netease song "$@" ;;
     podcast)    shift; exec "$0" netease podcast "$@" ;;

@@ -1,0 +1,462 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>JAM 3D 许愿树 · 猪猪侠 & 奶龙混搭空间装置</title>
+  <link rel="stylesheet" href="/mochitree.min.css?v=20261207c" />
+</head>
+<body>
+  <div id="canvasContainer"></div>
+  <div id="vignetteOverlay"></div>
+  <canvas id="overlayFxCanvas"></canvas>
+
+  <!-- Hidden Pre-Decoded Character & Turntable Sprite Vault -->
+  <div id="mochiSpriteVault" aria-hidden="true">
+    <img id="sp-back" data-turn-idx="0" alt="" src="/mochitree-assets/sp-0.webp?v=20261207c" />
+    <img id="sp-turn-1" data-turn-idx="1" alt="" src="/mochitree-assets/sp-1.webp?v=20261207c" />
+    <img id="sp-turn-2" data-turn-idx="2" alt="" src="/mochitree-assets/sp-2.webp?v=20261207c" />
+    <img id="sp-turn-3" data-turn-idx="3" alt="" src="/mochitree-assets/sp-3.webp?v=20261207c" />
+    <img id="sp-side" data-turn-idx="4" alt="" src="/mochitree-assets/sp-4.webp?v=20261207c" />
+    <img id="sp-turn-5" data-turn-idx="5" alt="" src="/mochitree-assets/sp-5.webp?v=20261207c" />
+    <img id="sp-turn-6" data-turn-idx="6" alt="" src="/mochitree-assets/sp-6.webp?v=20261207c" />
+    <img id="sp-turn-7" data-turn-idx="7" alt="" src="/mochitree-assets/sp-7.webp?v=20261207c" />
+    <img id="sp-front-base" data-turn-idx="8" alt="" src="/mochitree-assets/sp-8.webp?v=20261207c" />
+    <img id="sp-hood" alt="" src="/mochitree-assets/sp-hood.webp?v=20261207c" />
+    <img id="sp-ggbond" alt="猪猪侠" src="/ggbond.webp?v=20261207c" />
+    <img id="sp-nailoong" alt="奶龙" src="/nailoong.webp?v=20261207c" />
+    <img id="sp-cat" alt="快乐小猫" src="/cat.webp?v=20261207c" />
+  </div>
+
+  <!-- Ambient Pulse Aura, Banner & Micro-HUD Tooltip -->
+  <div id="spatialToast" aria-hidden="true"></div>
+  <div id="statusBannerPill" aria-live="polite"></div>
+  <div id="appleHudTooltip" role="tooltip" aria-hidden="true"></div>
+
+  <!-- Left-Edge Haute-Couture Color Symphony Selector -->
+  <aside id="couturePaletteDock" aria-label="Haute Color Palettes">
+    <button type="button" class="couture-orb-btn active" data-palette="0" data-tip="皇家祖母绿 · Imperial Emerald" aria-label="Imperial Emerald &amp; Champagne" style="background: radial-gradient(circle at 32% 28%, #fff4d2 0%, #ffdf7d 34%, #149968 72%, #e63b60 100%);"></button>
+    <button type="button" class="couture-orb-btn" data-palette="1" data-tip="棱镜极光 · Vision Prismatic" aria-label="VisionOS Prismatic Aurora" style="background: radial-gradient(circle at 32% 28%, #ffffff 0%, #6ee2ff 32%, #a366ff 68%, #ff63a5 100%);"></button>
+    <button type="button" class="couture-orb-btn" data-palette="2" data-tip="绯红鎏金 · Cartier Rouge" aria-label="Cartier Rouge &amp; Gold" style="background: radial-gradient(circle at 32% 28%, #fff3df 0%, #fbd271 35%, #e63958 72%, #611126 100%);"></button>
+    <button type="button" class="couture-orb-btn" data-palette="3" data-tip="冰晶粉钻 · Sakura Rosé" aria-label="Sakura Rose &amp; Diamond" style="background: radial-gradient(circle at 32% 28%, #ffffff 0%, #ffa8cb 38%, #b598ff 74%, #c7527e 100%);"></button>
+    <button type="button" class="couture-orb-btn" data-palette="4" data-tip="冰川青金 · Nordic Celadon" aria-label="Nordic Glacier &amp; Celadon" style="background: radial-gradient(circle at 32% 28%, #f2fbff 0%, #52e5c7 38%, #168aad 74%, #0c3b66 100%);"></button>
+    <button type="button" class="couture-orb-btn" data-palette="5" data-tip="京都金箔 · Kyoto Kinpaku" aria-label="Kyoto Sunset &amp; Kinpaku" style="background: radial-gradient(circle at 32% 28%, #fff5e0 0%, #ffe57f 35%, #e65c35 72%, #4eb86b 100%);"></button>
+    <span class="couture-dock-sep" aria-hidden="true"></span>
+    <button type="button" id="autoSymphonyBtn" data-tip="流光交响 · Auto Color Symphony" aria-label="Auto Color Symphony">
+      <svg viewBox="0 0 24 24"><path d="M12 3l1.9 5.2L19 10l-5.1 1.8L12 17l-1.9-5.2L5 10l5.1-1.8L12 3z"></path></svg>
+    </button>
+  </aside>
+
+  <!-- Top-Left Dynamic Island + Character Lineup Switcher -->
+  <header id="installationIsland" aria-label="Stage Controls">
+    <button type="button" id="islandOrbBtn" aria-label="Toggle Bar">
+      <svg viewBox="0 0 24 24" width="18" height="18" fill="none">
+        <path d="M12 3.2c-2.6 0-4.2 1.8-4.9 4.5-.7 2.6-2.6 4.1-2.6 7.1 0 3.4 2.8 5.8 7.5 5.8s7.5-2.4 7.5-5.8c0-3-1.9-4.5-2.6-7.1-.7-2.7-2.3-4.5-4.9-4.5z" fill="#1d1d1f" fill-opacity="0.14"></path>
+        <circle cx="9.6" cy="8.4" r="1.7" fill="#65c47b"></circle>
+        <circle cx="14.4" cy="8.4" r="1.7" fill="#65c47b"></circle>
+        <circle cx="9.6" cy="8.4" r="0.85" fill="#0c0f10"></circle>
+        <circle cx="14.4" cy="8.4" r="0.85" fill="#0c0f10"></circle>
+        <path d="M10.2 11.2c1.1.45 2.5.45 3.6 0" stroke="#1d1d1f" stroke-width="1.35" stroke-linecap="round"></path>
+      </svg>
+    </button>
+
+    <div class="island-collapsible-body" id="islandCollapsibleBody">
+      <span class="nailong-count-pill" id="nailongCountBadge">
+        <span id="nailongCountNum">64</span>
+      </span>
+
+      <!-- 树上角色阵营一键切换 -->
+      <div class="lineup-seg-track" role="tablist" aria-label="Character Lineup">
+        <button type="button" class="lineup-mode-btn active" data-lineup="allstar" data-tip="三宠大乱斗 · 猪猪侠+奶龙+小猫+黄仔" aria-label="All-Star Mix">
+          <span>🎭</span><span class="lm-lbl">混搭</span>
+        </button>
+        <button type="button" class="lineup-mode-btn" data-lineup="ggbond" data-tip="满树猪猪侠 · 五灵超人降临" aria-label="All GGBond">
+          <img src="/ggbond.webp?v=20261207c" decoding="async" alt="" /><span class="lm-lbl">猪猪侠</span>
+        </button>
+        <button type="button" class="lineup-mode-btn" data-lineup="nailoong" data-tip="满树飞车奶龙 · Q弹龙息" aria-label="All Nailoong">
+          <img src="/nailoong.webp?v=20261207c" decoding="async" alt="" /><span class="lm-lbl">奶龙</span>
+        </button>
+        <button type="button" class="lineup-mode-btn" data-lineup="cat" data-tip="满树快乐小猫 · Happy猫军团" aria-label="All Happy Cat">
+          <img src="/cat.webp?v=20261207c" decoding="async" alt="" /><span class="lm-lbl">小猫</span>
+        </button>
+        <button type="button" class="lineup-mode-btn" data-lineup="mochi" data-tip="原版 360° 魔性黄仔" aria-label="Original Mochi">
+          <span>🟡</span><span class="lm-lbl">原版</span>
+        </button>
+      </div>
+
+      <div class="pose-seg-track" role="tablist" aria-label="Arrangement">
+        <button type="button" class="nailong-pose-btn active" data-pose="hang" aria-label="Organic Hang">
+          <svg viewBox="0 0 24 24"><path d="M12 3v5"></path><circle cx="12" cy="14" r="5"></circle></svg>
+        </button>
+        <button type="button" class="nailong-pose-btn" data-pose="neat" aria-label="Symmetric Grid">
+          <svg viewBox="0 0 24 24"><circle cx="7" cy="7" r="2"></circle><circle cx="17" cy="7" r="2"></circle><circle cx="7" cy="17" r="2"></circle><circle cx="17" cy="17" r="2"></circle></svg>
+        </button>
+        <button type="button" class="nailong-pose-btn" data-pose="stack" aria-label="Tower Stack">
+          <svg viewBox="0 0 24 24"><ellipse cx="12" cy="7" rx="5" ry="2.2"></ellipse><ellipse cx="12" cy="12" rx="6" ry="2.4"></ellipse><ellipse cx="12" cy="17" rx="7" ry="2.6"></ellipse></svg>
+        </button>
+      </div>
+
+      <button type="button" id="nailongWaveBtn" class="island-chip-btn" aria-label="Harmonic Wave">
+        <svg viewBox="0 0 24 24"><path d="M2 12c2.5-4.5 5-4.5 7.5 0s5 4.5 7.5 0 3.5-3.5 5-1"></path></svg>
+      </button>
+
+      <button type="button" id="partyGatherBtn" class="island-chip-btn" aria-label="Circle Gathering">
+        <svg viewBox="0 0 24 24"><path d="M12 3.5c2.6 3 3.9 5.4 3.9 7.7a3.9 3.9 0 1 1-7.8 0c0-2.3 1.3-4.7 3.9-7.7z"></path><path d="M5 20h14"></path></svg>
+      </button>
+    </div>
+
+    <button type="button" id="islandFoldBtn" aria-label="Collapse">
+      <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"></polyline></svg>
+    </button>
+  </header>
+
+  <!-- Top-Right Glass Cluster + JAM Host Bridge -->
+  <div id="topRightIcons">
+    <button id="jamRadioPill" class="jam-pill-btn" type="button" data-tip="点击控制电台播放/暂停（不会干扰其他听众）" style="display:none">
+      <span class="jam-live-dot" aria-hidden="true"></span>
+      <span class="jam-track-txt" id="jamTrackTxt">JAM 声宴</span>
+    </button>
+
+    <button id="topAddCardBtn" class="glass-glyph-btn" type="button" aria-label="Compose Note">
+      <svg viewBox="0 0 24 24">
+        <rect x="2" y="4" width="20" height="16" rx="2.5"></rect>
+        <path d="M22 6.5l-10 7-10-7"></path>
+      </svg>
+      <span class="badge-dot" id="cardCountBadge">4</span>
+    </button>
+
+    <button id="topReadCardsBtn" class="glass-glyph-btn" type="button" aria-label="Read Notes">
+      <svg viewBox="0 0 24 24">
+        <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+        <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+      </svg>
+    </button>
+
+    <button id="atelierToggle" class="glass-glyph-btn" type="button" aria-label="Rheology &amp; Atmosphere">
+      <svg viewBox="0 0 24 24">
+        <line x1="4" y1="21" x2="4" y2="14"></line><line x1="4" y1="10" x2="4" y2="3"></line>
+        <line x1="12" y1="21" x2="12" y2="12"></line><line x1="12" y1="8" x2="12" y2="3"></line>
+        <line x1="20" y1="21" x2="20" y2="16"></line><line x1="20" y1="12" x2="20" y2="3"></line>
+        <line x1="1" y1="14" x2="7" y2="14"></line><line x1="9" y1="8" x2="15" y2="8"></line><line x1="17" y1="16" x2="23" y2="16"></line>
+      </svg>
+    </button>
+
+    <button id="breathToggle" class="glass-glyph-btn" type="button" aria-label="Breeze">
+      <svg viewBox="0 0 24 24">
+        <path d="M9.59 4.59A2 2 0 1 1 11 8H2"></path>
+        <path d="M12.59 19.41A2 2 0 1 0 14 16H2"></path>
+        <path d="M17.73 7.73A2.5 2.5 0 1 1 19.5 12H4"></path>
+      </svg>
+    </button>
+
+    <button id="gestureToggle" class="glass-glyph-btn" type="button" aria-label="Hand Tracking">
+      <svg viewBox="0 0 24 24">
+        <path d="M18 11V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2"></path>
+        <path d="M14 10V4a2 2 0 0 0-2-2 2 2 0 0 0-2 2v6"></path>
+        <path d="M10 10.5V6a2 2 0 0 0-2-2 2 2 0 0 0-2 2v8"></path>
+        <path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"></path>
+      </svg>
+    </button>
+
+    <button id="photoUploadBtn" class="glass-glyph-btn" type="button" aria-label="Upload Artwork">
+      <svg viewBox="0 0 24 24">
+        <rect x="3" y="3" width="18" height="18" rx="3"></rect>
+        <circle cx="8.5" cy="8.5" r="1.5"></circle>
+        <polyline points="21 15 16 10 5 21"></polyline>
+      </svg>
+    </button>
+    <input id="photoFileInput" type="file" accept="image/*" multiple />
+
+    <button id="postcardBtn" class="glass-glyph-btn" type="button" aria-label="Capture Frame">
+      <svg viewBox="0 0 24 24">
+        <rect x="3" y="5" width="18" height="14" rx="3"></rect>
+        <circle cx="12" cy="12" r="3.2"></circle>
+      </svg>
+    </button>
+
+    <button id="soundToggle" class="glass-glyph-btn muted" type="button" aria-label="Audio">
+      <svg viewBox="0 0 24 24">
+        <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+        <path class="wave-arc" d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+        <path class="wave-arc" d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+        <line class="mute-slash" x1="16" y1="9" x2="22" y2="15"></line>
+        <line class="mute-slash" x1="22" y1="9" x2="16" y2="15"></line>
+      </svg>
+    </button>
+
+    <button id="jamExitTreeBtn" class="jam-close-btn" type="button" data-tip="返回 JAM 皇冠电台 (Esc)" style="display:none">
+      <span>✕</span><span>回电台</span>
+    </button>
+  </div>
+
+  <!-- Right-Side Pull-Lever Dispenser + Nozzle Ammo Selector -->
+  <aside id="dispenserDock" aria-label="Soft-Serve Dispenser">
+    <button id="nozzleAmmoBtn" class="nozzle-ammo-btn" type="button" data-tip="切换喷嘴挤出角色：随机 / 猪猪侠 / 奶龙 / 小猫 / 原版">
+      <span class="ammo-ico" id="nozzleAmmoIco">🔀</span>
+      <span class="ammo-tag" id="nozzleAmmoTag">轮流</span>
+    </button>
+
+    <div class="dispenser-housing">
+      <div id="leverTrack">
+        <div id="leverFill"></div>
+        <div id="leverKnob" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Extrude Lever">
+          <span class="knob-grip-line"></span>
+          <span class="knob-grip-line"></span>
+        </div>
+      </div>
+    </div>
+
+    <button id="btnInstantDispense" class="dispenser-action-btn" type="button" aria-label="Dispense One">
+      <svg viewBox="0 0 24 24">
+        <path d="M12 5v14"></path>
+        <path d="M18 13l-6 6-6-6"></path>
+      </svg>
+    </button>
+
+    <button id="superBurstBtn" class="dispenser-action-btn" type="button" aria-label="Dispense Cascade">
+      <svg viewBox="0 0 24 24">
+        <path d="M12 3l1.6 4.4L18 9l-4.4 1.6L12 15l-1.6-4.4L6 9l4.4-1.6L12 3z"></path>
+        <path d="M18.5 15l.9 2.1 2.1.9-2.1.9-.9 2.1-.9-2.1-2.1-.9 2.1-.9.9-2.1z"></path>
+      </svg>
+    </button>
+  </aside>
+
+  <!-- Wordless Atelier Popover -->
+  <aside id="atelierDrawer" aria-label="Studio Controls">
+    <div class="rheology-wave-box">
+      <svg viewBox="0 0 240 44" width="100%" height="40" fill="none">
+        <path id="rheologyWaveFill" d="" fill="rgba(248, 206, 70, 0.14)"></path>
+        <path id="rheologyWavePath" d="" stroke="#f8ce46" stroke-width="2.2" stroke-linecap="round"></path>
+      </svg>
+    </div>
+
+    <div class="slider-icon-row">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"></circle><path d="M8 12c1.5-3 6.5-3 8 0"></path></svg>
+      <input id="bouncinessSlider" type="range" min="15" max="100" value="82" class="apple-slider" aria-label="Elasticity" />
+    </div>
+
+    <div class="slider-icon-row">
+      <svg viewBox="0 0 24 24"><path d="M2 12c2.5-5 5-5 7.5 0s5 5 7.5 0 3.5-4 5-1"></path></svg>
+      <input id="wiggleSlider" type="range" min="10" max="100" value="72" class="apple-slider" aria-label="Tempo" />
+    </div>
+
+    <div class="slider-icon-row">
+      <svg viewBox="0 0 24 24"><polygon points="12 2 14.6 9.4 22 12 14.6 14.6 12 22 9.4 14.6 2 12 9.4 9.4 12 2"></polygon></svg>
+      <input id="shimmerSlider" type="range" min="20" max="100" value="86" class="apple-slider" aria-label="Prismatic Brilliance" />
+    </div>
+
+    <div class="aurora-swatch-row">
+      <button type="button" class="aurora-swatch-btn active" data-aurora="0" data-tip="皇家祖母绿" aria-label="Imperial Emerald" style="background: linear-gradient(135deg, #0b5d42, #ffdf7d, #e63b60);"></button>
+      <button type="button" class="aurora-swatch-btn" data-aurora="1" data-tip="棱镜极光" aria-label="Vision Prismatic" style="background: linear-gradient(135deg, #1ec8b6, #a366ff, #ff63a5);"></button>
+      <button type="button" class="aurora-swatch-btn" data-aurora="2" data-tip="绯红鎏金" aria-label="Cartier Rouge" style="background: linear-gradient(135deg, #8c1836, #e63958, #fbd271);"></button>
+      <button type="button" class="aurora-swatch-btn" data-aurora="3" data-tip="冰晶粉钻" aria-label="Sakura Rose" style="background: linear-gradient(135deg, #c7527e, #ffa8cb, #b598ff);"></button>
+      <button type="button" class="aurora-swatch-btn" data-aurora="4" data-tip="冰川青金" aria-label="Nordic Celadon" style="background: linear-gradient(135deg, #0c3b66, #52e5c7, #ffe699);"></button>
+      <button type="button" class="aurora-swatch-btn" data-aurora="5" data-tip="京都金箔" aria-label="Kyoto Kinpaku" style="background: linear-gradient(135deg, #e65c35, #ffe57f, #4eb86b);"></button>
+    </div>
+
+    <div class="weather-pill-grid">
+      <button type="button" class="weather-btn active" data-weather="0" aria-label="Snow">
+        <svg viewBox="0 0 24 24"><line x1="12" y1="3" x2="12" y2="21"></line><line x1="5.6" y1="5.6" x2="18.4" y2="18.4"></line><line x1="18.4" y1="5.6" x2="5.6" y2="18.4"></line></svg>
+      </button>
+      <button type="button" class="weather-btn" data-weather="1" aria-label="Amber Motes">
+        <svg viewBox="0 0 24 24"><path d="M12 3.5c-3.5 4-5.2 7.2-5.2 10a5.2 5.2 0 0 0 10.4 0c0-2.8-1.7-6-5.2-10z"></path></svg>
+      </button>
+      <button type="button" class="weather-btn" data-weather="2" aria-label="Fireflies">
+        <svg viewBox="0 0 24 24"><polygon points="12 3 14.2 9.8 21 12 14.2 14.2 12 21 9.8 14.2 3 12 9.8 9.8 12 3"></polygon></svg>
+      </button>
+      <button type="button" class="weather-btn" data-weather="3" aria-label="Flurry">
+        <svg viewBox="0 0 24 24"><path d="M4 8h12a2.5 2.5 0 1 0-2.5-2.5"></path><path d="M3 12h15a2.5 2.5 0 1 1-2.5 2.5"></path><path d="M5 16h9"></path></svg>
+      </button>
+    </div>
+
+    <div class="drawer-toggle-row">
+      <button type="button" id="snowGlobeBtn" class="drawer-pill-toggle" aria-label="Crystal Dome">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="11" r="7.5"></circle><path d="M6.5 19.5h11"></path></svg>
+      </button>
+      <button type="button" id="autoConcertBtn" class="drawer-pill-toggle" aria-label="Music Box">
+        <svg viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle></svg>
+      </button>
+    </div>
+  </aside>
+
+  <video id="webcamVideo" playsinline muted preload="metadata"></video>
+  <div id="handHud" aria-hidden="true">
+    <canvas id="handHudCanvas" width="264" height="192"></canvas>
+  </div>
+
+  <!-- Slide-to-Gather Capsule -->
+  <div id="hearthPartyHud">
+    <div id="slideToGatherTrack" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Slide to Gather">
+      <div id="slideToGatherFill"></div>
+      <div id="slideToGatherThumb">
+        <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"></polyline></svg>
+      </div>
+      <div class="slide-chevron-trail" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"></polyline></svg>
+        <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"></polyline></svg>
+        <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"></polyline></svg>
+      </div>
+      <svg class="slide-dest-glyph" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 3.5c2.6 3 3.9 5.4 3.9 7.7a3.9 3.9 0 1 1-7.8 0c0-2.3 1.3-4.7 3.9-7.7z"></path>
+      </svg>
+    </div>
+
+    <div id="hearthActiveBar">
+      <span id="hearthSeatCountText">12/12</span>
+      <button type="button" id="cheersToastBtn" class="hearth-pill-btn" aria-label="Toast">
+        <svg viewBox="0 0 24 24"><path d="M8 21h8"></path><path d="M12 15v6"></path><path d="M6 3h12l-1.5 7.5a4.5 4.5 0 0 1-9 0L6 3z"></path></svg>
+      </button>
+      <button type="button" id="sitPovBtn" class="hearth-pill-btn" aria-label="First-Person View">
+        <svg viewBox="0 0 24 24"><path d="M2 12s3.8-6.5 10-6.5S22 12 22 12s-3.8 6.5-10 6.5S2 12 2 12z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+      </button>
+      <button type="button" id="returnTreeBtn" class="hearth-pill-btn" aria-label="Return to Tree">
+        <svg viewBox="0 0 24 24"><polygon points="12 3 5 14 9 14 6 20 18 20 15 14 19 14 12 3"></polygon></svg>
+      </button>
+    </div>
+  </div>
+
+  <!-- Bottom Floating Spatial Dock -->
+  <nav id="spatialControlDock" aria-label="Spatial Modes &amp; Character Controls">
+    <div class="dock-group" role="tablist" aria-label="Modes">
+      <button type="button" class="spatial-mode-btn active" data-mode="tree" aria-label="Tree">
+        <svg viewBox="0 0 24 24"><polygon points="12 2.5 5.5 12.5 9.2 12.5 6 19.5 18 19.5 14.8 12.5 18.5 12.5 12 2.5"></polygon><line x1="12" y1="19.5" x2="12" y2="22"></line></svg>
+      </button>
+      <button type="button" class="spatial-mode-btn" data-mode="heart" aria-label="Heart">
+        <svg viewBox="0 0 24 24"><path d="M12 20.5s-7-4.4-8.8-9.2A5.1 5.1 0 0 1 12 6a5.1 5.1 0 0 1 8.8 5.3c-1.8 4.8-8.8 9.2-8.8 9.2z"></path></svg>
+      </button>
+      <button type="button" class="spatial-mode-btn" data-mode="scatter" aria-label="Mirror Lake">
+        <svg viewBox="0 0 24 24"><ellipse cx="12" cy="14" rx="8.5" ry="3.8"></ellipse><ellipse cx="12" cy="14" rx="4" ry="1.6"></ellipse><circle cx="12" cy="7.5" r="1.5"></circle></svg>
+      </button>
+      <button type="button" class="spatial-mode-btn" data-mode="nebula" aria-label="Constellation">
+        <svg viewBox="0 0 24 24"><path d="M12 3l2.1 6.4L20.5 11.5l-6.4 2.1L12 20l-2.1-6.4L3.5 11.5l6.4-2.1L12 3z"></path></svg>
+      </button>
+      <button type="button" class="spatial-mode-btn" data-mode="vortex" aria-label="Orbit">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.6"></circle><ellipse cx="12" cy="12" rx="9.5" ry="3.8" transform="rotate(-24 12 12)"></ellipse></svg>
+      </button>
+    </div>
+
+    <span class="dock-divider"></span>
+
+    <div class="dock-group" role="group" aria-label="Mood">
+      <button type="button" class="mood-btn active" data-mood="smirk" aria-label="Signature Gaze">
+        <svg viewBox="0 0 24 24">
+          <circle cx="9" cy="10" r="1.25" fill="currentColor" stroke="none"></circle>
+          <circle cx="15" cy="10" r="1.25" fill="currentColor" stroke="none"></circle>
+          <path d="M8.5 15c2.2 1 4.8.8 7-.4"></path>
+        </svg>
+      </button>
+      <button type="button" class="mood-btn" data-mood="happy" aria-label="Joyful Gaze">
+        <svg viewBox="0 0 24 24">
+          <circle cx="9" cy="9.5" r="1.25" fill="currentColor" stroke="none"></circle>
+          <circle cx="15" cy="9.5" r="1.25" fill="currentColor" stroke="none"></circle>
+          <path d="M8.5 13.8c1.2 2.4 5.8 2.4 7 0z"></path>
+        </svg>
+      </button>
+      <button type="button" class="mood-btn" data-mood="zen" aria-label="Serene Gaze">
+        <svg viewBox="0 0 24 24">
+          <path d="M7.5 10.5c1 .8 2.2.8 3.2 0"></path>
+          <path d="M13.3 10.5c1 .8 2.2.8 3.2 0"></path>
+          <path d="M9.5 15c1.6.7 3.4.7 5 0"></path>
+        </svg>
+      </button>
+    </div>
+
+    <span class="dock-divider"></span>
+
+    <div class="dock-group" role="group" aria-label="Glaze">
+      <button type="button" class="glaze-pebble selected" data-glaze="classic" aria-label="Original Mochi" style="background: linear-gradient(135deg, #fff07c, #ec9e38);"></button>
+      <button type="button" class="glaze-pebble" data-glaze="matcha" aria-label="Celadon Glaze" style="background: linear-gradient(135deg, #8ee098, #4d8f59);"></button>
+      <button type="button" class="glaze-pebble" data-glaze="cocoa" aria-label="Amber Glaze" style="background: linear-gradient(135deg, #d99b66, #7a4928);"></button>
+      <button type="button" class="glaze-pebble" data-glaze="berry" aria-label="Velvet Glaze" style="background: linear-gradient(135deg, #f5a6b8, #b04b63);"></button>
+    </div>
+
+    <span class="dock-divider cam-lens-group"></span>
+
+    <div class="dock-group cam-lens-group" role="group" aria-label="Framing">
+      <button type="button" class="cam-lens-btn active" data-lens="0" aria-label="Standard"></button>
+      <button type="button" class="cam-lens-btn" data-lens="1" aria-label="Low Angle"></button>
+      <button type="button" class="cam-lens-btn" data-lens="2" aria-label="Macro"></button>
+    </div>
+  </nav>
+
+  <!-- Stationery Composer Modal -->
+  <div id="cardStudioModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Note Studio">
+    <form id="cardStudioForm" class="couture-stationery" data-paper="custard">
+      <div class="wax-seal-medallion" id="composerSealPreview">✦</div>
+      <div class="paper-swatch-row">
+        <div class="paper-dots">
+          <button type="button" class="paper-dot active" data-paper-pick="custard" aria-label="Custard" style="background: #faecb8;"></button>
+          <button type="button" class="paper-dot" data-paper-pick="blush" aria-label="Blush" style="background: #f7d6e2;"></button>
+          <button type="button" class="paper-dot" data-paper-pick="mint" aria-label="Mint" style="background: #d4f0df;"></button>
+          <button type="button" class="paper-dot" data-paper-pick="velvet" aria-label="Night" style="background: #221e33;"></button>
+        </div>
+        <button type="button" id="cardInspireBtn" class="icon-circle-btn" aria-label="Inspire">
+          <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"></rect><circle cx="9" cy="9" r="1.2" fill="currentColor"></circle><circle cx="15" cy="15" r="1.2" fill="currentColor"></circle><circle cx="12" cy="12" r="1.2" fill="currentColor"></circle></svg>
+        </button>
+      </div>
+
+      <input id="cardToInput" class="card-input-line" type="text" maxlength="28" placeholder="♡ 收件人" aria-label="Recipient" />
+      <textarea id="cardBodyInput" class="card-textarea" maxlength="160" placeholder="✦ 写下冬日心愿（挂上许愿树）" aria-label="Message"></textarea>
+      <input id="cardFromInput" class="card-input-line" style="text-align: right;" type="text" maxlength="24" placeholder="— 署名" aria-label="Sender" />
+
+      <div class="card-footer-actions">
+        <button type="button" id="cardStudioCloseBtn" class="icon-circle-btn" aria-label="Close">
+          <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"></path></svg>
+        </button>
+        <button type="submit" class="icon-circle-btn primary" aria-label="Hang Note">
+          <svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"></polyline></svg>
+        </button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Stationery Reader Modal -->
+  <div id="cardViewerModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Note Viewer">
+    <div id="cardViewerSheet" class="couture-stationery" data-paper="custard">
+      <div class="wax-seal-medallion" id="viewerSealEmblem">✦</div>
+      <div id="viewerToText" style="font-weight: 600; font-size: 14.5px; margin-bottom: 8px;"></div>
+      <div id="viewerBodyText" style="font-size: 15px; line-height: 1.72; min-height: 72px; white-space: pre-wrap;"></div>
+      <div id="viewerFromText" style="text-align: right; font-style: italic; margin-top: 10px; font-size: 13.5px;"></div>
+
+      <div class="card-footer-actions" style="border-top: 1px solid var(--card-foil); padding-top: 12px;">
+        <div style="display: flex; align-items: center; gap: 6px;">
+          <button type="button" id="viewerPrevBtn" class="icon-circle-btn" aria-label="Previous">
+            <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"></polyline></svg>
+          </button>
+          <span id="viewerIndexText" style="font-size: 11px; font-variant-numeric: tabular-nums;">1/4</span>
+          <button type="button" id="viewerNextBtn" class="icon-circle-btn" aria-label="Next">
+            <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"></polyline></svg>
+          </button>
+        </div>
+        <div style="display: flex; align-items: center; gap: 6px;">
+          <button type="button" id="viewerShareBtn" class="icon-circle-btn" aria-label="Share Link">
+            <svg viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path></svg>
+          </button>
+          <button type="button" id="viewerCloseBtn" class="icon-circle-btn primary" aria-label="Close">
+            <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"></path></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Collector Artwork Postcard Modal -->
+  <div id="postcardModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Artwork Frame">
+    <div class="postcard-dialog">
+      <img id="postcardPreviewImg" alt="" src="" />
+      <div style="display: flex; gap: 12px; justify-content: center;">
+        <button type="button" id="postcardDownloadBtn" class="icon-circle-btn primary" aria-label="Download PNG">
+          <svg viewBox="0 0 24 24"><path d="M12 4v11"></path><path d="M7.5 11.5L12 16l4.5-4.5"></path><path d="M5 19.5h14"></path></svg>
+        </button>
+        <button type="button" id="postcardCloseBtn" class="icon-circle-btn" style="color: #1d1d1f; border-color: rgba(29,29,31,0.18);" aria-label="Close">
+          <svg viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"></path></svg>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/vendor/three.min.js?v=20261207a" defer></script>
+  <script src="/vendor/confetti.browser.min.js?v=20261207a" defer></script>
+  <script src="/mochitree.min.js?v=20261207c" defer></script>
+</body>
+</html>

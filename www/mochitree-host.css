@@ -1,0 +1,458 @@
+@property --mt-spin {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+
+@keyframes mtSpinVar {
+  from { --mt-spin: 0deg; }
+  to { --mt-spin: 360deg; }
+}
+
+@keyframes mtBeat {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.015); }
+}
+
+@keyframes mtBob {
+  0%, 100% { transform: translateY(0px) rotate(-1.5deg); }
+  50% { transform: translateY(-4px) rotate(1.5deg); }
+}
+
+@keyframes mtPulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.07); }
+}
+
+/* ================= 顶栏翡翠鎏金按钮 ================= */
+.mochi-hud-btn {
+  position: relative;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 900;
+  letter-spacing: .08em;
+  padding: 7px 15px;
+  border-radius: 999px;
+  border: 2px solid #d4fff0;
+  color: #06261b;
+  background: linear-gradient(125deg, #d8ffe8 0%, #52e5a8 38%, #ffd700 76%, #ffe89e 100%);
+  background-size: 220% 220%;
+  animation: holoShift 2.6s ease infinite;
+  box-shadow:
+    0 0 20px rgba(82, 229, 168, .85),
+    0 0 36px rgba(255, 215, 0, .55),
+    inset 0 1px 2px rgba(255, 255, 255, .95);
+  text-shadow: 0 1px 0 rgba(255, 255, 255, .55);
+  white-space: nowrap;
+  transition: transform .12s, box-shadow .18s;
+}
+.mochi-hud-btn:hover {
+  transform: scale(1.09);
+  box-shadow: 0 0 30px #52e5a8, 0 0 54px rgba(255, 215, 0, .75);
+}
+.mochi-hud-btn:active { transform: scale(.95); }
+.mochi-hud-btn::after {
+  content: "3D";
+  position: absolute;
+  top: -7px;
+  right: -6px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 8px;
+  font-weight: 900;
+  letter-spacing: .06em;
+  color: #fff;
+  background: linear-gradient(90deg, #ff1e8a, #00c4ff);
+  border: 1.5px solid #fff;
+  box-shadow: 0 0 10px #00c4ff;
+}
+
+/* ================= C 位「3D 猪猪侠 & 奶龙许愿树」炫彩入口看板 ================= */
+.mochi-hero-stage {
+  position: relative;
+  width: 100%;
+  max-width: 920px;
+  margin: 8px auto 4px;
+  z-index: 6;
+  transform: translateZ(3px);
+}
+body.lite .mochi-hero-stage {
+  transform: none;
+}
+
+.mochi-hero-halo {
+  position: absolute;
+  inset: -12px;
+  border-radius: 34px;
+  background: conic-gradient(
+    from var(--mt-spin),
+    #d4ffe8, #52e5a8, #ffd700, #ff1e8a, #00f5ff, #52e5a8, #d4ffe8
+  );
+  filter: blur(22px);
+  opacity: .76;
+  pointer-events: none;
+  animation: mtSpinVar 3.4s linear infinite, mtBeat 1.9s ease-in-out infinite;
+}
+
+.mochi-corner-sticker {
+  position: absolute;
+  top: -12px;
+  z-index: 6;
+  pointer-events: none;
+  padding: 4px 13px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 900;
+  letter-spacing: .08em;
+  border: 2px solid #fffef0;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .72), 0 0 22px rgba(82, 229, 168, .85);
+}
+.mochi-corner-sticker.left {
+  left: 16px;
+  color: #06281c;
+  background: linear-gradient(90deg, #e0fff0, #52e5a8 50%, #ffd700);
+}
+.mochi-corner-sticker.right {
+  right: 16px;
+  color: #fff;
+  background: linear-gradient(90deg, #ff2e88, #a855f7 55%, #00e5ff);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, .7);
+}
+
+.mochi-hero-billboard {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  min-height: 158px;
+  border-radius: 26px;
+  padding: 20px 24px 22px;
+  border: 4px solid transparent;
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  color: #fffdf0;
+  background:
+    radial-gradient(120% 100% at 15% 15%, rgba(82, 229, 168, .26) 0%, transparent 52%),
+    radial-gradient(95% 110% at 88% 85%, rgba(255, 215, 0, .24) 0%, transparent 55%),
+    linear-gradient(125deg, #07261c 0%, #0d4b37 28%, #1c6b4d 50%, #4d1955 78%, #151438 100%) padding-box,
+    conic-gradient(from var(--mt-spin), #ffffff, #a7f3d0, #52e5a8, #ffd700, #ff2e88, #00f5ff, #ffffff) border-box;
+  box-shadow:
+    0 8px 0 #073021,
+    0 0 38px rgba(82, 229, 168, .75),
+    0 0 82px rgba(255, 215, 0, .48),
+    inset 0 2px 4px rgba(255, 255, 240, .88);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  animation: mtSpinVar 3.2s linear infinite;
+  transition: transform .12s, box-shadow .2s, filter .2s;
+}
+
+.mochi-hero-billboard:hover {
+  transform: translateY(-4px) scale(1.018);
+  filter: brightness(1.14) saturate(1.2);
+  box-shadow:
+    0 11px 0 #073021,
+    0 0 56px #52e5a8,
+    0 0 110px rgba(255, 215, 0, .8),
+    inset 0 2px 5px #fff;
+}
+
+.mochi-hero-billboard:active {
+  transform: translateY(3px) scale(.985);
+}
+
+.mochi-hero-diorama {
+  position: relative;
+  flex: none;
+  width: 112px;
+  height: 112px;
+  border-radius: 22px;
+  background: radial-gradient(circle at 50% 42%, rgba(255, 223, 125, .28), rgba(6, 26, 22, .85));
+  border: 2px solid rgba(255, 232, 138, .65);
+  box-shadow: inset 0 0 24px rgba(82, 229, 168, .35), 0 8px 22px rgba(0, 0, 0, .55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.mh-star {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 16px;
+  filter: drop-shadow(0 0 10px #ffd700);
+}
+.mh-pig {
+  position: absolute;
+  left: 8px;
+  bottom: 10px;
+  width: 52px;
+  height: 52px;
+  object-fit: contain;
+  transform: rotate(-8deg);
+  filter: drop-shadow(0 4px 10px rgba(0, 0, 0, .65));
+  animation: mtBob 2.6s ease-in-out infinite;
+}
+.mh-nailoong {
+  position: absolute;
+  right: 8px;
+  bottom: 10px;
+  width: 54px;
+  height: 54px;
+  object-fit: contain;
+  transform: rotate(7deg);
+  filter: drop-shadow(0 4px 10px rgba(0, 0, 0, .65));
+  animation: mtBob 2.4s ease-in-out infinite reverse;
+}
+.mh-cat {
+  position: absolute;
+  top: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 38px;
+  height: 38px;
+  object-fit: contain;
+  opacity: .92;
+  filter: drop-shadow(0 2px 6px rgba(0, 0, 0, .65));
+}
+.mh-seal {
+  position: absolute;
+  bottom: -6px;
+  right: -6px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, #fff59d, #ffd700);
+  color: #1f1400;
+  font-size: 9px;
+  font-weight: 900;
+  border: 1.5px solid #fff;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, .6);
+}
+
+.mochi-hero-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mochi-hero-kicker {
+  font-size: 11px;
+  font-weight: 900;
+  letter-spacing: .08em;
+  color: #a7f3d0;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, .7);
+}
+.mochi-hero-title {
+  font-size: clamp(20px, 2.7vw, 28px);
+  font-weight: 950;
+  letter-spacing: .04em;
+  background: linear-gradient(90deg, #ffffff 0%, #fff59d 35%, #52e5a8 72%, #ffd700 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  filter: drop-shadow(0 2px 8px rgba(0, 0, 0, .55));
+}
+.mochi-hero-sub {
+  font-size: 12.5px;
+  color: rgba(240, 255, 248, .9);
+  line-height: 1.45;
+}
+.mochi-hero-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+.mh-chip {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 800;
+  background: rgba(255, 255, 255, .12);
+  border: 1px solid rgba(255, 255, 255, .24);
+  color: #fffbe8;
+}
+.mh-chip.gold { background: rgba(255, 215, 0, .2); border-color: rgba(255, 215, 0, .55); color: #fff6b0; }
+.mh-chip.cyan { background: rgba(0, 245, 255, .18); border-color: rgba(0, 245, 255, .5); color: #cffafe; }
+.mh-chip.pink { background: rgba(255, 46, 136, .22); border-color: rgba(255, 110, 180, .55); color: #ffd4eb; }
+
+.mochi-hero-cta-wrap {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+}
+.mochi-hero-cta {
+  padding: 12px 20px;
+  border-radius: 16px;
+  font-size: 15px;
+  font-weight: 950;
+  color: #06281b;
+  background: linear-gradient(135deg, #fffce0 0%, #52e5a8 45%, #ffd700 100%);
+  border: 2px solid #ffffff;
+  box-shadow: 0 5px 0 #0b5d42, 0 0 24px rgba(82, 229, 168, .85);
+  white-space: nowrap;
+}
+.mochi-hero-keyhint {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: .12em;
+  color: rgba(220, 255, 240, .82);
+}
+
+/* ================= 左下悬浮 3D 许愿树按钮 ================= */
+.mochi-fab {
+  position: fixed;
+  left: 16px;
+  bottom: 274px;
+  z-index: 89;
+  width: 78px;
+  height: 92px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: transform .18s ease, opacity .2s ease;
+}
+
+body.mochitree-open .mochi-fab,
+body.mochitree-open .wash-fab,
+body.mochitree-open .gacha-fab,
+body.mochitree-open .nailoong-dock,
+body.wash-open .mochi-fab,
+body.gacha-open .mochi-fab {
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(.7);
+}
+
+.mochi-fab:hover { transform: scale(1.1) translateY(-4px); }
+.mochi-fab:active { transform: scale(.94); }
+
+.mochi-fab-halo {
+  position: absolute;
+  inset: -8px;
+  border-radius: 22px;
+  background: conic-gradient(from var(--mt-spin), #d4ffe8, #52e5a8, #ffd700, #ff2e88, #52e5a8);
+  filter: blur(12px);
+  opacity: .82;
+  animation: mtSpinVar 2.8s linear infinite;
+}
+.mochi-fab-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 16px;
+  border: 2.5px solid #e2fff0;
+  background: conic-gradient(from var(--mt-spin), #52e5a8, #ffd700, #00f5ff, #ff2e88, #52e5a8);
+  animation: mtSpinVar 3.6s linear infinite;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, .75), 0 0 24px rgba(82, 229, 168, .85);
+}
+.mochi-fab-inner {
+  position: relative;
+  z-index: 2;
+  width: calc(100% - 8px);
+  height: calc(100% - 8px);
+  border-radius: 13px;
+  background: linear-gradient(155deg, #0a3525, #125c42 52%, #3a174d);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: #fffbe6;
+  animation: mtBob 2.6s ease-in-out infinite;
+}
+.mfp-top { font-size: 8px; font-weight: 900; letter-spacing: .08em; color: #a7f3d0; }
+.mfp-pair { display: flex; align-items: center; justify-content: center; gap: 2px; }
+.mfp-pair img { width: 26px; height: 26px; object-fit: contain; filter: drop-shadow(0 0 6px rgba(255, 215, 0, .85)); }
+.mfp-lbl { font-size: 10px; font-weight: 900; color: #ffe875; text-shadow: 0 1px 3px #000; }
+.mochi-fab-badge {
+  position: absolute;
+  top: -7px;
+  right: -8px;
+  z-index: 4;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #a7f3d0, #52e5a8, #ffd700);
+  border: 2px solid #fff;
+  color: #06261a;
+  font-size: 9px;
+  font-weight: 900;
+  box-shadow: 0 0 14px rgba(82, 229, 168, .95);
+  animation: mtPulse 1.2s ease-in-out infinite;
+}
+
+/* ================= 全屏游戏覆盖层 (#jamMochiModal) ================= */
+.mochi-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 124;
+  background: #080b14;
+  opacity: 0;
+  pointer-events: none;
+  transform: scale(.985);
+  transition: opacity .24s ease, transform .26s cubic-bezier(.2, .85, .25, 1);
+}
+.mochi-modal.open {
+  opacity: 1;
+  pointer-events: auto;
+  transform: scale(1);
+}
+.mochi-modal iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  background: #080b14;
+}
+
+/* 降级：低配雷霆版关闭高耗模糊与旋转 */
+body.lite .mochi-hero-halo,
+body.lite .mochi-fab-halo {
+  display: none;
+}
+body.lite .mochi-hud-btn,
+body.lite .mochi-hero-billboard,
+body.lite .mochi-fab-ring,
+body.lite .mochi-fab-inner,
+body.lite .mochi-fab-badge {
+  animation: none !important;
+}
+
+@media (max-width: 680px) {
+  .mochi-hud-btn { padding: 5px 10px; font-size: 11px; }
+  .mochi-hero-stage { margin: 10px auto 4px; }
+  .mochi-corner-sticker { top: -10px; font-size: 9.5px; padding: 2px 9px; }
+  .mochi-corner-sticker.left { left: 8px; }
+  .mochi-corner-sticker.right { right: 8px; }
+  .mochi-hero-billboard {
+    padding: 15px 12px 14px;
+    min-height: 0;
+    border-radius: 18px;
+    border-width: 3px;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .mochi-hero-diorama { width: 78px; height: 78px; border-radius: 16px; }
+  .mh-pig { width: 38px; height: 38px; left: 4px; bottom: 6px; }
+  .mh-nailoong { width: 40px; height: 40px; right: 4px; bottom: 6px; }
+  .mh-cat { width: 26px; height: 26px; top: 18px; }
+  .mochi-hero-cta-wrap { width: 100%; }
+  .mochi-hero-cta { width: 100%; text-align: center; padding: 10px 14px; font-size: 14px; }
+  .mochi-hero-keyhint { display: none; }
+  .mochi-fab { left: 8px; bottom: 194px; width: 56px; height: 64px; }
+  .mochi-fab-ring { border-radius: 13px; }
+  .mochi-fab-inner { border-radius: 10px; gap: 1px; }
+  .mfp-top { font-size: 7px; }
+  .mfp-pair img { width: 19px; height: 19px; }
+  .mfp-lbl { font-size: 8.5px; }
+  .mochi-fab-badge { top: -5px; right: -5px; font-size: 8px; padding: 1px 5px; }
+}

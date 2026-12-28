@@ -1,0 +1,1572 @@
+#!/usr/bin/env python3
+"""
+qqmusic-helper — VPS Radio QQ音乐 (y.qq.com) 音源辅助工具
+实现:
+  - 歌单 / 专辑 / 歌手 / 官方榜单 / 单曲 / 关键词搜索点播 (支持完整链接、短链 c6.y.qq.com、App 分享文案、纯歌名)
+  - 全链路批量预检 CgiGetVkey，自动过滤 VIP/地区受限不可播曲目，绝不回落 30s 试听 (RS02)
+  - 可选 QQ 扫码 / 微信扫码 / Cookie 导入登录 (纯标准库实现，无容器依赖，解锁 VIP 曲目与 320k MP3)
+  - 可选国内代理 (/var/lib/radiod/qqmusic_proxy) 支持 HTTP/HTTPS/SOCKS5
+  - 直链元数据缓存 (/var/lib/radiod/qqmusic_meta_cache.json, /run/radiod/qqmusic_meta_cache.json) 加速封面与时长读取
+  - ffmpeg 直推 s16le 44100Hz 双声道 PCM 进入总线 FIFO (支持 -ss 快进跳转、倍速 atempo 与实时进度上报)
+
+退出码语义:
+  0  成功
+  1  登录轮询仍在等待扫码/确认
+  22 曲目/列表不可播 (VIP/地区受限/下架/无可用转码)
+  23 网络或上游接口异常
+  24 参数或用法错误 / 二维码已过期
+  26 搜索缓存写入失败
+"""
+import base64
+import html as html_mod
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+AUDIO_FIFO = "/run/radiod/audio.fifo"
+SEARCH_CACHE = "/run/radiod/qqmusic_search.cache"
+META_CACHE_CANDIDATES = [
+    "/var/lib/radiod/qqmusic_meta_cache.json",
+    "/run/radiod/qqmusic_meta_cache.json",
+    "/tmp/qqmusic_meta_cache.json",
+]
+CRED_FILE = "/var/lib/radiod/qqmusic_cred.json"
+PROXY_FILE = "/var/lib/radiod/qqmusic_proxy"
+CANARY_MID = "002lzYCa14usQ5"
+MUSICU_URL = "https://u.y.qq.com/cgi-bin/musicu.fcg"
+GUID = "1429839143"
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+HTTP_TIMEOUT = 10
+
+
+def log(msg: str):
+    sys.stderr.write(f"qqmusic-helper: {msg}\n")
+    sys.stderr.flush()
+
+
+def die(msg: str, code: int = 23):
+    log(f"错误: {msg}")
+    sys.exit(code)
+
+
+def clean_title(s: str, default: str = "") -> str:
+    """清洗曲目/歌手名称中的 HTML 实体、标签、竖线与换行符，保护 7 字段状态文件。"""
+    if not s or s == "None":
+        return default
+    s = html_mod.unescape(str(s))
+    s = re.sub(r"<[^>]+>", "", s)
+    s = s.replace("|", "／").replace("\r", " ").replace("\n", " ")
+    res = re.sub(r"\s+", " ", s).strip()
+    return res if res else default
+
+
+def hash33(s: str, init: int = 0) -> int:
+    """腾讯 ptqrtoken / g_tk 通用 hash33 算法。"""
+    e = init
+    for ch in s:
+        e += (e << 5) + ord(ch)
+    return e & 0x7FFFFFFF
+
+
+def get_proxy() -> str:
+    try:
+        if os.path.isfile(PROXY_FILE):
+            with open(PROXY_FILE, "r", encoding="utf-8") as f:
+                p = f.read().strip()
+                if p:
+                    return p
+    except Exception:
+        pass
+    return ""
+
+
+def _parse_curl_headers(raw_hdr_bytes: bytes) -> tuple[int, dict[str, str], list[str]]:
+    """解析 curl -D 输出的原始响应头（取最后一个 HTTP 头块）。"""
+    text = raw_hdr_bytes.decode("latin-1", errors="replace")
+    blocks = [b for b in re.split(r"\r?\n\r?\n", text.strip()) if b.strip()]
+    last = blocks[-1] if blocks else ""
+    lines = last.splitlines()
+    status = 200
+    if lines and lines[0].startswith("HTTP/"):
+        parts = lines[0].split()
+        if len(parts) >= 2 and parts[1].isdigit():
+            status = int(parts[1])
+    hdrs: dict[str, str] = {}
+    set_cookies: list[str] = []
+    for ln in lines[1:]:
+        if ":" not in ln:
+            continue
+        k, v = ln.split(":", 1)
+        kl = k.strip().lower()
+        val = v.strip()
+        hdrs[kl] = val
+        if kl == "set-cookie":
+            set_cookies.append(val)
+    return status, hdrs, set_cookies
+
+
+def _curl_request(
+    url: str,
+    proxy: str,
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    method: str | None = None,
+    timeout: int = HTTP_TIMEOUT,
+    follow_redirects: bool = True,
+) -> tuple[int, dict[str, str], list[str], bytes, str]:
+    hdr_tmp = f"/tmp/qqm_hdr.{os.getpid()}.{random.randint(1000, 9999)}"
+    cmd = ["curl", "-sS", "--max-time", str(timeout), "--proxy", proxy, "-D", hdr_tmp]
+    if follow_redirects:
+        cmd.append("-L")
+    cmd.extend(["-w", "\n%{url_effective}"])
+    if method:
+        cmd.extend(["-X", method])
+    for k, v in (headers or {}).items():
+        cmd.extend(["-H", f"{k}: {v}"])
+    if data is not None:
+        cmd.extend(["--data-binary", "@-"])
+    cmd.append(url)
+    try:
+        p = subprocess.run(cmd, input=data, capture_output=True, timeout=timeout + 5)
+        if p.returncode != 0:
+            raise RuntimeError(p.stderr.decode("utf-8", errors="replace").strip() or f"curl rc={p.returncode}")
+        out = p.stdout
+        idx = out.rfind(b"\n")
+        if idx >= 0:
+            body = out[:idx]
+            final_url = out[idx + 1:].decode("utf-8", errors="replace").strip() or url
+        else:
+            body = out
+            final_url = url
+        raw_hdr = b""
+        if os.path.exists(hdr_tmp):
+            with open(hdr_tmp, "rb") as f:
+                raw_hdr = f.read()
+        status, hdrs, set_cookies = _parse_curl_headers(raw_hdr)
+        return status, hdrs, set_cookies, body, final_url
+    finally:
+        try:
+            if os.path.exists(hdr_tmp):
+                os.unlink(hdr_tmp)
+        except OSError:
+            pass
+
+
+def http_request(
+    url: str,
+    data: bytes | None = None,
+    headers: dict[str, str] | None = None,
+    method: str | None = None,
+    timeout: int = HTTP_TIMEOUT,
+    follow_redirects: bool = True,
+    use_proxy: bool = True,
+) -> tuple[int, dict[str, str], list[str], bytes, str]:
+    """统一 HTTP 请求函数，支持可选代理与禁止重定向（保留多条 Set-Cookie）。"""
+    hdrs = {"User-Agent": DEFAULT_UA}
+    if headers:
+        hdrs.update(headers)
+    proxy = get_proxy() if use_proxy else ""
+    if proxy and proxy.lower().startswith("socks"):
+        return _curl_request(
+            url, proxy, data=data, headers=hdrs, method=method,
+            timeout=timeout, follow_redirects=follow_redirects,
+        )
+
+    handlers: list[urllib.request.BaseHandler] = []
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    if not follow_redirects:
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+        handlers.append(NoRedirect())
+    opener = urllib.request.build_opener(*handlers)
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = getattr(resp, "status", 200)
+            resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            set_cookies = resp.headers.get_all("Set-Cookie") or []
+            body = resp.read()
+            return status, resp_hdrs, set_cookies, body, resp.geturl()
+    except urllib.error.HTTPError as e:
+        if not follow_redirects and e.code in (301, 302, 303, 307, 308):
+            resp_hdrs = {k.lower(): v for k, v in e.headers.items()}
+            set_cookies = e.headers.get_all("Set-Cookie") or []
+            return e.code, resp_hdrs, set_cookies, e.read(), e.headers.get("Location") or url
+        raise
+
+
+def load_cred() -> dict:
+    try:
+        if os.path.isfile(CRED_FILE):
+            with open(CRED_FILE, "r", encoding="utf-8") as f:
+                txt = f.read().strip()
+                if txt:
+                    d = json.loads(txt)
+                    if isinstance(d, dict) and d.get("musickey"):
+                        return d
+    except Exception:
+        pass
+    return {}
+
+
+def save_cred(cred: dict):
+    """写凭证到 CRED_FILE（优先覆写已有 666 文件，兼容非特权用户与沙箱）。"""
+    payload = json.dumps(cred, ensure_ascii=False, indent=2) + "\n"
+    try:
+        with open(CRED_FILE, "w", encoding="utf-8") as f:
+            f.write(payload)
+        try:
+            os.chmod(CRED_FILE, 0o666)
+        except OSError:
+            pass
+    except OSError as e:
+        die(f"写入凭证文件 {CRED_FILE} 失败: {e}", 24)
+
+
+def cred_cookie_header(cred: dict) -> str:
+    if not cred or not cred.get("musickey"):
+        return ""
+    uin = str(cred.get("str_musicid") or cred.get("musicid") or "")
+    key = str(cred.get("musickey") or "")
+    ltype = str(cred.get("loginType") or (1 if key.startswith("W_X_") else 2))
+    parts = []
+    if uin:
+        parts.append(f"uin={uin}")
+        parts.append(f"qqmusic_uin={uin}")
+    parts.append(f"qm_keyst={key}")
+    parts.append(f"qqmusic_key={key}")
+    parts.append(f"tmeLoginType={ltype}")
+    if cred.get("encryptUin"):
+        parts.append(f"euin={cred['encryptUin']}")
+    return "; ".join(parts)
+
+
+def post_musicu(
+    modules: dict,
+    comm_extra: dict | None = None,
+    use_cred: bool = True,
+    ct: int = 24,
+    cv: int = 0,
+    timeout: int = HTTP_TIMEOUT,
+    cred_override: dict | None = None,
+) -> dict:
+    cred = cred_override if cred_override is not None else (load_cred() if use_cred else {})
+    musickey = str(cred.get("musickey") or "")
+    musicid = cred.get("musicid") or 0
+    g_tk = hash33(musickey, 5381) if musickey else 5381
+    comm = {
+        "ct": ct,
+        "cv": cv,
+        "uin": musicid if musicid else 0,
+        "format": "json",
+        "inCharset": "utf-8",
+        "outCharset": "utf-8",
+        "g_tk": g_tk,
+        "g_tk_new_20200303": g_tk,
+    }
+    if musickey and cred.get("loginType"):
+        comm["tmeLoginType"] = cred["loginType"]
+    if comm_extra:
+        comm.update(comm_extra)
+
+    body_dict = {"comm": comm}
+    body_dict.update(modules)
+    hdrs = {
+        "Referer": "https://y.qq.com/",
+        "Origin": "https://y.qq.com",
+        "Content-Type": "application/json; charset=utf-8",
+    }
+    cookie = cred_cookie_header(cred)
+    if cookie:
+        hdrs["Cookie"] = cookie
+
+    _, _, _, raw, _ = http_request(
+        MUSICU_URL,
+        data=json.dumps(body_dict, ensure_ascii=False).encode("utf-8"),
+        headers=hdrs,
+        timeout=timeout,
+    )
+    return json.loads(raw.decode("utf-8", errors="replace"))
+
+
+def load_meta_cache() -> dict:
+    merged = {}
+    for path in reversed(META_CACHE_CANDIDATES):
+        try:
+            if os.path.isfile(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    txt = f.read().strip()
+                    if txt:
+                        data = json.loads(txt)
+                        if isinstance(data, dict):
+                            merged.update(data)
+        except Exception:
+            pass
+    return merged
+
+
+def save_meta_cache(entries: dict):
+    """缓存歌曲元数据 {mid: {title, singer, album_mid, media_mid, duration, cover, ts}}。"""
+    if not entries:
+        return
+    try:
+        cache = load_meta_cache()
+        now = int(time.time())
+        valid_items = [
+            (k, v) for k, v in cache.items()
+            if isinstance(v, dict) and now - v.get("ts", 0) < 604800
+        ]
+        if len(valid_items) > 3000:
+            valid_items.sort(key=lambda kv: kv[1].get("ts", 0), reverse=True)
+            valid_items = valid_items[:3000]
+        cache = dict(valid_items)
+        for k, v in entries.items():
+            v_copy = dict(v)
+            v_copy["ts"] = now
+            cache[k] = v_copy
+
+        payload = json.dumps(cache, ensure_ascii=False)
+        for path in META_CACHE_CANDIDATES:
+            parent = os.path.dirname(path)
+            if not (parent and os.path.isdir(parent)):
+                continue
+            try:
+                tmp = f"{path}.tmp.{os.getpid()}"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(payload)
+                try:
+                    os.chmod(tmp, 0o666)
+                except OSError:
+                    pass
+                os.replace(tmp, path)
+            except OSError:
+                # 兼容非属主对已存在 666 文件直接覆写
+                try:
+                    if os.path.exists(path):
+                        with open(path, "w", encoding="utf-8") as f:
+                            f.write(payload)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+
+def song_cover_url(album_mid: str) -> str:
+    am = (album_mid or "").strip()
+    if am and set(am) != {"0"}:
+        return f"https://y.gtimg.cn/music/photo_new/T002R500x500M000{am}.jpg"
+    return ""
+
+
+def extract_song_meta(s: dict) -> dict | None:
+    """兼容 musicu 新格式 (track_info/songInfo) 与 c.y.qq.com 旧格式歌单条目。"""
+    if not isinstance(s, dict):
+        return None
+    if isinstance(s.get("songInfo"), dict):
+        s = s["songInfo"]
+    mid = str(s.get("mid") or s.get("songmid") or "").strip()
+    if not mid:
+        return None
+    title = clean_title(s.get("name") or s.get("title") or s.get("songname") or mid, mid)
+    singers = s.get("singer") or []
+    singer_names = [clean_title(x.get("name") or "") for x in singers if isinstance(x, dict) and x.get("name")]
+    singer = "/".join(x for x in singer_names if x)
+    album_obj = s.get("album") if isinstance(s.get("album"), dict) else {}
+    album_mid = str(album_obj.get("mid") or s.get("albummid") or "").strip()
+    file_obj = s.get("file") if isinstance(s.get("file"), dict) else {}
+    media_mid = str(file_obj.get("media_mid") or s.get("strMediaMid") or mid).strip()
+    try:
+        dur = int(s.get("interval") or 0)
+    except (TypeError, ValueError):
+        dur = 0
+    return {
+        "mid": mid,
+        "title": title,
+        "singer": singer,
+        "album_mid": album_mid,
+        "media_mid": media_mid,
+        "duration": dur,
+        "cover": song_cover_url(album_mid),
+    }
+
+
+def format_line(meta: dict) -> str:
+    label = f"{meta['title']} - {meta['singer']}" if meta.get("singer") else meta["title"]
+    return f"{meta['mid']} {clean_title(label, meta['mid'])}"
+
+
+def _vkey_query(songmids: list[str], filenames: list[str] | None = None) -> tuple[list[str], list[dict]]:
+    cred = load_cred()
+    uin = str(cred.get("musicid") or "0")
+    param: dict = {
+        "guid": GUID,
+        "songmid": songmids,
+        "songtype": [0] * len(songmids),
+        "uin": uin,
+        "loginflag": 1,
+        "platform": "20",
+    }
+    if filenames is not None:
+        param["filename"] = filenames
+    res = post_musicu({
+        "req_0": {
+            "module": "vkey.GetVkeyServer",
+            "method": "CgiGetVkey",
+            "param": param,
+        }
+    })
+    d = res.get("req_0", {}).get("data", {})
+    sips = [s for s in (d.get("sip") or []) if s]
+    mis = d.get("midurlinfo") or []
+    return sips, mis
+
+
+def _is_valid_purl(mi: dict) -> bool:
+    purl = str(mi.get("purl") or "").strip()
+    if not purl:
+        return False
+    # 严禁 30s/60s 试听占位片段 (RS02)
+    fname = str(mi.get("filename") or "")
+    if fname.startswith("RS02") or purl.startswith("RS02"):
+        return False
+    return True
+
+
+def batch_check_playable(metas: list[dict]) -> set[str]:
+    """批量校验曲目是否可播（每批 50 首，~0.35s/批），返回可播 songmid 集合。"""
+    playable: set[str] = set()
+    for i in range(0, len(metas), 50):
+        chunk = metas[i:i + 50]
+        mids = [m["mid"] for m in chunk]
+        fnames_m500 = [f"M500{m.get('media_mid') or m['mid']}.mp3" for m in chunk]
+        try:
+            _, mis = _vkey_query(mids, fnames_m500)
+            missing_idxs = []
+            for idx, (m, mi) in enumerate(zip(chunk, mis)):
+                if _is_valid_purl(mi):
+                    playable.add(m["mid"])
+                else:
+                    missing_idxs.append(idx)
+            # 对 M500 未命中的曲目，再用默认 C400 复检一次（少数曲目仅有 C400/默认档）
+            if missing_idxs:
+                sub_mids = [chunk[idx]["mid"] for idx in missing_idxs]
+                _, mis2 = _vkey_query(sub_mids, None)
+                for mid, mi2 in zip(sub_mids, mis2):
+                    if _is_valid_purl(mi2):
+                        playable.add(mid)
+        except Exception as e:
+            log(f"批量预检异常: {e}")
+    return playable
+
+
+def fetch_song_detail(mid_or_id: str) -> dict | None:
+    if mid_or_id.isdigit():
+        param = {"song_id": int(mid_or_id)}
+    else:
+        param = {"song_mid": mid_or_id}
+    res = post_musicu({
+        "req_0": {
+            "module": "music.pf_song_detail_svr",
+            "method": "get_song_detail_yqq",
+            "param": param,
+        }
+    })
+    req0 = res.get("req_0", {})
+    if req0.get("code", -1) != 0:
+        return None
+    ti = req0.get("data", {}).get("track_info") or {}
+    meta = extract_song_meta(ti)
+    if meta:
+        save_meta_cache({meta["mid"]: meta})
+    return meta
+
+
+def search_songs_raw(query: str, limit: int = 30) -> list[dict]:
+    out = []
+    try:
+        res = post_musicu({
+            "req_0": {
+                "module": "music.search.SearchCgiService",
+                "method": "DoSearchForQQMusicDesktop",
+                "param": {
+                    "grp": 1,
+                    "num_per_page": limit,
+                    "page_num": 1,
+                    "query": query,
+                    "remoteplace": "txt.newclient.top",
+                    "search_type": 0,
+                    "searchid": str(random.randint(100000000, 999999999)),
+                },
+            }
+        }, ct=19, cv=1859)
+        req0 = res.get("req_0", {})
+        if req0.get("code") == 0:
+            sl = req0.get("data", {}).get("body", {}).get("song", {}).get("list", [])
+            for s in sl:
+                m = extract_song_meta(s)
+                if m:
+                    out.append(m)
+    except Exception as e:
+        log(f"musicu 搜索失败，尝试兜底接口: {e}")
+
+    if not out:
+        try:
+            u = (
+                "https://c.y.qq.com/soso/fcgi-bin/client_search_cp"
+                f"?p=1&n={limit}&w={urllib.parse.quote(query)}&format=json&inCharset=utf-8&outCharset=utf-8"
+            )
+            _, _, _, raw, _ = http_request(u, headers={"Referer": "https://y.qq.com/"})
+            txt = raw.decode("utf-8", errors="replace").strip()
+            m_cb = re.match(r"^[A-Za-z0-9_$.]+\((.*)\);?$", txt, re.S)
+            if m_cb:
+                txt = m_cb.group(1)
+            j = json.loads(txt)
+            sl2 = j.get("data", {}).get("song", {}).get("list") or []
+            for s in sl2:
+                m = extract_song_meta(s)
+                if m:
+                    out.append(m)
+        except Exception as e:
+            log(f"client_search_cp 兜底搜索失败: {e}")
+
+    return out
+
+
+def follow_shortlink(url: str) -> str:
+    try:
+        _, _, _, _, final_url = http_request(url, timeout=8, follow_redirects=True)
+        return final_url or url
+    except Exception:
+        return url
+
+
+def parse_qqmusic_input(raw: str, prefer_kind: str = "") -> tuple[str, str]:
+    """
+    智能解析 QQ音乐输入（歌单/专辑/歌手/榜单/单曲链接、短链、App 分享文案、纯 ID、纯歌名）。
+    返回 (kind, resolved_id)，kind ∈ {'song', 'playlist', 'album', 'singer', 'toplist'}。
+    """
+    text = raw.strip().strip("'\"")
+    if not text:
+        die("输入不能为空", 24)
+
+    url_match = re.search(r"https?://[^\s)）'\"<>]+", text)
+    if url_match:
+        u = url_match.group(0)
+        if any(d in u for d in ("c6.y.qq.com", "c.y.qq.com/base/", "url.cn", "t.cn")):
+            u = follow_shortlink(u)
+
+        # 1. 歌单
+        m_pl = (
+            re.search(r"/(?:playlist|playsquare)/(\d+)", u)
+            or re.search(r"taoge\.html.*[?&]id=(\d+)", u)
+            or re.search(r"[?&]disstid=(\d+)", u)
+        )
+        if m_pl:
+            return "playlist", m_pl.group(1)
+
+        # 2. 专辑
+        m_al = (
+            re.search(r"/(?:albumDetail|album)/([0-9A-Za-z]+)", u)
+            or re.search(r"[?&]album(?:mid|id)=([0-9A-Za-z]+)", u, re.I)
+        )
+        if m_al:
+            return "album", m_al.group(1)
+
+        # 3. 歌手
+        m_sg = (
+            re.search(r"/singer/([0-9A-Za-z]+)", u)
+            or re.search(r"[?&]singermid=([0-9A-Za-z]+)", u, re.I)
+        )
+        if m_sg:
+            return "singer", m_sg.group(1)
+
+        # 4. 榜单
+        m_tp = (
+            re.search(r"/toplist/(\d+)", u)
+            or re.search(r"toplist\.html.*[?&]id=(\d+)", u)
+            or re.search(r"[?&]topId=(\d+)", u, re.I)
+        )
+        if m_tp:
+            return "toplist", m_tp.group(1)
+
+        # 5. 单曲 (songmid 或数字 songid)
+        m_sm = (
+            re.search(r"/(?:songDetail|song)/([0-9A-Za-z]+)", u)
+            or re.search(r"[?&]songmid=([0-9A-Za-z]+)", u)
+        )
+        if m_sm:
+            val = m_sm.group(1)
+            if val.isdigit():
+                meta = fetch_song_detail(val)
+                if meta:
+                    return "song", meta["mid"]
+            return "song", val
+
+        m_sid = re.search(r"[?&](?:songid|id)=(\d+)", u)
+        if m_sid:
+            meta = fetch_song_detail(m_sid.group(1))
+            if meta:
+                return "song", meta["mid"]
+
+        die(f"未能从 QQ音乐链接识别类型或 ID: {u[:80]}", 24)
+
+    # 非 URL: 指定 prefer_kind 时优先按对应格式校验
+    if prefer_kind == "playlist" and text.isdigit():
+        return "playlist", text
+    if prefer_kind == "toplist" and text.isdigit():
+        return "toplist", text
+    if prefer_kind == "album" and re.fullmatch(r"[0-9A-Za-z]{8,20}", text):
+        return "album", text
+    if prefer_kind == "singer" and re.fullmatch(r"[0-9A-Za-z]{8,20}", text):
+        return "singer", text
+    if prefer_kind == "song":
+        if re.fullmatch(r"[0-9A-Za-z]{14}", text):
+            return "song", text
+        if text.isdigit():
+            meta = fetch_song_detail(text)
+            if meta:
+                return "song", meta["mid"]
+            die(f"未找到歌曲 id={text}", 22)
+
+    # 裸 14 位字母数字 mid: 默认按单曲查详情
+    if re.fullmatch(r"[0-9A-Za-z]{14}", text):
+        meta = fetch_song_detail(text)
+        if meta:
+            return "song", meta["mid"]
+        return "song", text
+
+    # 裸数字 ID
+    if text.isdigit():
+        if len(text) <= 3:
+            return "toplist", text
+        # 先试歌单，不行再试单曲 song_id
+        try:
+            r = post_musicu({
+                "req_0": {
+                    "module": "music.srfDissInfo.aiDissInfo",
+                    "method": "uniform_get_Dissinfo",
+                    "param": {"disstid": int(text), "userinfo": 1, "tag": 1, "song_begin": 0, "song_num": 1},
+                }
+            })
+            d = r.get("req_0", {}).get("data", {})
+            if r.get("req_0", {}).get("code") == 0 and (d.get("total_song_num", 0) > 0 or d.get("songlist")):
+                return "playlist", text
+        except Exception:
+            pass
+        meta = fetch_song_detail(text)
+        if meta:
+            return "song", meta["mid"]
+        return "playlist", text
+
+    # 纯歌名/关键词智能匹配最佳可播单曲
+    songs = search_songs_raw(text, limit=8)
+    if not songs:
+        die(f"未找到与 '{text}' 相关的 QQ音乐歌曲", 22)
+    save_meta_cache({m["mid"]: m for m in songs})
+    playable = batch_check_playable(songs)
+    for m in songs:
+        if m["mid"] in playable:
+            return "song", m["mid"]
+    return "song", songs[0]["mid"]
+
+
+def resolve_url(songmid: str) -> str:
+    """解析单曲 CDN 播放直链，不可播退出 22，接口失败退出 23。"""
+    cache = load_meta_cache()
+    meta = cache.get(songmid)
+    if not meta or not meta.get("media_mid") or not meta.get("duration"):
+        fetched = fetch_song_detail(songmid)
+        if fetched:
+            meta = fetched
+    if not meta:
+        meta = {"mid": songmid, "media_mid": songmid, "duration": 0}
+
+    mmid = meta.get("media_mid") or songmid
+    cred = load_cred()
+    mids = []
+    fnames = []
+    if cred.get("musickey"):
+        mids.append(songmid)
+        fnames.append(f"M800{mmid}.mp3")
+    mids.extend([songmid, songmid])
+    fnames.extend([f"M500{mmid}.mp3", f"C400{mmid}.m4a"])
+
+    sips, mis = _vkey_query(mids, fnames)
+    purl = ""
+    for mi in mis:
+        if _is_valid_purl(mi):
+            purl = str(mi["purl"]).strip()
+            break
+
+    # 若指定 filename 均无结果，再用无 filename 默认请求兜底一次
+    if not purl:
+        sips2, mis2 = _vkey_query([songmid], None)
+        if mis2 and _is_valid_purl(mis2[0]):
+            purl = str(mis2[0]["purl"]).strip()
+            if sips2:
+                sips = sips2
+
+    if not purl:
+        die(f"歌曲 {songmid} 暂不可播 (VIP/地区版权受限或已下架)", 22)
+
+    sip = (sips[0] if sips else "https://isure.stream.qqmusic.qq.com/").rstrip("/") + "/"
+    full_url = sip + purl.lstrip("/")
+
+    dur_file = os.environ.get("RADIOD_DURATION_FILE", "")
+    dur = int(meta.get("duration") or 0)
+    if dur_file and dur > 0:
+        try:
+            tmp_d = f"{dur_file}.tmp.{os.getpid()}"
+            with open(tmp_d, "w", encoding="utf-8") as df:
+                json.dump({"key": songmid, "duration": round(float(dur), 1)}, df)
+            try:
+                os.chmod(tmp_d, 0o644)
+            except OSError:
+                pass
+            os.replace(tmp_d, dur_file)
+        except Exception:
+            pass
+
+    return full_url
+
+
+def _fetch_playlist_metas(disstid: str) -> list[dict]:
+    metas: list[dict] = []
+    seen: set[str] = set()
+    begin = 0
+    page_size = 100
+    total = None
+    while len(metas) < 500:
+        res = post_musicu({
+            "req_0": {
+                "module": "music.srfDissInfo.aiDissInfo",
+                "method": "uniform_get_Dissinfo",
+                "param": {
+                    "disstid": int(disstid),
+                    "userinfo": 1,
+                    "tag": 1,
+                    "song_begin": begin,
+                    "song_num": page_size,
+                },
+            }
+        })
+        req0 = res.get("req_0", {})
+        if req0.get("code") != 0:
+            break
+        d = req0.get("data", {})
+        if total is None:
+            total = int(d.get("total_song_num") or 0)
+        sl = d.get("songlist") or []
+        if not sl:
+            break
+        for s in sl:
+            m = extract_song_meta(s)
+            if m and m["mid"] not in seen:
+                seen.add(m["mid"])
+                metas.append(m)
+        begin += len(sl)
+        if (total and begin >= total) or len(sl) < page_size:
+            break
+
+    # 兜底 c.y.qq.com 歌单接口
+    if not metas:
+        try:
+            _, _, _, raw, _ = http_request(
+                f"https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg"
+                f"?type=1&json=1&utf8=1&onlysong=0&disstid={disstid}&format=json",
+                headers={"Referer": "https://y.qq.com/"},
+            )
+            j = json.loads(raw.decode("utf-8", errors="replace"))
+            cd = (j.get("cdlist") or [{}])[0]
+            for s in (cd.get("songlist") or [])[:500]:
+                m = extract_song_meta(s)
+                if m and m["mid"] not in seen:
+                    seen.add(m["mid"])
+                    metas.append(m)
+        except Exception as e:
+            log(f"歌单兜底接口失败: {e}")
+
+    return metas
+
+
+def _fetch_album_metas(album_val: str) -> list[dict]:
+    param = {"albumId": int(album_val)} if album_val.isdigit() else {"albumMid": album_val}
+    param.update({"begin": 0, "num": 100, "order": 2})
+    res = post_musicu({
+        "req_0": {
+            "module": "music.musichallAlbum.AlbumSongList",
+            "method": "GetAlbumSongList",
+            "param": param,
+        }
+    })
+    sl = res.get("req_0", {}).get("data", {}).get("songList") or []
+    metas = []
+    for item in sl:
+        m = extract_song_meta(item)
+        if m:
+            metas.append(m)
+    return metas
+
+
+def _fetch_singer_metas(singer_val: str) -> list[dict]:
+    param = {"singerMid": singer_val, "order": 1, "begin": 0, "num": 50}
+    res = post_musicu({
+        "req_0": {
+            "module": "musichall.song_list_server",
+            "method": "GetSingerSongList",
+            "param": param,
+        }
+    })
+    sl = res.get("req_0", {}).get("data", {}).get("songList") or []
+    metas = []
+    for item in sl:
+        m = extract_song_meta(item)
+        if m:
+            metas.append(m)
+    return metas
+
+
+def _fetch_toplist_metas(top_id: str) -> list[dict]:
+    res = post_musicu({
+        "req_0": {
+            "module": "musicToplist.ToplistInfoServer",
+            "method": "GetDetail",
+            "param": {"topId": int(top_id), "offset": 0, "num": 100, "period": ""},
+        }
+    })
+    sl = res.get("req_0", {}).get("data", {}).get("songInfoList") or []
+    metas = []
+    for item in sl:
+        m = extract_song_meta(item)
+        if m:
+            metas.append(m)
+    return metas
+
+
+def _emit_filtered_list(metas: list[dict], label: str):
+    if not metas:
+        die(f"{label} 为空或不可用", 22)
+    save_meta_cache({m["mid"]: m for m in metas})
+    playable = batch_check_playable(metas)
+    ok_metas = [m for m in metas if m["mid"] in playable]
+    if not ok_metas:
+        die(f"{label} 共 {len(metas)} 首，但当前账号/节点下无一首可播 (均受 VIP 或地区版权限制)", 22)
+    filtered = len(metas) - len(ok_metas)
+    log(f"{label}: {len(ok_metas)} 首可播 (共 {len(metas)} 首, 已过滤受限 {filtered} 首)")
+    for m in ok_metas:
+        print(format_line(m))
+
+
+# ---------- 子命令实现 ----------
+
+def cmd_resolve(args: list[str]):
+    if not args:
+        die("用法: qqmusic-helper resolve <链接/ID/歌名> [prefer_kind]", 24)
+    prefer = args[1] if len(args) > 1 else ""
+    kind, cid = parse_qqmusic_input(args[0], prefer_kind=prefer)
+    print(json.dumps({"type": kind, "id": cid}, ensure_ascii=False))
+
+
+def cmd_resolve_url(args: list[str]):
+    if not args:
+        die("用法: qqmusic-helper resolve-url <songmid/链接>", 24)
+    kind, cid = parse_qqmusic_input(args[0], prefer_kind="song")
+    if kind != "song":
+        die(f"不是单曲目标: {args[0]}", 24)
+    url = resolve_url(cid)
+    print(url)
+
+
+def cmd_cover(args: list[str]):
+    if not args:
+        sys.exit(0)
+    mid = args[0].strip()
+    cache = load_meta_cache()
+    info = cache.get(mid)
+    if info and info.get("cover"):
+        print(info["cover"])
+        return
+    meta = fetch_song_detail(mid)
+    if meta and meta.get("cover"):
+        print(meta["cover"])
+
+
+def cmd_list(args: list[str]):
+    if not args:
+        die("用法: qqmusic-helper list song|playlist|album|singer|toplist|search-cache [目标]", 24)
+    kind = args[0]
+    rest = args[1:]
+    if kind in ("search-cache", "search"):
+        if not os.path.isfile(SEARCH_CACHE) or os.path.getsize(SEARCH_CACHE) == 0:
+            die("无 QQ音乐搜索缓存 (先执行 search)", 24)
+        with open(SEARCH_CACHE, "r", encoding="utf-8") as f:
+            data = f.read()
+        if not data.strip():
+            die("QQ音乐搜索缓存为空", 24)
+        sys.stdout.write(data)
+        return
+
+    if not rest:
+        die(f"用法: qqmusic-helper list {kind} <ID/链接>", 24)
+    raw = rest[0]
+    if kind == "song":
+        rk, cid = parse_qqmusic_input(raw, prefer_kind="song")
+        if rk != "song":
+            die(f"未能识别单曲: {raw}", 24)
+        meta = fetch_song_detail(cid)
+        if not meta:
+            die(f"未找到歌曲 {cid}", 22)
+        print(format_line(meta))
+    elif kind == "playlist":
+        rk, cid = parse_qqmusic_input(raw, prefer_kind="playlist")
+        if not cid.isdigit():
+            die(f"歌单 ID 需为数字: {raw}", 24)
+        _emit_filtered_list(_fetch_playlist_metas(cid), f"QQ歌单 #{cid}")
+    elif kind == "album":
+        rk, cid = parse_qqmusic_input(raw, prefer_kind="album")
+        _emit_filtered_list(_fetch_album_metas(cid), f"QQ专辑 #{cid}")
+    elif kind == "singer":
+        rk, cid = parse_qqmusic_input(raw, prefer_kind="singer")
+        _emit_filtered_list(_fetch_singer_metas(cid), f"QQ歌手 #{cid}")
+    elif kind == "toplist":
+        rk, cid = parse_qqmusic_input(raw, prefer_kind="toplist")
+        if not cid.isdigit():
+            die(f"榜单 ID 需为数字: {raw}", 24)
+        _emit_filtered_list(_fetch_toplist_metas(cid), f"QQ榜单 #{cid}")
+    else:
+        die(f"未知 list 类型: {kind}", 24)
+
+
+def cmd_search(args: list[str]):
+    if not args:
+        die("用法: qqmusic-helper search <关键词>", 24)
+    kw = " ".join(args).strip()
+    try:
+        songs = search_songs_raw(kw, limit=30)
+    except Exception as e:
+        die(f"搜索请求失败: {e}", 23)
+    if not songs:
+        die(f"未找到关于 '{kw}' 的 QQ音乐歌曲", 22)
+
+    save_meta_cache({m["mid"]: m for m in songs})
+    playable = batch_check_playable(songs)
+
+    print(f"QQ音乐搜索结果 (共 {len(songs)} 条, 🔒=VIP/地区受限不可播):")
+    cache_lines = []
+    for i, m in enumerate(songs, 1):
+        dur = m.get("duration") or 0
+        dur_str = f"{dur // 60}:{dur % 60:02d}"
+        lock = "" if m["mid"] in playable else " 🔒"
+        singer_txt = m.get("singer") or "?"
+        print(f"{i:3d}. {m['title']} — {singer_txt} ({dur_str}){lock}")
+        cache_lines.append(format_line(m) + "\n")
+
+    tmp_path = f"/tmp/qqm-search.{os.getpid()}"
+    payload_str = "".join(cache_lines)
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(payload_str)
+        with open(SEARCH_CACHE, "w", encoding="utf-8") as dst:
+            dst.write(payload_str)
+        try:
+            os.chmod(SEARCH_CACHE, 0o666)
+        except OSError:
+            pass
+        print("播放: radioctl qq play <序号> (从 1 起)")
+    except OSError as e:
+        msg = f"缓存写入失败: {SEARCH_CACHE} 不可写 ({e}) — 点播将不可用"
+        print(msg)
+        die(msg, 26)
+    finally:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def cmd_stream(args: list[str]):
+    if not args:
+        die("用法: qqmusic-helper stream <songmid> [fifo] [start_time]", 24)
+    target = args[0].strip().strip("'\"")
+    fifo = args[1].strip().strip("'\"") if len(args) > 1 else AUDIO_FIFO
+    ss = args[2].strip().strip("'\"") if len(args) > 2 else ""
+
+    if not re.fullmatch(r"[0-9A-Za-z]{8,20}", target):
+        _, target = parse_qqmusic_input(target, prefer_kind="song")
+
+    url = resolve_url(target)
+
+    af_filter = ""
+    for sp_path in ("/var/lib/radiod/play_speed", "/run/radiod/play_speed"):
+        try:
+            if os.path.exists(sp_path):
+                with open(sp_path, "r", encoding="utf-8") as f:
+                    v = float(f.read().strip())
+                if 0.5 <= v <= 3.0 and abs(v - 1.0) >= 0.01:
+                    af_filter = f"atempo=2.0,atempo={round(v / 2.0, 4)}" if v > 2.0 else f"atempo={v}"
+                break
+        except Exception:
+            pass
+
+    prog_file = os.environ.get("RADIOD_PROGRESS_FILE", "/run/radiod/ffmpeg.progress")
+    prog_ok = bool(prog_file) and (
+        os.access(prog_file, os.W_OK)
+        if os.path.exists(prog_file)
+        else os.access(os.path.dirname(prog_file) or ".", os.W_OK)
+    )
+    cmd = [
+        "ffmpeg",
+        "-hide_banner", "-loglevel", "warning", "-nostdin", "-y",
+    ]
+    if prog_ok:
+        cmd.extend(["-stats_period", "0.5", "-progress", prog_file])
+    cmd.extend([
+        "-rw_timeout", "15000000",
+        "-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+        "-user_agent", DEFAULT_UA,
+        "-headers", "Referer: https://y.qq.com/\r\n",
+    ])
+    if ss:
+        cmd.extend(["-ss", ss])
+    cmd.extend(["-i", url, "-vn", "-map", "0:a:0"])
+    if af_filter:
+        cmd.extend(["-af", af_filter])
+    cmd.extend(["-ac", "2", "-ar", "44100", "-f", "s16le", fifo])
+    os.execvp("ffmpeg", cmd)
+
+
+# ---------- 登录 / 状态 ----------
+
+def _get_qq_qr() -> dict:
+    url = (
+        f"https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4"
+        f"&t={random.random()}&daid=383&pt_3rd_aid=100497308"
+    )
+    status, _, set_cookies, body, _ = http_request(
+        url, headers={"Referer": "https://xui.ptlogin2.qq.com/"}, timeout=10, use_proxy=False,
+    )
+    if status != 200 or not body:
+        die("获取 QQ 登录二维码失败", 23)
+    qrsig = ""
+    for sc in set_cookies:
+        m = re.match(r"qrsig=([^;]+)", sc)
+        if m:
+            qrsig = m.group(1)
+            break
+    if not qrsig:
+        die("获取 QQ 二维码 qrsig 失败", 23)
+    return {
+        "key": f"qq:{qrsig}",
+        "mimetype": "image/png",
+        "image_b64": base64.b64encode(body).decode("ascii"),
+    }
+
+
+def _get_wx_qr() -> dict:
+    qr_page = (
+        "https://open.weixin.qq.com/connect/qrconnect?appid=wx48db31d50e334801"
+        "&redirect_uri=https%3A%2F%2Fy.qq.com%2Fportal%2Fwx_redirect.html%3Flogin_type%3D2%26surl%3Dhttps%253A%252F%252Fy.qq.com%252F"
+        "&response_type=code&scope=snsapi_login&state=STATE"
+        "&href=https%3A%2F%2Fy.qq.com%2Fmediastyle%2Fmusic_v17%2Fsrc%2Fcss%2Fpopup_wechat.css#wechat_redirect"
+    )
+    _, _, _, html_bytes, _ = http_request(qr_page, headers={"Referer": "https://y.qq.com/"}, timeout=10, use_proxy=False)
+    html = html_bytes.decode("utf-8", errors="replace")
+    m = re.search(r"/connect/qrcode/([A-Za-z0-9_-]+)", html)
+    if not m:
+        die("获取微信登录二维码 uuid 失败", 23)
+    uuid = m.group(1)
+    status, _, _, img_bytes, _ = http_request(
+        f"https://open.weixin.qq.com/connect/qrcode/{uuid}",
+        headers={"Referer": "https://open.weixin.qq.com/connect/qrconnect"},
+        timeout=10, use_proxy=False,
+    )
+    if status != 200 or not img_bytes:
+        die("下载微信二维码图片失败", 23)
+    return {
+        "key": f"wx:{uuid}",
+        "mimetype": "image/jpeg",
+        "image_b64": base64.b64encode(img_bytes).decode("ascii"),
+    }
+
+
+def _authorize_qq_qr(uin: str, sigx: str) -> dict:
+    chk_qs = urllib.parse.urlencode({
+        "uin": uin, "pttype": "1", "service": "ptqrlogin", "nodirect": "0",
+        "ptsigx": sigx, "s_url": "https://graph.qq.com/oauth2.0/login_jump",
+        "ptlang": "2052", "ptredirect": "100", "aid": "716027609", "daid": "383",
+        "j_later": "0", "low_login_hour": "0", "regmaster": "0", "pt_login_type": "3",
+        "pt_aid": "0", "pt_aaid": "16", "pt_light": "0", "pt_3rd_aid": "100497308",
+    })
+    _, _, set_cookies, _, _ = http_request(
+        f"https://ssl.ptlogin2.graph.qq.com/check_sig?{chk_qs}",
+        headers={"Referer": "https://xui.ptlogin2.qq.com/"},
+        timeout=10, follow_redirects=False, use_proxy=False,
+    )
+    jar: dict[str, str] = {}
+    for sc in set_cookies:
+        kv = sc.split(";", 1)[0].strip()
+        if "=" in kv:
+            k, v = kv.split("=", 1)
+            if v:
+                jar[k.strip()] = v.strip()
+    p_skey = jar.get("p_skey") or ""
+    if not p_skey:
+        raise RuntimeError("QQ check_sig 未返回 p_skey")
+
+    import uuid as uuid_mod
+    form = urllib.parse.urlencode({
+        "response_type": "code",
+        "client_id": "100497308",
+        "redirect_uri": "https://y.qq.com/portal/wx_redirect.html?login_type=1&surl=https://y.qq.com/",
+        "scope": "get_user_info,get_app_friends",
+        "state": "state",
+        "switch": "",
+        "from_ptlogin": "1",
+        "src": "1",
+        "update_auth": "1",
+        "openapi": "1010_1030",
+        "g_tk": str(hash33(p_skey, 5381)),
+        "auth_time": str(int(time.time() * 1000)),
+        "ui": str(uuid_mod.uuid4()),
+    }).encode("utf-8")
+    cookie_hdr = "; ".join(f"{k}={v}" for k, v in jar.items())
+    _, hdrs, _, _, loc_url = http_request(
+        "https://graph.qq.com/oauth2.0/authorize",
+        data=form,
+        headers={
+            "Referer": "https://graph.qq.com/oauth2.0/show",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Cookie": cookie_hdr,
+        },
+        timeout=10, follow_redirects=False, use_proxy=False,
+    )
+    loc = hdrs.get("location") or loc_url or ""
+    m_code = re.search(r"[?&]code=([^&]+)", loc)
+    if not m_code:
+        raise RuntimeError("QQ OAuth 未返回 code")
+    res = post_musicu({
+        "req_0": {
+            "module": "QQConnectLogin.LoginServer",
+            "method": "QQLogin",
+            "param": {"code": m_code.group(1)},
+        }
+    }, comm_extra={"tmeLoginType": 2}, use_cred=False)
+    req0 = res.get("req_0", {})
+    if req0.get("code") != 0:
+        raise RuntimeError(f"QQLogin 失败: code={req0.get('code')}")
+    cred = dict(req0.get("data") or {})
+    cred.setdefault("loginType", 2)
+    cred["updated_at"] = int(time.time())
+    return cred
+
+
+def _authorize_wx_qr(wx_code: str) -> dict:
+    res = post_musicu({
+        "req_0": {
+            "module": "music.login.LoginServer",
+            "method": "Login",
+            "param": {"code": wx_code, "strAppid": "wx48db31d50e334801"},
+        }
+    }, comm_extra={"tmeLoginType": 1}, use_cred=False)
+    req0 = res.get("req_0", {})
+    if req0.get("code") != 0:
+        raise RuntimeError(f"微信 Login 失败: code={req0.get('code')}")
+    cred = dict(req0.get("data") or {})
+    cred.setdefault("loginType", 1)
+    cred["updated_at"] = int(time.time())
+    return cred
+
+
+def _poll_qr_once(key: str) -> tuple[int, dict]:
+    """返回 (exit_code, result_dict)。exit_code: 0=ok, 1=waiting/scanned, 24=expired/refused, 23=err。"""
+    if key.startswith("wx:"):
+        uuid = key[3:]
+        url = f"https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid={urllib.parse.quote(uuid)}&_={int(time.time() * 1000)}"
+        try:
+            _, _, _, body, _ = http_request(url, headers={"Referer": "https://open.weixin.qq.com/"}, timeout=4, use_proxy=False)
+        except Exception as e:
+            if "timed out" in str(e).lower() or isinstance(e, TimeoutError):
+                return 1, {"status": "waiting", "code": 408, "message": "等待微信扫码"}
+            return 23, {"status": "error", "code": -1, "message": f"微信轮询异常: {e}"}
+        txt = body.decode("utf-8", errors="replace")
+        m = re.search(r"window\.wx_errcode=(\d+);window\.wx_code='([^']*)'", txt)
+        if not m:
+            return 23, {"status": "error", "code": -1, "message": "微信轮询响应异常"}
+        code = int(m.group(1))
+        wx_code = m.group(2)
+        if code == 408:
+            return 1, {"status": "waiting", "code": 408, "message": "等待微信扫码"}
+        if code == 404:
+            return 1, {"status": "scanned", "code": 404, "message": "已扫码，请在手机微信上确认"}
+        if code == 402:
+            return 24, {"status": "expired", "code": 402, "message": "二维码已过期"}
+        if code == 403:
+            return 24, {"status": "refused", "code": 403, "message": "已取消授权"}
+        if code == 405 and wx_code:
+            try:
+                cred = _authorize_wx_qr(wx_code)
+                save_cred(cred)
+                return 0, {"status": "ok", "code": 0, "message": "微信登录成功"}
+            except Exception as e:
+                return 23, {"status": "error", "code": -1, "message": str(e)}
+        return 23, {"status": "error", "code": code, "message": f"未知微信状态 code={code}"}
+
+    qrsig = key[3:] if key.startswith("qq:") else key
+    ptqrtoken = hash33(qrsig, 0)
+    qs = urllib.parse.urlencode({
+        "u1": "https://graph.qq.com/oauth2.0/login_jump",
+        "ptqrtoken": str(ptqrtoken),
+        "ptredirect": "0",
+        "h": "1", "t": "1", "g": "1", "from_ui": "1", "ptlang": "2052",
+        "action": f"0-0-{int(time.time() * 1000)}",
+        "js_ver": "20102616", "js_type": "1", "login_sig": "",
+        "pt_uistyle": "40", "aid": "716027609", "daid": "383",
+        "pt_3rd_aid": "100497308", "has_onekey": "1",
+    })
+    try:
+        _, _, _, body, _ = http_request(
+            f"https://ssl.ptlogin2.qq.com/ptqrlogin?{qs}",
+            headers={"Referer": "https://xui.ptlogin2.qq.com/", "Cookie": f"qrsig={qrsig}"},
+            timeout=10, use_proxy=False,
+        )
+    except Exception as e:
+        return 23, {"status": "error", "code": -1, "message": f"QQ轮询异常: {e}"}
+    txt = body.decode("utf-8", errors="replace")
+    m = re.search(r"ptuiCB\((.*?)\)", txt)
+    if not m:
+        return 23, {"status": "error", "code": -1, "message": "QQ轮询响应格式异常"}
+    args = re.findall(r"'((?:\\.|[^'])*)'", m.group(1))
+    if not args or not args[0].isdigit():
+        return 23, {"status": "error", "code": -1, "message": "QQ状态码解析失败"}
+    code = int(args[0])
+    if code == 66:
+        return 1, {"status": "waiting", "code": 66, "message": "等待 QQ 扫码"}
+    if code == 67:
+        return 1, {"status": "scanned", "code": 67, "message": "已扫码，请在手机 QQ 上确认"}
+    if code == 65:
+        return 24, {"status": "expired", "code": 65, "message": "二维码已过期"}
+    if code == 68:
+        return 24, {"status": "refused", "code": 68, "message": "用户拒绝授权"}
+    if code == 0 and len(args) >= 3:
+        m_sigx = re.search(r"[?&]ptsigx=([^&]+)", args[2])
+        m_uin = re.search(r"[?&]uin=([^&]+)", args[2])
+        if not m_sigx or not m_uin:
+            return 23, {"status": "error", "code": -1, "message": "未能提取 QQ ptsigx/uin"}
+        try:
+            cred = _authorize_qq_qr(m_uin.group(1), m_sigx.group(1))
+            save_cred(cred)
+            return 0, {"status": "ok", "code": 0, "message": "QQ 登录成功"}
+        except Exception as e:
+            return 23, {"status": "error", "code": -1, "message": str(e)}
+    return 23, {"status": "error", "code": code, "message": args[4] if len(args) > 4 else f"code={code}"}
+
+
+def cmd_login_qr(args: list[str]):
+    qr_type = (args[0].lower() if args else "qq")
+    if qr_type not in ("qq", "wx"):
+        die("用法: qqmusic-helper login-qr [qq|wx]", 24)
+    obj = _get_wx_qr() if qr_type == "wx" else _get_qq_qr()
+    print(json.dumps(obj))
+
+
+def cmd_login_check(args: list[str]):
+    if not args:
+        die("用法: qqmusic-helper login-check <key>", 24)
+    rc, obj = _poll_qr_once(args[0])
+    print(json.dumps(obj, ensure_ascii=False))
+    sys.exit(rc)
+
+
+def cmd_login(args: list[str]):
+    qr_type = (args[0].lower() if args else "qq")
+    if qr_type not in ("qq", "wx"):
+        die("用法: qqmusic-helper login [qq|wx]", 24)
+    obj = _get_wx_qr() if qr_type == "wx" else _get_qq_qr()
+    img_path = "/tmp/qqmusic_qr.jpg" if qr_type == "wx" else "/tmp/qqmusic_qr.png"
+    with open(img_path, "wb") as f:
+        f.write(base64.b64decode(obj["image_b64"]))
+    label = "微信" if qr_type == "wx" else "QQ"
+    print(f"已生成 QQ音乐 ({label}) 登录二维码，图片已保存至: {img_path}")
+    if shutil.which("qrencode") and qr_type == "wx":
+        # 微信授权页链接可用终端二维码直扫
+        url = f"https://open.weixin.qq.com/connect/confirm?uuid={obj['key'][3:]}"
+        subprocess.run(["qrencode", "-t", "ANSIUTF8", url], check=False)
+    print(f"推荐直接在 Web 管理面板 /admin 中点击「{label}扫码登录」直接扫码；若在终端操作请查看 {img_path} 扫码。")
+    last_msg = ""
+    for _ in range(90):
+        time.sleep(2)
+        rc, res = _poll_qr_once(obj["key"])
+        msg = res.get("message", "")
+        if msg != last_msg:
+            print(msg)
+            last_msg = msg
+        if rc == 0:
+            cmd_login_status()
+            return
+        if rc == 24:
+            sys.exit(24)
+    die("等待扫码超时", 24)
+
+
+def _query_user_info(cred: dict) -> tuple[bool, str, str]:
+    """返回 (valid, nickname, vip_desc)。"""
+    if not cred or not cred.get("musickey"):
+        return False, "", ""
+    uin = str(cred.get("musicid") or cred.get("str_musicid") or "")
+    musickey = str(cred.get("musickey") or "")
+    g_tk = hash33(musickey, 5381)
+    cookie = cred_cookie_header(cred)
+    try:
+        res = post_musicu({
+            "uinfo": {
+                "module": "music.UserInfo.userInfoServer",
+                "method": "GetLoginUserInfo",
+                "param": {},
+            },
+            "vip": {
+                "module": "VipLogin.VipLoginInter",
+                "method": "vip_login_base",
+                "param": {},
+            },
+        }, cred_override=cred)
+        uinfo = res.get("uinfo", {})
+        vip = res.get("vip", {})
+        if uinfo.get("code") == 0:
+            udata = uinfo.get("data") or {}
+            nick = str(udata.get("nickname") or udata.get("nick") or uin or "QQ音乐用户")
+            vdata = vip.get("data") or {}
+            is_svip = bool(vdata.get("is_svip") or vdata.get("super_vip"))
+            is_vip = bool(vdata.get("is_vip") or vdata.get("music_vip") or vdata.get("green_vip"))
+            vip_txt = "超级会员 SVIP" if is_svip else ("绿钻VIP" if is_vip else "普通免费账号")
+            return True, nick, vip_txt
+    except Exception:
+        pass
+
+    # 备用 WEB profile 接口校验
+    if uin:
+        try:
+            url = (
+                f"https://c6.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg"
+                f"?g_tk={g_tk}&format=json&inCharset=utf-8&outCharset=utf-8&notice=0"
+                f"&cid=205360838&needNewCode=0&loginUin={uin}&hostUin=0&userid={uin}&reqfrom=1"
+            )
+            _, _, _, raw, _ = http_request(
+                url, headers={"Referer": "https://y.qq.com/", "Cookie": cookie}, timeout=8,
+            )
+            j = json.loads(raw.decode("utf-8", errors="replace"))
+            if j.get("code") == 0:
+                creator = j.get("data", {}).get("creator") or {}
+                nick = str(creator.get("nick") or uin)
+                vip_txt = "绿钻VIP" if creator.get("isVip") else "普通账号"
+                return True, nick, vip_txt
+        except Exception:
+            pass
+    return False, "", ""
+
+
+def _try_refresh_cred(cred: dict) -> dict | None:
+    if not cred.get("refresh_token") or not cred.get("musickey"):
+        return None
+    ltype = int(cred.get("loginType") or 1)
+    if ltype == 2:
+        param = {
+            "openid": cred.get("openid", ""),
+            "access_token": cred.get("access_token", ""),
+            "refresh_token": cred.get("refresh_token", ""),
+            "expired_in": cred.get("expired_at", 0),
+            "musicid": cred.get("musicid", 0),
+            "musickey": cred.get("musickey", ""),
+            "refresh_key": cred.get("refresh_key", ""),
+            "loginMode": 2,
+        }
+    else:
+        param = {
+            "openid": cred.get("openid", ""),
+            "refresh_token": cred.get("refresh_token", ""),
+            "str_musicid": cred.get("str_musicid") or str(cred.get("musicid") or ""),
+            "musickey": cred.get("musickey", ""),
+            "unionid": cred.get("unionid", ""),
+            "refresh_key": cred.get("refresh_key", ""),
+            "loginMode": 2,
+        }
+    try:
+        res = post_musicu({
+            "req_0": {
+                "module": "music.login.LoginServer",
+                "method": "Login",
+                "param": param,
+            }
+        }, comm_extra={"tmeLoginType": ltype})
+        req0 = res.get("req_0", {})
+        if req0.get("code") == 0 and isinstance(req0.get("data"), dict) and req0["data"].get("musickey"):
+            new_cred = dict(req0["data"])
+            new_cred.setdefault("loginType", ltype)
+            new_cred["updated_at"] = int(time.time())
+            save_cred(new_cred)
+            return new_cred
+    except Exception:
+        pass
+    return None
+
+
+def cmd_login_cookie(args: list[str]):
+    if not args:
+        die("用法: qqmusic-helper login-cookie '<原始 Cookie 字符串>'", 24)
+    raw = " ".join(args).strip().strip("'\"")
+    kv: dict[str, str] = {}
+    for part in re.split(r"[;\n]+", raw):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            kv[k.strip()] = v.strip()
+
+    musickey = kv.get("qm_keyst") or kv.get("qqmusic_key") or kv.get("musickey") or ""
+    uin_raw = kv.get("uin") or kv.get("qqmusic_uin") or kv.get("musicid") or kv.get("wxuin") or ""
+    uin_digits = re.sub(r"\D", "", uin_raw)
+    if not musickey or not uin_digits:
+        die("Cookie 中必须包含 uin (或 qqmusic_uin) 以及 qm_keyst (或 qqmusic_key)", 24)
+
+    ltype = 1 if musickey.startswith("W_X_") else 2
+    if kv.get("tmeLoginType", "").isdigit():
+        ltype = int(kv["tmeLoginType"])
+
+    cred = {
+        "musicid": int(uin_digits),
+        "str_musicid": uin_digits,
+        "musickey": musickey,
+        "encryptUin": kv.get("euin") or "",
+        "loginType": ltype,
+        "updated_at": int(time.time()),
+    }
+    ok, nick, vip_txt = _query_user_info(cred)
+    if not ok:
+        die("提供的 Cookie 无效或已过期 (未能通过 QQ音乐账号校验)", 24)
+    save_cred(cred)
+    print(f"已登录: {nick} ({vip_txt})")
+
+
+def cmd_login_status():
+    cred = load_cred()
+    if not cred:
+        print("未登录 (当前为匿名模式，仅可播部分免费歌曲；支持扫码或导入 Cookie)")
+        sys.exit(1)
+    ok, nick, vip_txt = _query_user_info(cred)
+    if not ok:
+        refreshed = _try_refresh_cred(cred)
+        if refreshed:
+            ok, nick, vip_txt = _query_user_info(refreshed)
+    if ok:
+        print(f"已登录: {nick} ({vip_txt})")
+        sys.exit(0)
+    print("登录已过期或无效，请重新扫码或更新 Cookie")
+    sys.exit(1)
+
+
+def cmd_logout():
+    try:
+        with open(CRED_FILE, "w", encoding="utf-8") as f:
+            f.write("{}\n")
+        print("已清除 QQ音乐登录凭据")
+    except OSError as e:
+        die(f"清除凭据失败: {e}", 24)
+
+
+def cmd_status():
+    proxy = get_proxy()
+    cred = load_cred()
+    try:
+        sips, mis = _vkey_query([CANARY_MID], [f"M500{CANARY_MID}.mp3"])
+        ok = bool(mis and _is_valid_purl(mis[0]) and sips)
+    except Exception as e:
+        print(f"接口异常: {e}", file=sys.stderr)
+        sys.exit(1)
+    login_txt = f"已登录 (uin={cred.get('musicid')})" if cred else "未登录 (匿名)"
+    proxy_txt = f"代理={proxy}" if proxy else "直连"
+    if ok:
+        print(f"QQ音乐 接口健康 (探针曲 {CANARY_MID} → 可播 | {login_txt} | {proxy_txt})")
+        sys.exit(0)
+    print(f"QQ音乐 探针异常 ({login_txt} | {proxy_txt})", file=sys.stderr)
+    sys.exit(1)
+
+
+def usage():
+    sys.stderr.write("""用法: qqmusic-helper <子命令>
+  status                            API 与探针健康检查
+  resolve <链接/ID/歌名> [kind]      智能解析类型与 ID
+  resolve-url <songmid/链接>        解析音频 CDN 直链
+  cover <songmid>                   获取专辑封面图 URL
+  list song|playlist|album|singer|toplist <目标>  列出并预检可播曲目
+  list search-cache                 输出上次搜索缓存
+  search <关键词...>                搜索歌曲 (🔒=受限不可播) 并写缓存
+  stream <songmid> [fifo] [时点]     拉流转 s16le PCM 进 FIFO
+  login [qq|wx]                     交互式扫码登录
+  login-qr [qq|wx]                  生成登录二维码 JSON (管理面板用)
+  login-check <key>                 单次轮询扫码状态
+  login-cookie '<Cookie串>'          导入网页 Cookie 登录
+  login-status                      检查登录态与 VIP 类型
+  logout                            退出登录并清除凭据
+""")
+    sys.exit(24)
+
+
+def main():
+    if len(sys.argv) < 2:
+        usage()
+    sub = sys.argv[1]
+    args = sys.argv[2:]
+    try:
+        if sub == "status":
+            cmd_status()
+        elif sub == "resolve":
+            cmd_resolve(args)
+        elif sub == "resolve-url":
+            cmd_resolve_url(args)
+        elif sub == "cover":
+            cmd_cover(args)
+        elif sub == "list":
+            cmd_list(args)
+        elif sub == "search":
+            cmd_search(args)
+        elif sub == "stream":
+            cmd_stream(args)
+        elif sub == "login":
+            cmd_login(args)
+        elif sub == "login-qr":
+            cmd_login_qr(args)
+        elif sub == "login-check":
+            cmd_login_check(args)
+        elif sub == "login-cookie":
+            cmd_login_cookie(args)
+        elif sub == "login-status":
+            cmd_login_status()
+        elif sub == "logout":
+            cmd_logout()
+        else:
+            usage()
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, RuntimeError, OSError) as e:
+        if sub == "cover":
+            sys.exit(0)
+        die(f"网络或接口异常: {e}", 23)
+
+
+if __name__ == "__main__":
+    main()
