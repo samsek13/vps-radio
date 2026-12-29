@@ -226,7 +226,7 @@ def trim_trailing_silence(
     threshold_db: float = TRAIL_SILENCE_DB,
     max_trim_sec: float = MAX_TRIM_SEC,
 ) -> tuple[list[np.ndarray], int]:
-    """裁去曲尾死寂块，最多裁 max_trim_sec。"""
+    """裁去曲尾死寂块（最多 max_trim_sec），保留 2 块保护尾与 10ms 微淡出防止突切断音。"""
     blks = list(blocks)
     if not blks:
         return [], 0
@@ -239,6 +239,15 @@ def trim_trailing_silence(
             trimmed += 1
         else:
             break
+    if trimmed > 0:
+        end = min(len(blks), end + 2)
+        trimmed = len(blks) - end
+        out = [b.copy() for b in blks[:end]]
+        if out:
+            fade_n = min(BLOCK_SAMPLES, max(1, int(round(0.010 * SAMPLE_RATE))))
+            ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_n, dtype=np.float32)))[:, None]
+            out[-1][-fade_n:] *= ramp
+        return out, trimmed
     return blks[:end], trimmed
 
 
@@ -275,6 +284,15 @@ class FFT2BandCrossover:
         self.ola_low.fill(0.0)
         self.ola_high.fill(0.0)
         self.ola_out.fill(0.0)
+
+    def prime(self, first_block: np.ndarray):
+        """用过渡首个待输出块预热 OLA 状态，精确对齐 1 块延迟并消除 dj_eq 首块凹陷与重播。"""
+        self.reset()
+        if first_block is None or first_block.shape != (self.block_size, CHANNELS):
+            return
+        self.prev_in = first_block.astype(np.float32, copy=True)
+        # 周期 Hann 窗满足 w[n] + w[n+N/2] == 1，用首块预置 ola_out 令首帧严格输出 first_block
+        self.ola_out = (self.prev_in * self.window[self.block_size:]).astype(np.float32, copy=False)
 
     def _dynamic_lowpass_mask(self, cutoff_hz: float) -> np.ndarray:
         fc = float(max(80.0, min(self.sr * 0.48, cutoff_hz)))
@@ -456,7 +474,8 @@ def _is_podcast_meta(meta: dict[str, Any] | None) -> bool:
         return True
     if src == "netease" and (ctx.startswith("podcast") or ctx.startswith("program")):
         return True
-    if src == "playlist" and "xiaoyuzhou:" in str(meta.get("track") or "").lower():
+    trk = str(meta.get("track") or "").lower()
+    if src == "playlist" and ("xiaoyuzhou:" in trk or trk.startswith("xiaoyuzhou\t")):
         return True
     return False
 
@@ -480,10 +499,11 @@ def choose_smart_style(
     if reason in ("skip", "switch") or not standby_ready:
         return "echo", min(dur, 3.6 if reason == "skip" else dur)
 
-    # 3. 自然曲末: 比较尾段平均能量与曲身能量
+    # 3. 自然曲末: 比较真实末尾 2.5s 平均能量与曲身能量
     blks = list(tail_blocks)
     if blks:
-        sample_tail = blks[:min(len(blks), max(4, int(round(1.5 / BLOCK_SEC))))]
+        n_tail = min(len(blks), max(4, int(round(2.5 / BLOCK_SEC))))
+        sample_tail = blks[-n_tail:]
         tail_rms = float(np.mean([block_rms_linear(b) for b in sample_tail]))
     else:
         tail_rms = 0.0
@@ -586,6 +606,7 @@ class BridgeEngine:
         self.echo = StereoDubEcho()
 
         # 当前过渡上下文
+        self.preroll_blocks: deque[np.ndarray] = deque()
         self.outgoing_blocks: deque[np.ndarray] = deque()
         self.outgoing_meta: dict[str, str] = {"source": "", "ctx": "", "track": ""}
         self.outgoing_rms: float = 0.0
@@ -599,6 +620,8 @@ class BridgeEngine:
         self.vinyl_pos: int = 0
         self.wash_elapsed_blocks: int = 0
         self.wash_started_from_sp: bool = False
+        self._dj_eq_primed: bool = False
+        self.last_rendered_block: np.ndarray = ZERO_BLOCK.copy()
 
         # 淡出上下文 (seek / pause / stop / idle)
         self.fade_blocks: deque[np.ndarray] = deque()
@@ -824,6 +847,7 @@ class BridgeEngine:
             style = mode
             eff_dur = target_dur
 
+        self.preroll_blocks.clear()
         self.outgoing_blocks = deque(outgoing_blocks)
         self.outgoing_meta = dict(outgoing_meta)
         self.outgoing_rms = float(outgoing_rms)
@@ -839,6 +863,7 @@ class BridgeEngine:
         self.echo.reset()
         self.vinyl_blocks = []
         self.vinyl_pos = 0
+        self._dj_eq_primed = False
 
         if style == "off":
             self.bridge_total_blocks = max(1, int(round(OFF_RAMP_SEC / BLOCK_SEC)))
@@ -850,6 +875,16 @@ class BridgeEngine:
             tot = max(2, int(round(eff_dur / BLOCK_SEC)))
             if len(self.outgoing_blocks) > 0:
                 if style in ("crossfade", "dj_eq"):
+                    # 自然过渡时若尾缓冲长于目标桥接时长，先顺播多余前段，再对真正的最后 tot 块混音
+                    if reason == "natural" and standby_ready and len(self.outgoing_blocks) > tot:
+                        max_preroll = int(round(3.0 / BLOCK_SEC))
+                        excess = min(max_preroll, len(self.outgoing_blocks) - tot)
+                        for _ in range(excess):
+                            self.preroll_blocks.append(self.outgoing_blocks.popleft())
+                        if len(self.outgoing_blocks) > tot:
+                            drop_n = len(self.outgoing_blocks) - tot
+                            for _ in range(drop_n):
+                                self.outgoing_blocks.popleft()
                     tot = min(tot, max(2, len(self.outgoing_blocks)))
                 elif style == "echo":
                     tot = min(tot, max(2, len(self.outgoing_blocks) + int(round(2.5 / BLOCK_SEC))))
@@ -862,6 +897,12 @@ class BridgeEngine:
         else:
             # 无出曲尾音也无入曲首帧: 切为 playing 等待入曲首帧
             self.state = "playing" if incoming_name else "idle"
+
+    def _prime_dj_eq_if_needed(self):
+        if self.bridge_style == "dj_eq" and not self.preroll_blocks and not self._dj_eq_primed:
+            first_a = self.outgoing_blocks.popleft() if self.outgoing_blocks else ZERO_BLOCK
+            self.xo_a.prime(first_a)
+            self._dj_eq_primed = True
 
     def _enter_bridging_with_loudness(self, inc_deck: DeckState | None, incoming_is_sp: bool):
         if self.config["loudness_match"]:
@@ -877,6 +918,7 @@ class BridgeEngine:
             self.current_gain = 1.0
         rel_blocks = max(1, int(round(LOUDNESS_RELEASE_SEC / BLOCK_SEC)))
         self.gain_target_release_step = (1.0 - self.current_gain) / rel_blocks
+        self._prime_dj_eq_if_needed()
         self.state = "bridging"
 
     def _record_bridge_done(self, duration_blocks: int):
@@ -1075,13 +1117,18 @@ class BridgeEngine:
         if cmd == "cancel":
             name = str(msg.get("deck") or "").strip()
             gen = msg.get("gen")
+            # 铁律: cancel 绝不允许重置当前活跃卡座，仅允许取消备用卡座且需匹配合法代次
             if name in ("a", "b"):
+                if name == self.active_name:
+                    log(f"忽略针对活跃卡座 Deck {name.upper()} 的 cancel 请求 (gen={gen})")
+                    return
+                if name != self.standby_name:
+                    return
                 d = self.decks[name]
-                if gen is None or not d.gen or int(gen) == d.gen:
+                if gen is None or (d.gen > 0 and int(gen) == d.gen):
                     d.reset()
-                    if self.standby_name == name:
-                        self.standby_name = ""
-            elif self.standby_name in ("a", "b"):
+                    self.standby_name = ""
+            elif self.standby_name in ("a", "b") and self.standby_name != self.active_name:
                 self.decks[self.standby_name].reset()
                 self.standby_name = ""
             return
@@ -1100,6 +1147,7 @@ class BridgeEngine:
             if self.standby_name in ("a", "b"):
                 self.decks[self.standby_name].reset()
                 self.standby_name = ""
+            self.preroll_blocks.clear()
             self.outgoing_blocks.clear()
             self.current_gain = 1.0
             self.gain_target_release_step = 0.0
@@ -1177,6 +1225,7 @@ class BridgeEngine:
             if self.standby_name in ("a", "b"):
                 self.decks[self.standby_name].reset()
                 self.standby_name = ""
+            self.preroll_blocks.clear()
             self.outgoing_blocks.clear()
             self.active_name = ""
             if tail:
@@ -1282,6 +1331,14 @@ class BridgeEngine:
             return d.blocks.popleft()
         return None
 
+    def _push_front_incoming_block(self, blk: np.ndarray):
+        if self.incoming_is_sp:
+            self.sp_lookahead.appendleft(blk)
+            return
+        d = self.decks.get(self.incoming_name)
+        if d is not None:
+            d.blocks.appendleft(blk)
+
     def _release_gain(self, block: np.ndarray) -> np.ndarray:
         if abs(self.current_gain - 1.0) < 1e-4:
             self.current_gain = 1.0
@@ -1299,7 +1356,10 @@ class BridgeEngine:
 
     def _render_bridge_block(self) -> np.ndarray:
         n_tot = max(1, self.bridge_total_blocks)
-        p = min(1.0, self.bridge_pos / float(max(1, n_tot - 1))) if n_tot > 1 else 1.0
+        p0 = self.bridge_pos / float(n_tot)
+        p1 = min(1.0, (self.bridge_pos + 1) / float(n_tot))
+        p = 0.5 * (p0 + p1)
+        p_vec = np.linspace(p0, p1, BLOCK_SAMPLES, dtype=np.float32)[:, None]
         style = self.bridge_style
 
         if style == "vinyl":
@@ -1310,12 +1370,8 @@ class BridgeEngine:
                 in_b = ZERO_BLOCK
             else:
                 in_b = in_b * float(self.current_gain)
-            # 刹车前 45% 仅保留黑胶减速，随后 55% 柔和拉起 B 曲
-            if p < 0.45:
-                mix = out_a
-            else:
-                bp = (p - 0.45) / 0.55
-                mix = out_a * (1.0 - bp * 0.4) + in_b * math.sin(bp * math.pi * 0.5)
+            bp_vec = np.clip((p_vec - 0.45) / 0.55, 0.0, 1.0)
+            mix = out_a * (1.0 - bp_vec * 0.4) + in_b * np.sin(bp_vec * (math.pi * 0.5))
             self.bridge_pos += 1
             if self.bridge_pos >= n_tot:
                 self._record_bridge_done(self.bridge_pos)
@@ -1324,18 +1380,18 @@ class BridgeEngine:
             return soft_clip(mix)
 
         out_a = self.outgoing_blocks.popleft() if self.outgoing_blocks else ZERO_BLOCK
-        in_b = self._pop_incoming_block()
-        if in_b is None:
+        in_b_raw = self._pop_incoming_block()
+        if in_b_raw is None:
             in_b = ZERO_BLOCK
         else:
-            in_b = in_b * float(self.current_gain)
+            in_b = in_b_raw * float(self.current_gain)
 
         if style == "off":
-            # 15ms 防爆音微斜坡
-            mix = out_a * (1.0 - p) + in_b * p
+            # 15ms 采样级防爆音微斜坡
+            mix = out_a * (1.0 - p_vec) + in_b * p_vec
         elif style == "crossfade":
-            g_a = math.cos(p * math.pi * 0.5)
-            g_b = math.sin(p * math.pi * 0.5)
+            g_a = np.cos(p_vec * (math.pi * 0.5))
+            g_b = np.sin(p_vec * (math.pi * 0.5))
             mix = out_a * g_a + in_b * g_b
         elif style == "dj_eq":
             # 中高频提前切入 B, 0.45~0.60 干净交换低频, 末段 A 高频扫频低通 (14kHz -> 450Hz)
@@ -1355,22 +1411,28 @@ class BridgeEngine:
 
             proc_a = self.xo_a.process_weighted(out_a, low_gain=a_lo, high_gain=a_hi, lpf_cutoff_hz=lpf_hz)
             proc_b = self.xo_b.process_weighted(in_b, low_gain=b_lo, high_gain=b_hi, lpf_cutoff_hz=None)
+            # 末块将 A 轨平滑衰减归零；同时桥接结束时会把滞留在 xo_b.prev_in 的末块 B 放回队头以实现零丢块无缝衔接
+            if self.bridge_pos >= n_tot - 1:
+                proc_a = proc_a * np.linspace(1.0, 0.0, BLOCK_SAMPLES, dtype=np.float32)[:, None]
             mix = proc_a + proc_b
         elif style == "echo":
-            # 前 40% 将出曲喂入 Dub 回声，后 60% 切断干声让湿尾随 B 淡入自然消散
-            dry_a_gain = max(0.0, 1.0 - p / 0.35) if p < 0.35 else 0.0
+            # 前 40% 将出曲喂入 Dub 回声，后 60% 切断干声让湿尾随 B 采样级淡入自然消散
+            dry_a_vec = np.clip(1.0 - p_vec / 0.35, 0.0, 1.0)
             feed_gain = 1.0 if p < 0.40 else 0.0
             wet_gain = 0.78 * (1.0 - p * 0.65)
             echo_tail = self.echo.process(out_a, feed_gain=feed_gain, wet_gain=wet_gain)
-            b_gain = math.sin(min(1.0, max(0.0, (p - 0.12) / 0.88)) * math.pi * 0.5)
-            mix = out_a * dry_a_gain + echo_tail + in_b * b_gain
+            bp_vec = np.clip((p_vec - 0.12) / 0.88, 0.0, 1.0)
+            b_gain_vec = np.sin(bp_vec * (math.pi * 0.5))
+            mix = out_a * dry_a_vec + echo_tail + in_b * b_gain_vec
         else:
-            g_a = math.cos(p * math.pi * 0.5)
-            g_b = math.sin(p * math.pi * 0.5)
+            g_a = np.cos(p_vec * (math.pi * 0.5))
+            g_b = np.sin(p_vec * (math.pi * 0.5))
             mix = out_a * g_a + in_b * g_b
 
         self.bridge_pos += 1
         if self.bridge_pos >= n_tot:
+            if style == "dj_eq" and in_b_raw is not None:
+                self._push_front_incoming_block(in_b_raw)
             self._record_bridge_done(self.bridge_pos)
             self.outgoing_blocks.clear()
             self.state = "playing"
@@ -1378,19 +1440,26 @@ class BridgeEngine:
 
     def render_block(self) -> np.ndarray:
         """合成并返回一个 (1024, 2) float32 输出音频块。"""
+        out = self._render_block_inner()
+        self.last_rendered_block = out.copy()
+        return out
+
+    def _render_block_inner(self) -> np.ndarray:
         if self.state == "idle":
             return ZERO_BLOCK
 
         if self.state == "fade_out":
             src = self.fade_blocks.popleft() if self.fade_blocks else ZERO_BLOCK
-            p = min(1.0, (self.fade_pos + 1) / float(max(1, self.fade_total)))
-            gain = math.cos(p * math.pi * 0.5)
+            n_ft = float(max(1, self.fade_total))
+            p0 = self.fade_pos / n_ft
+            p1 = min(1.0, (self.fade_pos + 1) / n_ft)
+            gain_vec = np.cos(np.linspace(p0, p1, BLOCK_SAMPLES, dtype=np.float32) * (math.pi * 0.5))[:, None]
             self.fade_pos += 1
             if self.fade_pos >= self.fade_total:
                 if self.fade_clear_active:
                     self.active_name = ""
                 self.state = self.fade_next_state
-            return soft_clip(src * gain)
+            return soft_clip(src * gain_vec)
 
         if self.state == "wash_wait":
             inc_deck = self.decks.get(self.incoming_name)
@@ -1417,6 +1486,11 @@ class BridgeEngine:
             return soft_clip(out_a * max(0.0, 1.0 - wp * 0.8))
 
         if self.state == "bridging":
+            if self.preroll_blocks:
+                blk = self.preroll_blocks.popleft()
+                if not self.preroll_blocks:
+                    self._prime_dj_eq_if_needed()
+                return soft_clip(blk)
             return self._render_bridge_block()
 
         # state == "playing"

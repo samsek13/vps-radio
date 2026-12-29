@@ -288,7 +288,7 @@ alloc_deck_fifo() {
     local f
     f="$(mktemp -u /tmp/radiod.deck_${dk}_${DECK_GEN}.XXXXXX.fifo)"
     mkfifo "$f" || return 1
-    printf '%s' "$f"
+    ALLOC_FIFO="$f"
 }
 
 remove_fifo_silent() {
@@ -699,6 +699,7 @@ stop_source() {
         ACTIVE_FIFO=""
     fi
     SKIP_SPOTIFY_PAUSE_ON_STOP=0
+    IN_SEEK=0; SEEK_RETRY_SS=""; SEEK_RETRIED_ONCE=0
     reset_ffmpeg_progress
     SRC_PID=""; SRC_NAME="none"; SRC_FILE=""
     PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0
@@ -709,6 +710,20 @@ stop_source() {
 }
 
 # ---------- 统一双卡座曲目拉起与预载 (Pre-Cueing) ----------
+format_entry_label() {
+    local sname="$1" entry="$2"
+    if [ "$sname" = "playlist" ]; then
+        local _ss="" _si="" _st=""
+        IFS=$'\t' read -r _ss _si _st <<< "$entry"
+        [ -z "$_st" ] && _st="$_si"
+        printf '[%s] %s' "$_ss" "$_st"
+    elif [ "$sname" = "file" ] || [ "$sname" = "folder" ]; then
+        basename "$entry"
+    else
+        printf '%s' "${entry#* }"
+    fi
+}
+
 spawn_track_to_deck() {
     # spawn_track_to_deck <src_name> <entry> <deck> <role:active|standby> [ss] [reason]
     # 成功后设置全局变量: SPAWN_PID SPAWN_FIFO SPAWN_GEN
@@ -717,7 +732,8 @@ spawn_track_to_deck() {
     local ss_args=() af_args=() af_str=""
     SPAWN_PID=""; SPAWN_FIFO=""; SPAWN_GEN=0
 
-    fifo="$(alloc_deck_fifo "$dk")" || return 1
+    alloc_deck_fifo "$dk" || return 1
+    fifo="$ALLOC_FIFO"
     gen="$DECK_GEN"
     prog_f="$(deck_prog_file "$dk")"
     dur_f="$(deck_dur_file "$dk")"
@@ -830,9 +846,12 @@ spawn_track_to_deck() {
 
 launch_active_track_cmd() {
     # launch_active_track_cmd <src_name> <entry> [ss] [reason]
-    # 供所有 start_*_track 复用: 启用桥接时自动轮换 A/B 卡座并分轨软链进度文件
+    # 供所有 start_*_track 复用: 启用桥接时先清理旧预载防卡座碰撞，再轮换 A/B 卡座并分轨软链进度文件
     local sname="$1" entry="$2" ss="${3:-}" reason="${4:-natural}"
     if [ "$BRIDGE_ENABLED" = 1 ]; then
+        if [ -n "${NEXT_PID:-}" ] || [ "${NEXT_READY:-0}" = 1 ]; then
+            cancel_precue
+        fi
         local old_dk="$ACTIVE_DECK" old_fifo="$ACTIVE_FIFO"
         ACTIVE_DECK="$(deck_other "$ACTIVE_DECK")"
         if spawn_track_to_deck "$sname" "$entry" "$ACTIVE_DECK" "active" "$ss" "$reason"; then
@@ -927,14 +946,15 @@ maybe_precue_next() {
     cur_pos="$(calc_live_pos_sec)"
     sp="$(get_play_speed)"
     get_bridge_settings
-    # 实播剩余秒数 = (总时长 - 已播) / 倍速
+    # 实播剩余秒数 = (总时长 - 已播) / 倍速; 收紧提前量至 BRIDGE_DUR + 9.5s 避免备用卡座背压暂停逼近 helper 15s 超时
     rem_sec="$(awk -v d="$dur_sec" -v c="$cur_pos" -v s="$sp" 'BEGIN { if (s <= 0) s = 1.0; printf "%.1f", (d - c) / s }' 2>/dev/null || echo "999")"
-    win_sec="$(awk -v b="$BRIDGE_DUR" 'BEGIN { printf "%.1f", b + 14.0 }' 2>/dev/null || echo "19.0")"
+    win_sec="$(awk -v b="$BRIDGE_DUR" 'BEGIN { printf "%.1f", b + 9.5 }' 2>/dev/null || echo "14.5")"
     awk -v r="$rem_sec" -v w="$win_sec" 'BEGIN { exit !(r <= w && r >= 2.0) }' 2>/dev/null || return 0
 
     compute_next_candidate || return 0
-    local standby_dk
+    local standby_dk cand_lbl
     standby_dk="$(deck_other "$ACTIVE_DECK")"
+    cand_lbl="$(format_entry_label "$SRC_NAME" "$CAND_ENTRY")"
     if spawn_track_to_deck "$SRC_NAME" "$CAND_ENTRY" "$standby_dk" "standby" "" "natural"; then
         NEXT_PID="$SPAWN_PID"
         NEXT_DECK="$standby_dk"
@@ -945,7 +965,7 @@ maybe_precue_next() {
         NEXT_ENTRY="$CAND_ENTRY"
         NEXT_READY=1
         NEXT_EOF=0
-        log "预载下一曲 -> Deck ${standby_dk^^} ($SRC_NAME #$((CAND_IDX + 1)): ${CAND_ENTRY#* }, rem=${rem_sec}s)"
+        log "预载下一曲 -> Deck ${standby_dk^^} ($SRC_NAME #$((CAND_IDX + 1)): $cand_lbl, rem=${rem_sec}s)"
     fi
 }
 
@@ -986,12 +1006,14 @@ promote_precue() {
     link_active_deck_progress "$ACTIVE_DECK"
     bridge_json_send "cmd=promote" "deck=$ACTIVE_DECK" "gen=$ACTIVE_GEN" "reason=$reason"
     remove_fifo_silent "$old_fifo"
+    local _plbl
+    _plbl="$(format_entry_label "$SRC_NAME" "$NEXT_ENTRY")"
     NEXT_PID=""; NEXT_DECK=""; NEXT_GEN=0; NEXT_FIFO=""
     NEXT_IDX=-1; NEXT_SRC=""; NEXT_ENTRY=""; NEXT_READY=0; NEXT_EOF=0
     PRECUE_TRIED=0; PRECUE_SKIP_IDX=""
     clear_resume_checkpoint
     write_state; write_last
-    log "无缝提升预载曲目 -> Deck ${ACTIVE_DECK^^} ($SRC_NAME #$((PLAY_IDX + 1)): ${SRC_FILE#* }) [reason=$reason]"
+    log "无缝提升预载曲目 -> Deck ${ACTIVE_DECK^^} ($SRC_NAME #$((PLAY_IDX + 1)): $_plbl) [reason=$reason]"
     return 0
 }
 
@@ -3621,6 +3643,13 @@ while true; do
             FAIL_COUNT=$((FAIL_COUNT + 1))
         else
             FAIL_COUNT=0
+        fi
+
+        # 仅 8s 内非自然异常退出保留 IN_SEEK 走断点重试；自然结束/切歌/超时一律先清零以便正常进入 promote_precue
+        if [ "$rc" -eq 0 ] || [ "$SKIP_PENDING" = 1 ] || [ $((now - ${SEEK_TIME:-0})) -gt 8 ]; then
+            IN_SEEK=0
+            SEEK_RETRY_SS=""
+            SEEK_RETRIED_ONCE=0
         fi
 
         # 若当前是自然结束或 skip 且预载卡座已就绪，直接无缝提升！

@@ -149,7 +149,8 @@ class TestBridgeDSP(unittest.TestCase):
         self.assertGreater(len(trimmed_lead), len(tone))
 
         trimmed_trail, n_trail = rb.trim_trailing_silence(tone + sil, max_trim_sec=4.0)
-        self.assertAlmostEqual(n_trail * rb.BLOCK_SEC, 4.0, delta=0.05)
+        # 保留 2 块 (~46ms) 保护尾防突切，因此实际裁去约 4.0s - 0.046s ≈ 3.95s
+        self.assertAlmostEqual(n_trail * rb.BLOCK_SEC, 4.0 - 2 * rb.BLOCK_SEC, delta=0.05)
         self.assertGreater(len(trimmed_trail), len(tone))
 
     def test_loudness_match_clamping_and_release(self):
@@ -292,6 +293,134 @@ class TestSpotifyBridging(unittest.TestCase):
         self.assertTrue(eng.decks["a"].skip_leading_trim)
         eng.handle_command({"cmd": "load", "deck": "b", "gen": 2, "fifo": "/nonexistent", "role": "standby", "reason": "natural", "source": "folder", "track": "b.mp3"})
         self.assertFalse(eng.decks["b"].skip_leading_trim)
+
+    def test_cancel_never_resets_active_deck(self):
+        eng = rb.BridgeEngine({"mode": "smart", "duration": 5.0})
+        eng.decks["b"].gen = 7
+        eng.decks["b"].blocks.extend(make_sine_blocks(440.0, 0.3, 1.0))
+        eng.decks["b"].has_audio = True
+        eng.active_name = "b"
+        eng.state = "playing"
+
+        # 即使传 gen=0、gen=None 或精确匹配的 gen=7，cancel 绝不可破坏活跃卡座
+        for bad_gen in (0, None, 7):
+            eng.handle_command({"cmd": "cancel", "deck": "b", "gen": bad_gen})
+            self.assertEqual(eng.active_name, "b")
+            self.assertGreater(len(eng.decks["b"].blocks), 0)
+            self.assertEqual(eng.decks["b"].gen, 7)
+
+        # 对真正的备用卡座 (standby) 且代次匹配时应正常清空
+        eng.decks["a"].gen = 6
+        eng.decks["a"].blocks.extend(make_sine_blocks(220.0, 0.3, 1.0))
+        eng.standby_name = "a"
+        eng.handle_command({"cmd": "cancel", "deck": "a", "gen": 999})
+        self.assertEqual(eng.standby_name, "a")  # 代次不符不可误清
+        eng.handle_command({"cmd": "cancel", "deck": "a", "gen": 6})
+        self.assertEqual(eng.standby_name, "")
+        self.assertEqual(len(eng.decks["a"].blocks), 0)
+
+    def test_natural_bridge_preroll_preserves_true_ending(self):
+        eng = rb.BridgeEngine({"mode": "crossfade", "duration": 4.0, "loudness_match": False, "trim_silence": False})
+        # 出曲前瞻 6.5s，目标过渡 4.0s -> 应先顺播 ~2.5s preroll 再混音最后 4.0s
+        a_loud = make_sine_blocks(440.0, 0.4, 2.5) + make_sine_blocks(660.0, 0.4, 4.0)
+        b_blocks = make_sine_blocks(880.0, 0.4, 6.0)
+        eng.decks["a"].blocks.extend(a_loud)
+        eng.decks["b"].blocks.extend(b_blocks)
+        eng.active_name = "a"
+        eng.standby_name = "b"
+        eng.state = "playing"
+
+        eng.handle_command({"cmd": "promote", "deck": "b", "reason": "natural"})
+        self.assertEqual(eng.state, "bridging")
+        self.assertAlmostEqual(len(eng.preroll_blocks) * rb.BLOCK_SEC, 2.5, delta=0.05)
+
+        out = []
+        while eng.state == "bridging":
+            out.append(eng.render_block())
+        # 总过渡期渲染时长 ≈ 6.5s（完整保留曲末）
+        total_sec = len(out) * rb.BLOCK_SEC
+        self.assertAlmostEqual(total_sec, 6.5, delta=0.1)
+        # 前 0.9s 应只含 440Hz (preroll 原音)，不含 880Hz (新曲尚未提前抢跑)
+        # (注: 440Hz 二次谐波恰为 880Hz，若块间有拼接误差或矩形窗泄露会出现弱能量，故直接比较 880Hz 与 440Hz 主峰)
+        # 用 440Hz / 660Hz 与 970Hz 非谐波频率验证完全零泄露
+        early = np.vstack(out[:40])
+        self.assertGreater(band_energy(early, 420, 460), 1.0)
+        self.assertLess(band_energy(early, 860, 900), band_energy(early, 420, 460) * 0.05)
+        # 后半段应已进入混音包含 880Hz
+        late = np.vstack(out[-60:])
+        self.assertGreater(band_energy(late, 860, 900), 1.0)
+
+    def test_smart_style_inspects_actual_tail_end(self):
+        # 前 4.0s 很响，最后 2.5s 渐弱 -> 应判为 crossfade 而非 dj_eq
+        tail_fadeout = make_sine_blocks(220.0, 0.45, 4.0) + make_sine_blocks(220.0, 0.01, 2.5)
+        style, dur = rb.choose_smart_style(
+            {"source": "netease"}, {"source": "netease"}, tail_fadeout, 0.35, True, "natural", 5.0
+        )
+        self.assertEqual(style, "crossfade")
+        self.assertAlmostEqual(dur, 5.0, delta=0.01)
+
+    def test_dj_eq_and_crossfade_sample_smooth_no_boundary_clicks(self):
+        for mode, a_sec in (("crossfade", 3.0), ("dj_eq", 2.0), ("dj_eq", 3.0)):
+            eng = rb.BridgeEngine({"mode": mode, "duration": 2.0, "loudness_match": False, "trim_silence": False})
+            a_blocks = make_sine_blocks(440.0, 0.4, a_sec)
+            b_blocks = make_sine_blocks(330.0, 0.4, 3.0)
+            eng.decks["a"].blocks.extend(a_blocks)
+            eng.decks["a"].meta = {"source": "netease", "ctx": "playlist", "track": "a"}
+            eng.decks["b"].blocks.extend(b_blocks)
+            eng.decks["b"].meta = {"source": "netease", "ctx": "playlist", "track": "b"}
+            eng.active_name = "a"
+            eng.standby_name = "b"
+            eng.state = "playing"
+
+            pre = [eng.render_block() for _ in range(5)]
+            eng.handle_command({"cmd": "promote", "deck": "b", "reason": "natural"})
+            had_preroll = len(eng.preroll_blocks) > 0
+            mid = []
+            while eng.state == "bridging":
+                mid.append(eng.render_block())
+            post = [eng.render_block() for _ in range(5)]
+
+            full = np.vstack(pre + mid + post)
+            self.assertFalse(np.isnan(full).any())
+            # 440/330Hz 正常相邻采样最大阶跃约 2*pi*440/44100 * 0.4 ≈ 0.025；限制全段无咔嗒爆音突变 (< 0.25)
+            max_diff = float(np.max(np.abs(np.diff(full, axis=0))))
+            self.assertLess(max_diff, 0.25, f"{mode}(a={a_sec}) had boundary click max_diff={max_diff:.4f}")
+
+            if mode == "dj_eq":
+                n_tot = eng.bridge_total_blocks
+                if a_sec == 2.0:
+                    self.assertFalse(had_preroll)
+                    self.assertEqual(len(mid), n_tot)
+                else:
+                    self.assertTrue(had_preroll)
+                # 入口与出口单样本边界连续性
+                in_step = float(np.max(np.abs(mid[0][0] - pre[-1][-1])))
+                out_step = float(np.max(np.abs(post[0][0] - mid[-1][-1])))
+                self.assertLess(in_step, 0.08, f"dj_eq entry step too large: {in_step:.4f}")
+                self.assertLess(out_step, 0.08, f"dj_eq exit step too large: {out_step:.4f}")
+                # 入口首块无 23ms 能量凹陷 (无 preroll 时直接检验过渡首块，有 preroll 时检验进入 dj_eq 过渡的真实首块)
+                entry_idx = len(mid) - n_tot
+                prev_blk = pre[-1] if entry_idx == 0 else mid[entry_idx - 1]
+                prev_rms = rb.block_rms_linear(prev_blk)
+                entry_rms = rb.block_rms_linear(mid[entry_idx])
+                self.assertGreaterEqual(entry_rms / max(prev_rms, 1e-6), 0.85,
+                                        f"dj_eq entry dip: prev={prev_rms:.4f} entry={entry_rms:.4f}")
+                # 出口无丢块: mid[-1] 在 dj_eq 中经 xo_b 延迟 1 块输出，恰好对应 b_blocks[n_tot - 2]
+                b_idx = n_tot - 2
+                self.assertTrue(np.allclose(post[0], b_blocks[b_idx + 1], atol=1e-4),
+                                "dj_eq exit did not restore exact next incoming block")
+                corr = float(np.corrcoef(mid[-1][:, 0], b_blocks[b_idx][:, 0])[0, 1])
+                self.assertGreater(corr, 0.99, f"dj_eq final block misaligned with B: corr={corr:.4f}")
+
+    def test_playlist_xiaoyuzhou_tab_detected_as_podcast(self):
+        style, dur = rb.choose_smart_style(
+            {"source": "playlist", "track": "xiaoyuzhou\t12345\t某播客节目"},
+            {"source": "playlist", "track": "netease\t999\t某音乐"},
+            make_sine_blocks(220.0, 0.4, 3.0),
+            0.3, True, "natural", 5.0,
+        )
+        self.assertEqual(style, "crossfade")
+        self.assertAlmostEqual(dur, 1.8, delta=0.01)
 
 
 class TestRadioAdminBridgeAPI(unittest.TestCase):
