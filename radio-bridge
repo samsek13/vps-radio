@@ -1,0 +1,1653 @@
+#!/usr/bin/env python3
+"""radio-bridge — VPS Radio 全音源实时双卡座音频桥接引擎 (Python 3.12 + NumPy)
+
+职责:
+1. 作为 AUDIO_FIFO (总线 ffmpeg -re 输入端) 的唯一常驻写者, 结合 FIONREAD 维持浅稳态水位 (~110-140ms),
+   永不断粮、无时钟漂移, 覆盖全部 12 种音源 (含 Spotify Connect / librespot)。
+2. 维护 Deck A / Deck B 双非 Spotify 卡座前瞻缓冲 (bridge_sec + 1.5s) 与预测式预载 (Pre-Cueing),
+   兼容 >2h 分段接力重开 FIFO (真正结束由 radiod.sh 发 eof 通知)。
+3. 维护独立 Spotify 前瞻缓冲 (librespot pipe 后端按背压推送):
+   - spotify_bridge=true 且 mode!=off 时以 1.20x 平滑蓄水至 min(bridge_sec + 1.0, 7.0)s 后锁定 1.00x;
+   - end_of_track 冻结尾音承接新曲实现真正双轨混音;
+   - 手动 track_changed 截短尾音至 min(bridge_sec, 1.8)s 快速桥接;
+   - seeked 执行 0.22s 微淡化并丢弃陈旧前瞻; paused/stopped 执行 0.35s 柔淡出。
+4. 内置 6 种纯 NumPy 向量化 DSP 桥接模式: smart / crossfade / dj_eq / echo / vinyl / off。
+5. 通过 Unix DGRAM /run/radiod/bridge.sock (0666) 接受 radiod.sh / spotify-event / radio-admin 热控,
+   并每 0.5s 或状态变化时原子写入 /run/radiod/bridge.state (0644)。
+"""
+from collections import deque
+import errno
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+import json
+import math
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+from typing import Any
+
+import numpy as np
+
+# ============================================================
+# 1. 常量与默认配置
+# ============================================================
+SAMPLE_RATE = 44100
+CHANNELS = 2
+SAMPLE_WIDTH = 2  # s16le
+BYTES_PER_FRAME = CHANNELS * SAMPLE_WIDTH  # 4
+BYTES_PER_SEC = SAMPLE_RATE * BYTES_PER_FRAME  # 176400
+BLOCK_SAMPLES = 1024
+BLOCK_BYTES = BLOCK_SAMPLES * BYTES_PER_FRAME  # 4096 (<= PIPE_BUF, ~23.22ms)
+BLOCK_SEC = BLOCK_SAMPLES / SAMPLE_RATE
+
+VALID_MODES = ("smart", "crossfade", "dj_eq", "echo", "vinyl", "off")
+MIN_DURATION = 1.0
+MAX_DURATION = 12.0
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "mode": "smart",
+    "duration": 5.0,
+    "spotify_bridge": True,
+    "trim_silence": True,
+    "loudness_match": True,
+}
+
+BRIDGE_CONFIG_PATH = os.environ.get("BRIDGE_CONFIG", "/var/lib/radiod/bridge_config.json")
+BRIDGE_SOCK_PATH = os.environ.get("BRIDGE_SOCK", "/run/radiod/bridge.sock")
+BRIDGE_STATE_PATH = os.environ.get("BRIDGE_STATE", "/run/radiod/bridge.state")
+IDLE_FLAG_PATH = os.environ.get("IDLE_FLAG", "/run/radiod/idle.on")
+
+# FIONREAD 水位阈值 (面向 64KB 轻量 AUDIO_FIFO)
+FIONREAD = 0x541B
+OUT_WATER_HIGH = 24576   # ~139ms: 正常播放期保持低于此水位立即写一块 4096B
+OUT_IDLE_LOW = 16384     # ~93ms: 待机浅静音保活水位
+
+ZERO_BLOCK = np.zeros((BLOCK_SAMPLES, CHANNELS), dtype=np.float32)
+ZERO_PCM = b"\x00" * BLOCK_BYTES
+
+# 静音检测与裁剪阈值
+LEAD_SILENCE_DB = -46.0
+TRAIL_SILENCE_DB = -44.0
+MAX_TRIM_SEC = 4.0
+
+# 淡化/洗尾时长
+SEEK_FADE_SEC = 0.22
+PAUSE_FADE_SEC = 0.35
+IDLE_FADE_SEC = 0.30
+OFF_RAMP_SEC = 0.015
+WASH_WAIT_MAX_SEC = 4.5
+LOUDNESS_RELEASE_SEC = 4.0
+MIN_SP_BRIDGE_RATE = 1.00
+MAX_SP_PREFILL_RATE = 1.20
+
+
+def log(msg: str):
+    sys.stderr.write(f"radiod: [bridge] {msg}\n")
+    sys.stderr.flush()
+
+
+def normalize_config(raw: dict[str, Any] | None, base: dict[str, Any] | None = None) -> dict[str, Any]:
+    cfg = dict(base if base is not None else DEFAULT_CONFIG)
+    if not isinstance(raw, dict):
+        return cfg
+    if "mode" in raw and raw["mode"] is not None:
+        m = str(raw["mode"]).strip().lower()
+        if m in VALID_MODES:
+            cfg["mode"] = m
+    if "duration" in raw and raw["duration"] is not None:
+        try:
+            d = float(raw["duration"])
+            if math.isfinite(d):
+                cfg["duration"] = round(max(MIN_DURATION, min(MAX_DURATION, d)), 2)
+        except (TypeError, ValueError):
+            pass
+    for bkey in ("spotify_bridge", "trim_silence", "loudness_match"):
+        if bkey in raw and raw[bkey] is not None:
+            v = raw[bkey]
+            if isinstance(v, bool):
+                cfg[bkey] = v
+            elif isinstance(v, (int, float)):
+                cfg[bkey] = bool(v)
+            elif isinstance(v, str):
+                s = v.strip().lower()
+                if s in ("1", "true", "on", "yes", "y"):
+                    cfg[bkey] = True
+                elif s in ("0", "false", "off", "no", "n"):
+                    cfg[bkey] = False
+    return cfg
+
+
+def load_config_file(path: str = BRIDGE_CONFIG_PATH) -> dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return normalize_config(data, DEFAULT_CONFIG)
+    except Exception:
+        return dict(DEFAULT_CONFIG)
+
+
+def save_config_file(cfg: dict[str, Any], path: str = BRIDGE_CONFIG_PATH) -> bool:
+    parent = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(parent):
+        return False
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(tmp, 0o666)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def pcm_bytes_to_block(raw: bytes) -> np.ndarray:
+    """将 4096 字节 s16le 立体声转换为 (1024, 2) float32 [-1.0, 1.0]。"""
+    arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) * (1.0 / 32768.0)
+    return arr.reshape((-1, CHANNELS))
+
+
+def block_to_pcm_bytes(block: np.ndarray) -> bytes:
+    """将 float32 块安全限幅并量化为 s16le 字节流。"""
+    if block.shape[0] != BLOCK_SAMPLES or block.shape[1] != CHANNELS:
+        out = np.zeros((BLOCK_SAMPLES, CHANNELS), dtype=np.float32)
+        n = min(BLOCK_SAMPLES, block.shape[0])
+        out[:n, :] = block[:n, :]
+        block = out
+    clean = np.nan_to_num(block, nan=0.0, posinf=1.0, neginf=-1.0)
+    scaled = np.clip(clean, -1.0, 32767.0 / 32768.0) * 32767.0
+    return scaled.astype("<i2").tobytes()
+
+
+# ============================================================
+# 2. 纯 NumPy 向量化 DSP 模块
+# ============================================================
+def block_rms_linear(block: np.ndarray) -> float:
+    if block is None or block.size == 0:
+        return 0.0
+    val = float(np.sqrt(np.mean(np.square(block, dtype=np.float64))))
+    return val if math.isfinite(val) else 0.0
+
+
+def block_rms_db(block: np.ndarray) -> float:
+    rms = block_rms_linear(block)
+    if rms <= 1e-6:
+        return -120.0
+    return 20.0 * math.log10(rms)
+
+
+def soft_clip(block: np.ndarray, threshold: float = 0.85) -> np.ndarray:
+    """阈值 0.85 以下线性无损，以上使用 tanh 柔限防止混音削波。"""
+    out = np.nan_to_num(block, nan=0.0, posinf=1.0, neginf=-1.0).astype(np.float32, copy=True)
+    mag = np.abs(out)
+    mask = mag > threshold
+    if np.any(mask):
+        head = max(1e-4, 1.0 - threshold)
+        excess = (mag[mask] - threshold) / head
+        compressed = threshold + head * np.tanh(excess)
+        out[mask] = np.sign(out[mask]) * compressed
+    return np.clip(out, -0.9999, 0.9999).astype(np.float32, copy=False)
+
+
+def trim_leading_silence(
+    blocks: list[np.ndarray] | deque[np.ndarray],
+    threshold_db: float = LEAD_SILENCE_DB,
+    max_trim_sec: float = MAX_TRIM_SEC,
+) -> tuple[list[np.ndarray], int]:
+    """裁去曲首死寂块，最多裁 max_trim_sec；若全静音则保留最后 1 块避免彻底空队列。"""
+    blks = list(blocks)
+    if not blks:
+        return [], 0
+    max_trim = int(round(max_trim_sec / BLOCK_SEC))
+    trimmed = 0
+    while trimmed < len(blks) - 1 and trimmed < max_trim:
+        if block_rms_db(blks[trimmed]) < threshold_db:
+            trimmed += 1
+        else:
+            break
+    return blks[trimmed:], trimmed
+
+
+def trim_trailing_silence(
+    blocks: list[np.ndarray] | deque[np.ndarray],
+    threshold_db: float = TRAIL_SILENCE_DB,
+    max_trim_sec: float = MAX_TRIM_SEC,
+) -> tuple[list[np.ndarray], int]:
+    """裁去曲尾死寂块，最多裁 max_trim_sec。"""
+    blks = list(blocks)
+    if not blks:
+        return [], 0
+    max_trim = int(round(max_trim_sec / BLOCK_SEC))
+    trimmed = 0
+    end = len(blks)
+    while end > 1 and trimmed < max_trim:
+        if block_rms_db(blks[end - 1]) < threshold_db:
+            end -= 1
+            trimmed += 1
+        else:
+            break
+    return blks[:end], trimmed
+
+
+class FFT2BandCrossover:
+    """2048 点 Hann 50% 重叠相加 FFT 两段分频 (fc=180Hz) + 可调扫频低通。
+
+    保持跨块输入缓冲与重叠尾缓冲，确保 1024 样本块流式输出相位与幅度完全连续无咔嗒声。
+    """
+    def __init__(self, sample_rate: int = SAMPLE_RATE, block_size: int = BLOCK_SAMPLES):
+        self.sr = sample_rate
+        self.block_size = block_size
+        self.n_fft = block_size * 2  # 2048
+        # 周期 Hann 窗在 50% OLA 下严格满足 w[n] + w[n+N/2] == 1.0
+        self.window = np.hanning(self.n_fft + 1)[:-1].astype(np.float32)[:, None]
+        self.freqs = np.fft.rfftfreq(self.n_fft, d=1.0 / self.sr).astype(np.float32)
+
+        # 余弦过渡带 120Hz ~ 260Hz (中心约 180Hz)
+        f_lo, f_hi = 120.0, 260.0
+        low_mask = np.ones_like(self.freqs)
+        in_band = (self.freqs > f_lo) & (self.freqs < f_hi)
+        t = (self.freqs[in_band] - f_lo) / (f_hi - f_lo)
+        low_mask[in_band] = 0.5 * (1.0 + np.cos(np.pi * t))
+        low_mask[self.freqs >= f_hi] = 0.0
+        self.low_mask = low_mask[:, None].astype(np.float32)
+        self.high_mask = (1.0 - self.low_mask).astype(np.float32)
+
+        self.prev_in = np.zeros((block_size, CHANNELS), dtype=np.float32)
+        self.ola_low = np.zeros((block_size, CHANNELS), dtype=np.float32)
+        self.ola_high = np.zeros((block_size, CHANNELS), dtype=np.float32)
+        self.ola_out = np.zeros((block_size, CHANNELS), dtype=np.float32)
+
+    def reset(self):
+        self.prev_in.fill(0.0)
+        self.ola_low.fill(0.0)
+        self.ola_high.fill(0.0)
+        self.ola_out.fill(0.0)
+
+    def _dynamic_lowpass_mask(self, cutoff_hz: float) -> np.ndarray:
+        fc = float(max(80.0, min(self.sr * 0.48, cutoff_hz)))
+        if fc >= 18000.0:
+            return np.ones((self.freqs.shape[0], 1), dtype=np.float32)
+        bw = max(60.0, fc * 0.45)
+        f_lo = max(40.0, fc - bw * 0.5)
+        f_hi = min(self.sr * 0.495, fc + bw * 0.5)
+        mask = np.ones_like(self.freqs)
+        if f_hi > f_lo:
+            in_band = (self.freqs > f_lo) & (self.freqs < f_hi)
+            t = (self.freqs[in_band] - f_lo) / (f_hi - f_lo)
+            mask[in_band] = 0.5 * (1.0 + np.cos(np.pi * t))
+        mask[self.freqs >= f_hi] = 0.0
+        return mask[:, None].astype(np.float32)
+
+    def split(self, block: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """将当前块拆分为 (low_band, high_band)，重构和保持完美线性相容。"""
+        frame = np.vstack([self.prev_in, block]).astype(np.float32, copy=False)
+        self.prev_in = block.copy()
+        spec = np.fft.rfft(frame * self.window, axis=0)
+        low_td = np.fft.irfft(spec * self.low_mask, n=self.n_fft, axis=0).astype(np.float32)
+        high_td = np.fft.irfft(spec * self.high_mask, n=self.n_fft, axis=0).astype(np.float32)
+        low_out = self.ola_low + low_td[:self.block_size]
+        high_out = self.ola_high + high_td[:self.block_size]
+        self.ola_low = low_td[self.block_size:].copy()
+        self.ola_high = high_td[self.block_size:].copy()
+        return low_out, high_out
+
+    def process_weighted(
+        self,
+        block: np.ndarray,
+        low_gain: float,
+        high_gain: float,
+        lpf_cutoff_hz: float | None = None,
+    ) -> np.ndarray:
+        """一步完成两段分频加权与可选扫频低通，节省一次 FFT。"""
+        frame = np.vstack([self.prev_in, block]).astype(np.float32, copy=False)
+        self.prev_in = block.copy()
+        spec = np.fft.rfft(frame * self.window, axis=0)
+        gain_mask = self.low_mask * float(low_gain) + self.high_mask * float(high_gain)
+        if lpf_cutoff_hz is not None:
+            gain_mask = gain_mask * self._dynamic_lowpass_mask(lpf_cutoff_hz)
+        td = np.fft.irfft(spec * gain_mask, n=self.n_fft, axis=0).astype(np.float32)
+        out = self.ola_out + td[:self.block_size]
+        self.ola_out = td[self.block_size:].copy()
+        return out
+
+
+class StereoDubEcho:
+    """环形缓冲立体声乒乓 Dub 回声 (L=375ms, R=500ms, 反馈 0.56, 三抽头低通阻尼)。"""
+    def __init__(
+        self,
+        sample_rate: int = SAMPLE_RATE,
+        delay_l_ms: float = 375.0,
+        delay_r_ms: float = 500.0,
+        feedback: float = 0.56,
+    ):
+        self.delay_l = max(BLOCK_SAMPLES + 1, int(round(sample_rate * delay_l_ms / 1000.0)))
+        self.delay_r = max(BLOCK_SAMPLES + 1, int(round(sample_rate * delay_r_ms / 1000.0)))
+        self.buf_len = max(self.delay_l, self.delay_r) + BLOCK_SAMPLES + 8
+        self.feedback = float(feedback)
+        self.buf = np.zeros((self.buf_len, CHANNELS), dtype=np.float32)
+        self.write_pos = 0
+        self.last_l = 0.0
+        self.last_r = 0.0
+
+    def reset(self):
+        self.buf.fill(0.0)
+        self.write_pos = 0
+        self.last_l = 0.0
+        self.last_r = 0.0
+
+    def _damping_filter(self, sig: np.ndarray) -> np.ndarray:
+        """三抽头低通阻尼 [0.25, 0.5, 0.25] (全向量化，模拟磁带延迟暗化衰减)。"""
+        out = np.empty_like(sig)
+        # 左声道
+        x0 = sig[:, 0]
+        p_l = np.empty_like(x0)
+        p_l[0] = self.last_l
+        p_l[1:] = x0[:-1]
+        n_l = np.empty_like(x0)
+        n_l[:-1] = x0[1:]
+        n_l[-1] = x0[-1]
+        out[:, 0] = 0.25 * p_l + 0.5 * x0 + 0.25 * n_l
+        self.last_l = float(x0[-1])
+        # 右声道
+        x1 = sig[:, 1]
+        p_r = np.empty_like(x1)
+        p_r[0] = self.last_r
+        p_r[1:] = x1[:-1]
+        n_r = np.empty_like(x1)
+        n_r[:-1] = x1[1:]
+        n_r[-1] = x1[-1]
+        out[:, 1] = 0.25 * p_r + 0.5 * x1 + 0.25 * n_r
+        self.last_r = float(x1[-1])
+        return out
+
+    def process(self, block: np.ndarray, feed_gain: float = 1.0, wet_gain: float = 0.72) -> np.ndarray:
+        """向量化乒乓延迟读写并返回 wet 信号。"""
+        n = block.shape[0]
+        idx_l = (self.write_pos - self.delay_l + np.arange(n)) % self.buf_len
+        idx_r = (self.write_pos - self.delay_r + np.arange(n)) % self.buf_len
+        tap_l = self.buf[idx_l, 0]
+        tap_r = self.buf[idx_r, 1]
+        wet = np.column_stack((tap_l, tap_r)).astype(np.float32, copy=False)
+        damped = self._damping_filter(wet)
+
+        # 乒乓交叉反馈 (L 回声喂入 R, R 回声喂入 L)
+        fb = np.empty_like(damped)
+        fb[:, 0] = damped[:, 1] * self.feedback
+        fb[:, 1] = damped[:, 0] * self.feedback
+        in_write = block * float(feed_gain) + fb
+
+        end_pos = self.write_pos + n
+        if end_pos <= self.buf_len:
+            self.buf[self.write_pos:end_pos] = in_write
+        else:
+            first = self.buf_len - self.write_pos
+            self.buf[self.write_pos:] = in_write[:first]
+            self.buf[:n - first] = in_write[first:]
+        self.write_pos = end_pos % self.buf_len
+        return wet * float(wet_gain)
+
+
+def synthesize_vinyl_brake(blocks: list[np.ndarray] | deque[np.ndarray], max_sec: float = 1.25) -> list[np.ndarray]:
+    """黑胶唱机断电减速: speed(u)=max(0.06, (1-u)**1.6) 向量化 np.interp 降调刹车。"""
+    if not blocks:
+        return []
+    src = np.vstack(list(blocks)).astype(np.float32, copy=False)
+    n_src = src.shape[0]
+    if n_src < 4:
+        return []
+
+    target_samples = int(round(max_sec * SAMPLE_RATE))
+    # 保证采样数量对齐到 BLOCK_SAMPLES，最少 2 块
+    n_blocks = max(2, min(int(math.ceil(target_samples / BLOCK_SAMPLES)), max(2, int(round(n_src * 2.2 / BLOCK_SAMPLES)))))
+    n_out = n_blocks * BLOCK_SAMPLES
+
+    # 积分速度曲线得到读取位置: pos(k) 随时间增幅由 1.0 降至 0.06
+    u = np.linspace(0.0, 1.0, n_out, dtype=np.float64)
+    speed = np.maximum(0.06, np.power(1.0 - u, 1.6))
+    pos = np.cumsum(speed)
+    pos -= pos[0]
+    if pos[-1] > n_src - 1.001:
+        pos = pos * ((n_src - 1.001) / pos[-1])
+
+    x_src = np.arange(n_src, dtype=np.float64)
+    out = np.empty((n_out, CHANNELS), dtype=np.float32)
+    out[:, 0] = np.interp(pos, x_src, src[:, 0]).astype(np.float32)
+    out[:, 1] = np.interp(pos, x_src, src[:, 1]).astype(np.float32)
+
+    # 末端 35% 柔和淡出防止直流或突变咔嗒
+    fade_start = int(n_out * 0.65)
+    fade_len = max(1, n_out - fade_start)
+    env = np.ones(n_out, dtype=np.float32)
+    env[fade_start:] = 0.5 * (1.0 + np.cos(np.linspace(0.0, np.pi, fade_len, dtype=np.float32)))
+    out *= env[:, None]
+
+    return [out[i:i + BLOCK_SAMPLES].copy() for i in range(0, n_out, BLOCK_SAMPLES)]
+
+
+def compute_loudness_gain(rms_a: float, rms_b: float) -> float:
+    """按出曲主段 RMS 与入曲 RMS 计算安全补偿增益, 限幅 [0.65, 1.55]。"""
+    if rms_a < 1e-3 or rms_b < 1e-3:
+        return 1.0
+    ratio = float(rms_a) / float(rms_b)
+    if not math.isfinite(ratio):
+        return 1.0
+    return round(max(0.65, min(1.55, ratio)), 4)
+
+
+def _is_podcast_meta(meta: dict[str, Any] | None) -> bool:
+    if not meta:
+        return False
+    src = str(meta.get("source") or "").lower()
+    ctx = str(meta.get("ctx") or "").lower()
+    if src == "xiaoyuzhou":
+        return True
+    if src == "netease" and (ctx.startswith("podcast") or ctx.startswith("program")):
+        return True
+    if src == "playlist" and "xiaoyuzhou:" in str(meta.get("track") or "").lower():
+        return True
+    return False
+
+
+def choose_smart_style(
+    meta_from: dict[str, Any] | None,
+    meta_to: dict[str, Any] | None,
+    tail_blocks: list[np.ndarray] | deque[np.ndarray],
+    body_rms_a: float,
+    standby_ready: bool,
+    reason: str,
+    target_dur: float,
+) -> tuple[str, float]:
+    """智能选择过渡风格与有效过渡时长。"""
+    dur = max(MIN_DURATION, min(MAX_DURATION, float(target_dur)))
+    # 1. 播客源防人声叠音: 1.8s 清爽短淡
+    if _is_podcast_meta(meta_from) or _is_podcast_meta(meta_to):
+        return "crossfade", min(dur, 1.8)
+
+    # 2. 手动跳歌/换源/下曲未就绪: Dub 回声尾声优雅遮蔽解析空窗
+    if reason in ("skip", "switch") or not standby_ready:
+        return "echo", min(dur, 3.6 if reason == "skip" else dur)
+
+    # 3. 自然曲末: 比较尾段平均能量与曲身能量
+    blks = list(tail_blocks)
+    if blks:
+        sample_tail = blks[:min(len(blks), max(4, int(round(1.5 / BLOCK_SEC))))]
+        tail_rms = float(np.mean([block_rms_linear(b) for b in sample_tail]))
+    else:
+        tail_rms = 0.0
+    tail_db = 20.0 * math.log10(max(tail_rms, 1e-6))
+    body_db = 20.0 * math.log10(max(body_rms_a, 1e-6))
+
+    if tail_db < -26.0 or (body_rms_a > 1e-3 and tail_db < body_db - 10.0):
+        return "crossfade", dur
+    return "dj_eq", dur
+
+
+# ============================================================
+# 3. 卡座状态与双卡座核心桥接引擎
+# ============================================================
+class DeckState:
+    def __init__(self, name: str):
+        self.name = name
+        self.gen: int = 0
+        self.fifo_path: str = ""
+        self.fd: int | None = None
+        self.rem: bytes = b""
+        self.blocks: deque[np.ndarray] = deque()
+        self.eof: bool = False
+        self.meta: dict[str, str] = {"source": "", "ctx": "", "track": ""}
+        self.body_rms_ema: float = 0.0
+        self.body_blocks_seen: int = 0
+        self.leading_trimmed: bool = False
+        self.skip_leading_trim: bool = False
+        self.trimmed_blocks_count: int = 0
+        self.has_audio: bool = False
+
+    def close_fd(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+    def reset(self, clear_meta: bool = True):
+        self.close_fd()
+        self.gen = 0
+        self.fifo_path = ""
+        self.rem = b""
+        self.blocks.clear()
+        self.eof = False
+        self.body_rms_ema = 0.0
+        self.body_blocks_seen = 0
+        self.leading_trimmed = False
+        self.skip_leading_trim = False
+        self.trimmed_blocks_count = 0
+        self.has_audio = False
+        if clear_meta:
+            self.meta = {"source": "", "ctx": "", "track": ""}
+
+    def buf_sec(self) -> float:
+        return round(len(self.blocks) * BLOCK_SEC, 3)
+
+    def update_rms(self, block: np.ndarray):
+        r = block_rms_linear(block)
+        if r >= 0.008:  # 约 -42 dBFS 以上才纳入曲身 RMS 统计
+            if self.body_blocks_seen == 0:
+                self.body_rms_ema = r
+            else:
+                alpha = 0.04 if self.body_blocks_seen > 20 else 0.12
+                self.body_rms_ema = (1.0 - alpha) * self.body_rms_ema + alpha * r
+            self.body_blocks_seen += 1
+
+
+class BridgeEngine:
+    """无 IO 时钟耦合的核心桥接状态机, 支持离线单元测试直接注入 PCM 块。"""
+
+    def __init__(self, config: dict[str, Any] | None = None):
+        self.config: dict[str, Any] = normalize_config(config, DEFAULT_CONFIG)
+        self.decks: dict[str, DeckState] = {
+            "a": DeckState("a"),
+            "b": DeckState("b"),
+            "spotify": DeckState("spotify"),
+        }
+        self.active_name: str = ""       # "a" | "b" | "spotify" | ""
+        self.standby_name: str = ""      # "a" | "b" | ""
+        self.state: str = "idle"         # "idle" | "playing" | "bridging" | "wash_wait" | "fade_out"
+        self.idle_paused: bool = False
+        self.paused_active_name: str = ""
+
+        # Spotify 专用独立前瞻与出曲尾音缓冲
+        self.sp_lookahead: deque[np.ndarray] = deque()
+        self.sp_outgoing: deque[np.ndarray] = deque()
+        self.sp_track_id: str = ""
+        self.sp_last_eot_ts: float = 0.0
+        self.sp_rate_accum: float = 0.0  # 用于 1.20x 蓄水微调 (无变调丢帧? 否, 通过按背压超读蓄水实现!)
+        self.sp_body_rms_ema: float = 0.0
+        self.sp_body_blocks_seen: int = 0
+        self.sp_prefill_active: bool = False
+        self.sp_fifo_path: str = ""
+
+        # DSP 模块
+        self.xo_a = FFT2BandCrossover()
+        self.xo_b = FFT2BandCrossover()
+        self.echo = StereoDubEcho()
+
+        # 当前过渡上下文
+        self.outgoing_blocks: deque[np.ndarray] = deque()
+        self.outgoing_meta: dict[str, str] = {"source": "", "ctx": "", "track": ""}
+        self.outgoing_rms: float = 0.0
+        self.incoming_name: str = ""
+        self.incoming_is_sp: bool = False
+        self.bridge_style: str = "crossfade"
+        self.bridge_reason: str = ""
+        self.bridge_total_blocks: int = 0
+        self.bridge_pos: int = 0
+        self.vinyl_blocks: list[np.ndarray] = []
+        self.vinyl_pos: int = 0
+        self.wash_elapsed_blocks: int = 0
+        self.wash_started_from_sp: bool = False
+
+        # 淡出上下文 (seek / pause / stop / idle)
+        self.fade_blocks: deque[np.ndarray] = deque()
+        self.fade_total: int = 0
+        self.fade_pos: int = 0
+        self.fade_next_state: str = "idle"
+        self.fade_clear_active: bool = False
+
+        # 响度匹配与释放
+        self.current_gain: float = 1.0
+        self.gain_target_release_step: float = 0.0
+
+        # 遥测
+        self.bridges_count: int = 0
+        self.last_bridge: dict[str, Any] | None = None
+        self.underruns: int = 0
+
+    def _open_fifo(self, path: str) -> int | None:
+        if not path or not os.path.exists(path):
+            return None
+        try:
+            return os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        except OSError:
+            return None
+
+    def _target_active_blocks(self) -> int:
+        if self.config["mode"] == "off":
+            return max(8, int(round(0.5 / BLOCK_SEC)))
+        return max(16, int(round((float(self.config["duration"]) + 1.5) / BLOCK_SEC)))
+
+    def _target_standby_blocks(self) -> int:
+        return max(16, int(round(min(float(self.config["duration"]) + 2.0, 8.0) / BLOCK_SEC)))
+
+    def _target_sp_blocks(self) -> int:
+        if not self.config["spotify_bridge"] or self.config["mode"] == "off":
+            return max(4, int(round(0.25 / BLOCK_SEC)))
+        return max(16, int(round(min(float(self.config["duration"]) + 1.0, 7.0) / BLOCK_SEC)))
+
+    def _update_sp_rms(self, block: np.ndarray):
+        r = block_rms_linear(block)
+        if r >= 0.008:
+            if self.sp_body_blocks_seen == 0:
+                self.sp_body_rms_ema = r
+            else:
+                alpha = 0.04 if self.sp_body_blocks_seen > 20 else 0.12
+                self.sp_body_rms_ema = (1.0 - alpha) * self.sp_body_rms_ema + alpha * r
+            self.sp_body_blocks_seen += 1
+
+    # ---------------- IO 拉取 ----------------
+    def _read_deck_once(self, deck: DeckState, max_blocks: int) -> int:
+        if deck.fd is None or deck.eof or max_blocks <= 0:
+            return 0
+        read_n = 0
+        while read_n < max_blocks:
+            need = BLOCK_BYTES - len(deck.rem)
+            if need <= 0:
+                raw_chunk = b""
+            else:
+                try:
+                    raw_chunk = os.read(deck.fd, need)
+                except BlockingIOError:
+                    break
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        break
+                    if e.errno == errno.EINTR:
+                        continue
+                    deck.close_fd()
+                    break
+                if not raw_chunk:
+                    break
+            buf = deck.rem + raw_chunk
+            if len(buf) < BLOCK_BYTES:
+                deck.rem = buf
+                break
+            blk_bytes = buf[:BLOCK_BYTES]
+            deck.rem = buf[BLOCK_BYTES:]
+            blk = pcm_bytes_to_block(blk_bytes)
+
+            # 曲首静音裁剪 (启用 trim_silence 且非 off / 非 seek 时)
+            if self.config["trim_silence"] and self.config["mode"] != "off" and not deck.skip_leading_trim and not deck.leading_trimmed:
+                max_trim = int(round(MAX_TRIM_SEC / BLOCK_SEC))
+                if block_rms_db(blk) < LEAD_SILENCE_DB and deck.trimmed_blocks_count < max_trim:
+                    deck.trimmed_blocks_count += 1
+                    continue
+                deck.leading_trimmed = True
+
+            deck.blocks.append(blk)
+            deck.has_audio = True
+            deck.update_rms(blk)
+            read_n += 1
+        return read_n
+
+    def _read_sp_once(self, max_blocks: int) -> int:
+        deck = self.decks["spotify"]
+        if deck.fd is None or max_blocks <= 0:
+            return 0
+        read_n = 0
+        while read_n < max_blocks:
+            need = BLOCK_BYTES - len(deck.rem)
+            try:
+                raw_chunk = os.read(deck.fd, max(1, need))
+            except BlockingIOError:
+                break
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    break
+                if e.errno == errno.EINTR:
+                    continue
+                break
+            if not raw_chunk:
+                break
+            buf = deck.rem + raw_chunk
+            if len(buf) < BLOCK_BYTES:
+                deck.rem = buf
+                break
+            blk_bytes = buf[:BLOCK_BYTES]
+            deck.rem = buf[BLOCK_BYTES:]
+            blk = pcm_bytes_to_block(blk_bytes)
+            self.sp_lookahead.append(blk)
+            self._update_sp_rms(blk)
+            read_n += 1
+        return read_n
+
+    def tick_io(self):
+        """从各活跃/预载 FIFO 非阻塞填充内存前瞻缓冲 (每次上限 4 块以保证首帧低延迟)。"""
+        if self.idle_paused:
+            return
+
+        if self.active_name == "spotify":
+            # 严防 librespot 突发抽空导致快进抖动: 仅冷启动 (<2 块) 时拉至 2 块，稳态由 pull_spotify_paced() 严格 1.00x/1.20x 控速
+            sp_target = self._target_sp_blocks()
+            if len(self.sp_lookahead) < 2:
+                self._read_sp_once(2 - len(self.sp_lookahead))
+            self.sp_prefill_active = (
+                bool(self.config["spotify_bridge"])
+                and self.config["mode"] != "off"
+                and len(self.sp_lookahead) < sp_target
+            )
+            return
+
+        if self.active_name in ("a", "b"):
+            act = self.decks[self.active_name]
+            target = self._target_active_blocks()
+            need = target - len(act.blocks)
+            if need > 0 and not act.eof:
+                self._read_deck_once(act, min(4, need))
+
+        if self.standby_name in ("a", "b"):
+            stb = self.decks[self.standby_name]
+            target = self._target_standby_blocks()
+            need = target - len(stb.blocks)
+            if need > 0 and not stb.eof:
+                self._read_deck_once(stb, min(4, need))
+
+    def pull_spotify_paced(self):
+        """每向 AUDIO_FIFO 写入 1 块后调用: 始终拉 1 块 (1.00x)，前瞻未满时额外平滑 0.20x 蓄水。"""
+        if self.idle_paused or self.active_name != "spotify":
+            self.sp_rate_accum = 0.0
+            self.sp_prefill_active = False
+            return
+        sp_target = self._target_sp_blocks()
+        self._read_sp_once(1)
+        if self.config["spotify_bridge"] and self.config["mode"] != "off" and len(self.sp_lookahead) < sp_target:
+            self.sp_prefill_active = True
+            self.sp_rate_accum += (MAX_SP_PREFILL_RATE - MIN_SP_BRIDGE_RATE)
+            if self.sp_rate_accum >= 1.0:
+                self.sp_rate_accum -= 1.0
+                self._read_sp_once(1)
+        else:
+            self.sp_rate_accum = 0.0
+            self.sp_prefill_active = False
+
+    # ---------------- 内部状态切换工具 ----------------
+    def _begin_fade_out(self, blocks: list[np.ndarray] | deque[np.ndarray], duration_sec: float, next_state: str, clear_active: bool = False):
+        n_max = max(1, int(round(duration_sec / BLOCK_SEC)))
+        src = list(blocks)[:n_max]
+        self.fade_blocks = deque(src)
+        self.fade_total = max(1, len(src))
+        self.fade_pos = 0
+        self.fade_next_state = next_state
+        self.fade_clear_active = clear_active
+        self.state = "fade_out"
+
+    def _capture_outgoing_from_deck(self, deck: DeckState, max_sec: float | None = None) -> deque[np.ndarray]:
+        blks = list(deck.blocks)
+        if self.config["trim_silence"] and blks:
+            blks, _ = trim_trailing_silence(blks, TRAIL_SILENCE_DB, MAX_TRIM_SEC)
+        if max_sec is not None:
+            n_max = max(1, int(round(max_sec / BLOCK_SEC)))
+            blks = blks[:n_max]
+        return deque(blks)
+
+    def _start_bridge_transition(
+        self,
+        outgoing_blocks: deque[np.ndarray],
+        outgoing_meta: dict[str, str],
+        outgoing_rms: float,
+        incoming_name: str,
+        incoming_is_sp: bool,
+        reason: str,
+        max_dur_override: float | None = None,
+    ):
+        mode = self.config["mode"]
+        target_dur = float(self.config["duration"])
+        if max_dur_override is not None:
+            target_dur = min(target_dur, float(max_dur_override))
+
+        inc_deck = self.decks.get(incoming_name)
+        inc_meta = inc_deck.meta if inc_deck else {"source": "spotify" if incoming_is_sp else "", "ctx": "", "track": ""}
+        standby_buf = self.sp_lookahead if incoming_is_sp else (inc_deck.blocks if inc_deck else deque())
+        standby_ready = len(standby_buf) >= 2
+
+        if mode == "off":
+            style = "off"
+            eff_dur = OFF_RAMP_SEC
+        elif mode == "smart":
+            style, eff_dur = choose_smart_style(
+                outgoing_meta, inc_meta, outgoing_blocks, outgoing_rms,
+                standby_ready=standby_ready, reason=reason, target_dur=target_dur,
+            )
+        else:
+            style = mode
+            eff_dur = target_dur
+
+        self.outgoing_blocks = deque(outgoing_blocks)
+        self.outgoing_meta = dict(outgoing_meta)
+        self.outgoing_rms = float(outgoing_rms)
+        self.incoming_name = incoming_name
+        self.incoming_is_sp = incoming_is_sp
+        self.bridge_style = style
+        self.bridge_reason = reason
+        self.bridge_pos = 0
+        self.wash_elapsed_blocks = 0
+        self.wash_started_from_sp = (outgoing_meta.get("source") == "spotify")
+        self.xo_a.reset()
+        self.xo_b.reset()
+        self.echo.reset()
+        self.vinyl_blocks = []
+        self.vinyl_pos = 0
+
+        if style == "off":
+            self.bridge_total_blocks = max(1, int(round(OFF_RAMP_SEC / BLOCK_SEC)))
+        elif style == "vinyl":
+            tail_list = list(self.outgoing_blocks)
+            self.vinyl_blocks = synthesize_vinyl_brake(tail_list, max_sec=min(1.25, max(0.45, eff_dur)))
+            self.bridge_total_blocks = max(2, len(self.vinyl_blocks) if self.vinyl_blocks else int(round(0.8 / BLOCK_SEC)))
+        else:
+            tot = max(2, int(round(eff_dur / BLOCK_SEC)))
+            if len(self.outgoing_blocks) > 0:
+                if style in ("crossfade", "dj_eq"):
+                    tot = min(tot, max(2, len(self.outgoing_blocks)))
+                elif style == "echo":
+                    tot = min(tot, max(2, len(self.outgoing_blocks) + int(round(2.5 / BLOCK_SEC))))
+            self.bridge_total_blocks = tot
+
+        if standby_ready:
+            self._enter_bridging_with_loudness(inc_deck, incoming_is_sp)
+        elif len(self.outgoing_blocks) > 0 and style != "off":
+            self.state = "wash_wait"
+        else:
+            # 无出曲尾音也无入曲首帧: 切为 playing 等待入曲首帧
+            self.state = "playing" if incoming_name else "idle"
+
+    def _enter_bridging_with_loudness(self, inc_deck: DeckState | None, incoming_is_sp: bool):
+        if self.config["loudness_match"]:
+            inc_rms = self.sp_body_rms_ema if incoming_is_sp else (inc_deck.body_rms_ema if inc_deck else 0.0)
+            if inc_rms < 1e-3:
+                buf = self.sp_lookahead if incoming_is_sp else (inc_deck.blocks if inc_deck else deque())
+                sample = [block_rms_linear(b) for b in list(buf)[:24]]
+                nonzero = [x for x in sample if x >= 0.008]
+                if nonzero:
+                    inc_rms = float(np.mean(nonzero))
+            self.current_gain = compute_loudness_gain(self.outgoing_rms, inc_rms)
+        else:
+            self.current_gain = 1.0
+        rel_blocks = max(1, int(round(LOUDNESS_RELEASE_SEC / BLOCK_SEC)))
+        self.gain_target_release_step = (1.0 - self.current_gain) / rel_blocks
+        self.state = "bridging"
+
+    def _record_bridge_done(self, duration_blocks: int):
+        self.bridges_count += 1
+        inc_deck = self.decks.get(self.incoming_name)
+        to_meta = inc_deck.meta if inc_deck else {"source": "spotify" if self.incoming_is_sp else "", "track": ""}
+        self.last_bridge = {
+            "style": self.bridge_style,
+            "reason": self.bridge_reason,
+            "duration_sec": round(duration_blocks * BLOCK_SEC, 2),
+            "from_source": self.outgoing_meta.get("source", ""),
+            "from_track": self.outgoing_meta.get("track", ""),
+            "to_source": to_meta.get("source", ""),
+            "to_track": to_meta.get("track", ""),
+            "gain": round(self.current_gain, 3),
+            "ts": round(time.time(), 2),
+        }
+
+    # ---------------- 控制协议 ----------------
+    def handle_command(self, msg: dict[str, Any], now: float | None = None):
+        if not isinstance(msg, dict):
+            return
+        ts = time.time() if now is None else now
+        cmd = str(msg.get("cmd") or "").strip()
+
+        if cmd == "config":
+            raw_cfg = msg.get("config") if isinstance(msg.get("config"), dict) else msg
+            old_mode = self.config["mode"]
+            if isinstance(raw_cfg, dict):
+                self.config = normalize_config(raw_cfg, self.config)
+            if old_mode != self.config["mode"]:
+                log(f"模式切换: {old_mode} -> {self.config['mode']} ({self.config['duration']}s)")
+            return
+
+        if cmd == "load":
+            name = str(msg.get("deck") or "").strip()
+            if name not in ("a", "b"):
+                return
+            role = str(msg.get("role") or "active").strip()
+            gen = int(msg.get("gen") or 0)
+            fifo_path = str(msg.get("fifo") or "").strip()
+            reason = str(msg.get("reason") or "switch").strip()
+            meta = {
+                "source": str(msg.get("source") or ""),
+                "ctx": str(msg.get("ctx") or ""),
+                "track": str(msg.get("track") or ""),
+            }
+
+            if role == "standby":
+                # 预载到备用卡座 (绝不打断当前播放卡座)
+                if self.standby_name and self.standby_name != name:
+                    self.decks[self.standby_name].reset()
+                d = self.decks[name]
+                d.reset()
+                d.gen = gen
+                d.fifo_path = fifo_path
+                d.meta = meta
+                d.fd = self._open_fifo(fifo_path)
+                self.standby_name = name
+                return
+
+            # role == "active"
+            old_name = self.active_name
+            out_blks: deque[np.ndarray] = deque()
+            out_meta = {"source": "", "ctx": "", "track": ""}
+            out_rms = 0.0
+            have_outgoing = False
+            max_out_sec: float | None = None
+            if reason == "skip":
+                max_out_sec = min(float(self.config["duration"]), 2.2)
+            elif reason == "switch":
+                max_out_sec = min(float(self.config["duration"]), 2.8)
+
+            if old_name == "spotify" and (len(self.sp_lookahead) > 0 or len(self.outgoing_blocks) > 0):
+                raw_sp = list(self.sp_lookahead) if len(self.sp_lookahead) > 0 else list(self.outgoing_blocks)
+                if max_out_sec is not None:
+                    raw_sp = raw_sp[:max(1, int(round(max_out_sec / BLOCK_SEC)))]
+                out_blks = deque(raw_sp)
+                out_meta = dict(self.decks["spotify"].meta or {"source": "spotify", "ctx": "", "track": ""})
+                out_meta["source"] = "spotify"
+                out_rms = self.sp_body_rms_ema
+                self.sp_lookahead.clear()
+                self.sp_outgoing.clear()
+                self.decks["spotify"].close_fd()
+                have_outgoing = len(out_blks) > 0
+            elif old_name in ("a", "b") and old_name != name:
+                old_d = self.decks[old_name]
+                if len(old_d.blocks) > 0:
+                    out_blks = self._capture_outgoing_from_deck(old_d, max_sec=max_out_sec)
+                    out_meta = dict(old_d.meta)
+                    out_rms = old_d.body_rms_ema
+                    have_outgoing = len(out_blks) > 0
+                old_d.reset()
+            elif old_name == name and self.decks[name].has_audio and len(self.decks[name].blocks) > 0:
+                old_d = self.decks[name]
+                out_blks = self._capture_outgoing_from_deck(old_d, max_sec=max_out_sec)
+                out_meta = dict(old_d.meta)
+                out_rms = old_d.body_rms_ema
+                have_outgoing = len(out_blks) > 0
+
+            if self.standby_name == name:
+                self.standby_name = ""
+
+            d = self.decks[name]
+            d.reset()
+            d.gen = gen
+            d.fifo_path = fifo_path
+            d.meta = meta
+            d.skip_leading_trim = (reason == "seek" or self.config["mode"] == "off")
+            d.fd = self._open_fifo(fifo_path)
+            self.active_name = name
+            self.idle_paused = False
+            self.paused_active_name = ""
+
+            if have_outgoing and self.config["mode"] != "off" and reason != "seek":
+                self._start_bridge_transition(
+                    out_blks, out_meta, out_rms,
+                    incoming_name=name, incoming_is_sp=False, reason=reason,
+                )
+            else:
+                self.outgoing_blocks.clear()
+                self.state = "playing"
+                self.current_gain = 1.0
+                self.gain_target_release_step = 0.0
+            return
+
+        if cmd == "eof":
+            name = str(msg.get("deck") or "").strip()
+            gen = msg.get("gen")
+            if name not in ("a", "b"):
+                return
+            d = self.decks[name]
+            if gen is not None and d.gen and int(gen) != d.gen:
+                return
+            # 退出前尽量抢读 FIFO 里残余字节以免丢失曲尾
+            if d.fd is not None and not d.eof:
+                self._read_deck_once(d, 256)
+            d.eof = True
+            d.close_fd()
+            if name == self.active_name:
+                reason = str(msg.get("reason") or "natural").strip()
+                if d.meta is not None:
+                    d.meta["_eof_reason"] = reason
+            return
+
+        if cmd == "promote":
+            name = str(msg.get("deck") or "").strip()
+            gen = msg.get("gen")
+            reason = str(msg.get("reason") or "natural").strip()
+            if name not in ("a", "b"):
+                return
+            new_d = self.decks[name]
+            if gen is not None and new_d.gen and int(gen) != new_d.gen:
+                return
+            old_name = self.active_name
+            out_blks = deque()
+            out_meta = {"source": "", "ctx": "", "track": ""}
+            out_rms = 0.0
+            max_out_sec: float | None = None
+            if reason == "skip":
+                max_out_sec = min(float(self.config["duration"]), 2.2)
+            elif reason == "switch":
+                max_out_sec = min(float(self.config["duration"]), 2.8)
+
+            if old_name in ("a", "b") and old_name != name:
+                old_d = self.decks[old_name]
+                if len(old_d.blocks) > 0:
+                    out_blks = self._capture_outgoing_from_deck(old_d, max_sec=max_out_sec)
+                    out_meta = dict(old_d.meta)
+                    out_rms = old_d.body_rms_ema
+                old_d.reset()
+            elif old_name == "spotify":
+                raw_sp = list(self.sp_lookahead)
+                if max_out_sec is not None:
+                    raw_sp = raw_sp[:max(1, int(round(max_out_sec / BLOCK_SEC)))]
+                out_blks = deque(raw_sp)
+                out_meta = {"source": "spotify", "ctx": "", "track": self.sp_track_id}
+                out_rms = self.sp_body_rms_ema
+                self.sp_lookahead.clear()
+
+            if self.standby_name == name:
+                self.standby_name = ""
+            self.active_name = name
+            self.idle_paused = False
+            self.paused_active_name = ""
+
+            if len(out_blks) > 0:
+                self._start_bridge_transition(
+                    out_blks, out_meta, out_rms,
+                    incoming_name=name, incoming_is_sp=False, reason=reason,
+                )
+            else:
+                self.state = "playing"
+            return
+
+        if cmd == "cancel":
+            name = str(msg.get("deck") or "").strip()
+            gen = msg.get("gen")
+            if name in ("a", "b"):
+                d = self.decks[name]
+                if gen is None or not d.gen or int(gen) == d.gen:
+                    d.reset()
+                    if self.standby_name == name:
+                        self.standby_name = ""
+            elif self.standby_name in ("a", "b"):
+                self.decks[self.standby_name].reset()
+                self.standby_name = ""
+            return
+
+        if cmd == "seek_reset":
+            # 0.22s 微淡出并清旧前瞻，防止 seek/speed 爆音
+            old_name = self.active_name
+            tail: list[np.ndarray] = []
+            if old_name in ("a", "b"):
+                d = self.decks[old_name]
+                tail = list(d.blocks)[:max(1, int(round(SEEK_FADE_SEC / BLOCK_SEC)))]
+                d.reset()
+            elif old_name == "spotify":
+                tail = list(self.sp_lookahead)[:max(1, int(round(SEEK_FADE_SEC / BLOCK_SEC)))]
+                self.sp_lookahead.clear()
+            if self.standby_name in ("a", "b"):
+                self.decks[self.standby_name].reset()
+                self.standby_name = ""
+            self.outgoing_blocks.clear()
+            self.current_gain = 1.0
+            self.gain_target_release_step = 0.0
+            if tail:
+                self._begin_fade_out(tail, SEEK_FADE_SEC, next_state="playing", clear_active=False)
+            else:
+                self.state = "playing"
+            return
+
+        if cmd == "activate_spotify":
+            fifo_path = str(msg.get("fifo") or self.sp_fifo_path or "").strip()
+            if fifo_path:
+                self.sp_fifo_path = fifo_path
+            old_name = self.active_name
+            out_blks = deque()
+            out_meta = {"source": "", "ctx": "", "track": ""}
+            out_rms = 0.0
+            if old_name in ("a", "b"):
+                old_d = self.decks[old_name]
+                if len(old_d.blocks) > 0:
+                    out_blks = self._capture_outgoing_from_deck(old_d)
+                    out_meta = dict(old_d.meta)
+                    out_rms = old_d.body_rms_ema
+                old_d.reset()
+            if self.standby_name in ("a", "b"):
+                self.decks[self.standby_name].reset()
+                self.standby_name = ""
+
+            sp_d = self.decks["spotify"]
+            if sp_d.fd is None or (fifo_path and sp_d.fifo_path != fifo_path):
+                sp_d.close_fd()
+                sp_d.fifo_path = fifo_path
+                sp_d.fd = self._open_fifo(fifo_path)
+            sp_d.meta = {"source": "spotify", "ctx": "connect", "track": self.sp_track_id}
+            self.active_name = "spotify"
+            self.idle_paused = False
+            self.sp_last_eot_ts = 0.0
+            self.sp_prefill_active = self.config["spotify_bridge"] and self.config["mode"] != "off"
+
+            if len(out_blks) > 0 and self.config["mode"] != "off":
+                self._start_bridge_transition(
+                    out_blks, out_meta, out_rms,
+                    incoming_name="spotify", incoming_is_sp=True, reason="switch",
+                )
+            else:
+                self.state = "playing"
+            return
+
+        if cmd == "deactivate_spotify":
+            sp_d = self.decks["spotify"]
+            sp_d.close_fd()
+            if self.active_name == "spotify":
+                # 保留 sp_lookahead 供紧随其后的 load 使用; 若无人 load 则 fade out
+                self.sp_outgoing = deque(self.sp_lookahead)
+                self.sp_prefill_active = False
+            return
+
+        if cmd == "sp_event":
+            self._handle_sp_event(msg, ts)
+            return
+
+        if cmd == "idle_pause":
+            self.idle_paused = True
+            self.paused_active_name = self.active_name
+            tail: list[np.ndarray] = []
+            if self.active_name in ("a", "b"):
+                tail = list(self.decks[self.active_name].blocks)
+                self.decks[self.active_name].reset()
+            elif self.active_name == "spotify":
+                tail = list(self.sp_lookahead)
+                self.sp_lookahead.clear()
+                self.sp_outgoing.clear()
+                self.sp_rate_accum = 0.0
+                self.sp_prefill_active = False
+            if self.standby_name in ("a", "b"):
+                self.decks[self.standby_name].reset()
+                self.standby_name = ""
+            self.outgoing_blocks.clear()
+            self.active_name = ""
+            if tail:
+                self._begin_fade_out(tail, IDLE_FADE_SEC, next_state="idle", clear_active=True)
+            else:
+                self.state = "idle"
+            return
+
+        if cmd == "idle_resume":
+            self.idle_paused = False
+            if self.paused_active_name == "spotify" and not self.active_name:
+                self.active_name = "spotify"
+                self.paused_active_name = ""
+                sp_d = self.decks["spotify"]
+                if self.sp_fifo_path and sp_d.fd is None:
+                    sp_d.fifo_path = self.sp_fifo_path
+                    sp_d.fd = self._open_fifo(self.sp_fifo_path)
+                self.sp_prefill_active = self.config["spotify_bridge"] and self.config["mode"] != "off"
+                self.state = "playing"
+                return
+            if self.active_name == "spotify" and self.sp_fifo_path:
+                sp_d = self.decks["spotify"]
+                if sp_d.fd is None:
+                    sp_d.fifo_path = self.sp_fifo_path
+                    sp_d.fd = self._open_fifo(self.sp_fifo_path)
+            if self.state == "idle":
+                self.state = "playing" if self.active_name else "idle"
+            return
+
+    def _handle_sp_event(self, msg: dict[str, Any], now: float):
+        ev = str(msg.get("event") or "").strip().lower()
+        track_id = str(msg.get("track_id") or "").strip()
+
+        if self.active_name != "spotify":
+            if ev == "track_changed" and track_id:
+                self.sp_track_id = track_id
+            return
+
+        sp_bridge_on = bool(self.config["spotify_bridge"]) and self.config["mode"] != "off"
+
+        if ev == "end_of_track":
+            self.sp_last_eot_ts = now
+            if not sp_bridge_on:
+                return
+            if len(self.sp_lookahead) > 0:
+                out_blks = deque(self.sp_lookahead)
+                if self.config["trim_silence"]:
+                    trimmed, _ = trim_trailing_silence(out_blks, TRAIL_SILENCE_DB, MAX_TRIM_SEC)
+                    out_blks = deque(trimmed)
+                self.sp_lookahead.clear()
+                self.sp_outgoing = deque(out_blks)
+                out_meta = {"source": "spotify", "ctx": "connect", "track": self.sp_track_id}
+                self._start_bridge_transition(
+                    out_blks, out_meta, self.sp_body_rms_ema,
+                    incoming_name="spotify", incoming_is_sp=True, reason="natural",
+                )
+            return
+
+        if ev == "track_changed":
+            old_tid = self.sp_track_id
+            self.sp_track_id = track_id or old_tid
+            self.decks["spotify"].meta = {"source": "spotify", "ctx": "connect", "track": self.sp_track_id}
+            # 非自然切歌 (距上次 end_of_track > 3.0s) 且确为新曲 → 截短旧尾缓冲至 min(dur, 1.8s) 快速桥接
+            if sp_bridge_on and old_tid and track_id and track_id != old_tid:
+                if (now - self.sp_last_eot_ts) > 3.0 and len(self.sp_lookahead) > 0:
+                    max_sec = min(float(self.config["duration"]), 1.8)
+                    n_max = max(1, int(round(max_sec / BLOCK_SEC)))
+                    out_blks = deque(list(self.sp_lookahead)[:n_max])
+                    self.sp_lookahead.clear()
+                    self.sp_outgoing = deque(out_blks)
+                    out_meta = {"source": "spotify", "ctx": "connect", "track": old_tid}
+                    self._start_bridge_transition(
+                        out_blks, out_meta, self.sp_body_rms_ema,
+                        incoming_name="spotify", incoming_is_sp=True, reason="skip",
+                        max_dur_override=1.8,
+                    )
+            return
+
+        if ev == "seeked":
+            if len(self.sp_lookahead) > 0:
+                tail = list(self.sp_lookahead)[:max(1, int(round(SEEK_FADE_SEC / BLOCK_SEC)))]
+                self.sp_lookahead.clear()
+                self.sp_outgoing.clear()
+                self._begin_fade_out(tail, SEEK_FADE_SEC, next_state="playing", clear_active=False)
+            return
+
+        if ev in ("paused", "stopped", "session_disconnected"):
+            if len(self.sp_lookahead) > 0:
+                tail = list(self.sp_lookahead)[:max(1, int(round(PAUSE_FADE_SEC / BLOCK_SEC)))]
+                self.sp_lookahead.clear()
+                self.sp_outgoing.clear()
+                self._begin_fade_out(tail, PAUSE_FADE_SEC, next_state="playing", clear_active=False)
+            return
+
+    # ---------------- 单块输出合成 ----------------
+    def _pop_incoming_block(self) -> np.ndarray | None:
+        if self.incoming_is_sp:
+            if self.sp_lookahead:
+                return self.sp_lookahead.popleft()
+            return None
+        d = self.decks.get(self.incoming_name)
+        if d and d.blocks:
+            return d.blocks.popleft()
+        return None
+
+    def _release_gain(self, block: np.ndarray) -> np.ndarray:
+        if abs(self.current_gain - 1.0) < 1e-4:
+            self.current_gain = 1.0
+            self.gain_target_release_step = 0.0
+            return block
+        out = block * float(self.current_gain)
+        if self.gain_target_release_step != 0.0:
+            nxt = self.current_gain + self.gain_target_release_step
+            if (self.gain_target_release_step > 0 and nxt >= 1.0) or (self.gain_target_release_step < 0 and nxt <= 1.0):
+                self.current_gain = 1.0
+                self.gain_target_release_step = 0.0
+            else:
+                self.current_gain = nxt
+        return out
+
+    def _render_bridge_block(self) -> np.ndarray:
+        n_tot = max(1, self.bridge_total_blocks)
+        p = min(1.0, self.bridge_pos / float(max(1, n_tot - 1))) if n_tot > 1 else 1.0
+        style = self.bridge_style
+
+        if style == "vinyl":
+            out_a = self.vinyl_blocks[self.vinyl_pos] if self.vinyl_pos < len(self.vinyl_blocks) else ZERO_BLOCK
+            self.vinyl_pos += 1
+            in_b = self._pop_incoming_block()
+            if in_b is None:
+                in_b = ZERO_BLOCK
+            else:
+                in_b = in_b * float(self.current_gain)
+            # 刹车前 45% 仅保留黑胶减速，随后 55% 柔和拉起 B 曲
+            if p < 0.45:
+                mix = out_a
+            else:
+                bp = (p - 0.45) / 0.55
+                mix = out_a * (1.0 - bp * 0.4) + in_b * math.sin(bp * math.pi * 0.5)
+            self.bridge_pos += 1
+            if self.bridge_pos >= n_tot:
+                self._record_bridge_done(self.bridge_pos)
+                self.outgoing_blocks.clear()
+                self.state = "playing"
+            return soft_clip(mix)
+
+        out_a = self.outgoing_blocks.popleft() if self.outgoing_blocks else ZERO_BLOCK
+        in_b = self._pop_incoming_block()
+        if in_b is None:
+            in_b = ZERO_BLOCK
+        else:
+            in_b = in_b * float(self.current_gain)
+
+        if style == "off":
+            # 15ms 防爆音微斜坡
+            mix = out_a * (1.0 - p) + in_b * p
+        elif style == "crossfade":
+            g_a = math.cos(p * math.pi * 0.5)
+            g_b = math.sin(p * math.pi * 0.5)
+            mix = out_a * g_a + in_b * g_b
+        elif style == "dj_eq":
+            # 中高频提前切入 B, 0.45~0.60 干净交换低频, 末段 A 高频扫频低通 (14kHz -> 450Hz)
+            if p < 0.45:
+                a_lo, b_lo = 1.0, 0.0
+            elif p > 0.60:
+                a_lo, b_lo = 0.0, 1.0
+            else:
+                sp = (p - 0.45) / 0.15
+                a_lo = math.cos(sp * math.pi * 0.5)
+                b_lo = math.sin(sp * math.pi * 0.5)
+
+            a_hi = math.cos(p * math.pi * 0.5)
+            b_hi = math.sin(min(1.0, p / 0.72) * math.pi * 0.5)
+            # 对数扫频 14000Hz -> 450Hz
+            lpf_hz = 14000.0 * math.pow(450.0 / 14000.0, p)
+
+            proc_a = self.xo_a.process_weighted(out_a, low_gain=a_lo, high_gain=a_hi, lpf_cutoff_hz=lpf_hz)
+            proc_b = self.xo_b.process_weighted(in_b, low_gain=b_lo, high_gain=b_hi, lpf_cutoff_hz=None)
+            mix = proc_a + proc_b
+        elif style == "echo":
+            # 前 40% 将出曲喂入 Dub 回声，后 60% 切断干声让湿尾随 B 淡入自然消散
+            dry_a_gain = max(0.0, 1.0 - p / 0.35) if p < 0.35 else 0.0
+            feed_gain = 1.0 if p < 0.40 else 0.0
+            wet_gain = 0.78 * (1.0 - p * 0.65)
+            echo_tail = self.echo.process(out_a, feed_gain=feed_gain, wet_gain=wet_gain)
+            b_gain = math.sin(min(1.0, max(0.0, (p - 0.12) / 0.88)) * math.pi * 0.5)
+            mix = out_a * dry_a_gain + echo_tail + in_b * b_gain
+        else:
+            g_a = math.cos(p * math.pi * 0.5)
+            g_b = math.sin(p * math.pi * 0.5)
+            mix = out_a * g_a + in_b * g_b
+
+        self.bridge_pos += 1
+        if self.bridge_pos >= n_tot:
+            self._record_bridge_done(self.bridge_pos)
+            self.outgoing_blocks.clear()
+            self.state = "playing"
+        return soft_clip(mix)
+
+    def render_block(self) -> np.ndarray:
+        """合成并返回一个 (1024, 2) float32 输出音频块。"""
+        if self.state == "idle":
+            return ZERO_BLOCK
+
+        if self.state == "fade_out":
+            src = self.fade_blocks.popleft() if self.fade_blocks else ZERO_BLOCK
+            p = min(1.0, (self.fade_pos + 1) / float(max(1, self.fade_total)))
+            gain = math.cos(p * math.pi * 0.5)
+            self.fade_pos += 1
+            if self.fade_pos >= self.fade_total:
+                if self.fade_clear_active:
+                    self.active_name = ""
+                self.state = self.fade_next_state
+            return soft_clip(src * gain)
+
+        if self.state == "wash_wait":
+            inc_deck = self.decks.get(self.incoming_name)
+            buf = self.sp_lookahead if self.incoming_is_sp else (inc_deck.blocks if inc_deck else deque())
+            if len(buf) >= 2:
+                self._enter_bridging_with_loudness(inc_deck, self.incoming_is_sp)
+                return self._render_bridge_block()
+
+            max_wash = int(round(WASH_WAIT_MAX_SEC / BLOCK_SEC))
+            self.wash_elapsed_blocks += 1
+            if self.wash_elapsed_blocks >= max_wash:
+                self.outgoing_blocks.clear()
+                self.echo.reset()
+                self.state = "playing" if self.incoming_name else "idle"
+                return ZERO_BLOCK
+
+            wp = self.wash_elapsed_blocks / float(max(1, max_wash))
+            out_a = self.outgoing_blocks.popleft() if self.outgoing_blocks else ZERO_BLOCK
+            if self.bridge_style == "echo" or len(self.outgoing_blocks) == 0:
+                feed = 0.9 if self.wash_elapsed_blocks <= 18 and np.any(out_a) else 0.0
+                dry_g = max(0.0, 1.0 - wp * 3.0)
+                wet = self.echo.process(out_a, feed_gain=feed, wet_gain=0.72 * (1.0 - wp * 0.7))
+                return soft_clip(out_a * dry_g + wet)
+            return soft_clip(out_a * max(0.0, 1.0 - wp * 0.8))
+
+        if self.state == "bridging":
+            return self._render_bridge_block()
+
+        # state == "playing"
+        if self.active_name == "spotify":
+            if self.sp_lookahead:
+                blk = self.sp_lookahead.popleft()
+                return soft_clip(self._release_gain(blk))
+            return ZERO_BLOCK
+
+        if self.active_name in ("a", "b"):
+            act = self.decks[self.active_name]
+            if act.blocks:
+                blk = act.blocks.popleft()
+                return soft_clip(self._release_gain(blk))
+            self.underruns += 1
+            return ZERO_BLOCK
+
+        return ZERO_BLOCK
+
+    def get_state_dict(self) -> dict[str, Any]:
+        active_buf = 0.0
+        if self.active_name == "spotify":
+            active_buf = round(len(self.sp_lookahead) * BLOCK_SEC, 3)
+        elif self.active_name in ("a", "b"):
+            active_buf = self.decks[self.active_name].buf_sec()
+
+        standby_buf = 0.0
+        if self.standby_name in ("a", "b"):
+            standby_buf = self.decks[self.standby_name].buf_sec()
+
+        return {
+            "mode": self.config["mode"],
+            "duration": self.config["duration"],
+            "spotify_bridge": bool(self.config["spotify_bridge"]),
+            "trim_silence": bool(self.config["trim_silence"]),
+            "loudness_match": bool(self.config["loudness_match"]),
+            "state": self.state,
+            "bridging": self.state in ("bridging", "wash_wait"),
+            "active_deck": self.active_name,
+            "standby_deck": self.standby_name,
+            "active_buf_sec": active_buf,
+            "standby_buf_sec": standby_buf,
+            "sp_prefill_active": self.sp_prefill_active,
+            "bridge_style": self.bridge_style if self.state in ("bridging", "wash_wait") else "",
+            "bridge_progress": round(min(1.0, self.bridge_pos / float(max(1, self.bridge_total_blocks))), 3) if self.state == "bridging" else 0.0,
+            "bridges_count": self.bridges_count,
+            "underruns": self.underruns,
+            "last_bridge": self.last_bridge,
+            "ts": round(time.time(), 2),
+        }
+
+
+# ============================================================
+# 4. Linux 实时守护主循环
+# ============================================================
+def _write_state_atomic(data: dict[str, Any], path: str = BRIDGE_STATE_PATH):
+    parent = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(parent):
+        return
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o644)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def _fionread(fd: int) -> int:
+    if fcntl is None:
+        return 0
+    buf = bytearray(4)
+    fcntl.ioctl(fd, FIONREAD, buf, True)
+    return struct.unpack("i", buf)[0]
+
+
+def _write_full_pcm(fd: int, data: bytes) -> bool:
+    view = memoryview(data)
+    off = 0
+    total = len(view)
+    while off < total:
+        try:
+            n = os.write(fd, view[off:])
+            if n <= 0:
+                return False
+            off += n
+        except InterruptedError:
+            continue
+        except BlockingIOError:
+            time.sleep(0.002)
+        except OSError:
+            return False
+    return True
+
+
+def run_daemon():
+    shutting_down = False
+
+    def _handle_sig(signum, frame):
+        nonlocal shutting_down
+        shutting_down = True
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+
+    # 打开输出 AUDIO_FIFO (优先继承 fd 3，否则按环境变量 AUDIO_FIFO 打开)
+    audio_fifo_path = os.environ.get("AUDIO_FIFO", "")
+    close_out_fd = False
+    try:
+        os.fstat(3)
+        out_fd = 3
+    except OSError:
+        if not audio_fifo_path:
+            log("缺少 fd 3 与 AUDIO_FIFO 环境变量，退出")
+            sys.exit(1)
+        out_fd = os.open(audio_fifo_path, os.O_RDWR)
+        close_out_fd = True
+
+    # 绑定 Unix DGRAM 控制套接字
+    sock_parent = os.path.dirname(os.path.abspath(BRIDGE_SOCK_PATH))
+    os.makedirs(sock_parent, exist_ok=True)
+    try:
+        os.unlink(BRIDGE_SOCK_PATH)
+    except OSError:
+        pass
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    sock.bind(BRIDGE_SOCK_PATH)
+    try:
+        os.chmod(BRIDGE_SOCK_PATH, 0o666)
+    except OSError:
+        pass
+    sock.setblocking(False)
+
+    cfg = load_config_file(BRIDGE_CONFIG_PATH)
+    engine = BridgeEngine(cfg)
+    engine.sp_fifo_path = os.environ.get("DECK_SP_FIFO", "")
+    log(f"已启动: mode={cfg['mode']} duration={cfg['duration']}s spotify_bridge={cfg['spotify_bridge']} sock={BRIDGE_SOCK_PATH}")
+
+    last_state_write = 0.0
+    last_state_sig = ""
+
+    try:
+        while not shutting_down:
+            # 1) 排空所有待处理的控制消息
+            for _ in range(32):
+                try:
+                    raw_msg = sock.recv(65536)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    break
+                if not raw_msg:
+                    break
+                try:
+                    msg = json.loads(raw_msg.decode("utf-8", errors="replace"))
+                    if isinstance(msg, dict) and msg.get("cmd") == "config" and msg.get("persist", False):
+                        new_cfg = normalize_config(msg.get("config") or msg, engine.config)
+                        save_config_file(new_cfg, BRIDGE_CONFIG_PATH)
+                    engine.handle_command(msg)
+                except Exception as e:
+                    log(f"控制消息处理异常: {e}")
+
+            # 若外部 idle.on 存在而引擎未进入待机, 自动同步待机静音
+            now_wall = time.time()
+            idle_exists = os.path.exists(IDLE_FLAG_PATH)
+            if idle_exists and not engine.idle_paused:
+                engine.handle_command({"cmd": "idle_pause"})
+            elif not idle_exists and engine.idle_paused:
+                engine.handle_command({"cmd": "idle_resume"})
+
+            # 3) 拉取各卡座前瞻音频
+            engine.tick_io()
+
+            # 4) 检查 AUDIO_FIFO 水位并喂入 4096B PCM
+            try:
+                queued = _fionread(out_fd)
+            except OSError:
+                break
+
+            if engine.idle_paused and engine.state == "idle":
+                if queued < OUT_IDLE_LOW:
+                    if not _write_full_pcm(out_fd, ZERO_PCM):
+                        break
+                else:
+                    try:
+                        select.select([sock], [], [], 0.025)
+                    except (OSError, ValueError):
+                        pass
+            elif queued < OUT_WATER_HIGH:
+                blk = engine.render_block()
+                if not _write_full_pcm(out_fd, block_to_pcm_bytes(blk)):
+                    break
+                if engine.active_name == "spotify" and not engine.idle_paused:
+                    engine.pull_spotify_paced()
+            else:
+                try:
+                    select.select([sock], [], [], 0.008)
+                except (OSError, ValueError):
+                    pass
+
+            # 5) 定期或状态变更时原子刷新 bridge.state
+            sig = f"{engine.state}|{engine.active_name}|{engine.standby_name}|{engine.bridges_count}|{engine.config['mode']}|{engine.config['duration']}"
+            if sig != last_state_sig or (now_wall - last_state_write) >= 0.5:
+                _write_state_atomic(engine.get_state_dict(), BRIDGE_STATE_PATH)
+                last_state_write = now_wall
+                last_state_sig = sig
+    finally:
+        for d in engine.decks.values():
+            d.close_fd()
+        try:
+            sock.close()
+        except OSError:
+            pass
+        try:
+            os.unlink(BRIDGE_SOCK_PATH)
+        except OSError:
+            pass
+        if close_out_fd:
+            try:
+                os.close(out_fd)
+            except OSError:
+                pass
+        log("已退出")
+
+
+if __name__ == "__main__":
+    run_daemon()

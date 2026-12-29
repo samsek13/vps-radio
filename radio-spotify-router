@@ -12,6 +12,7 @@
    - 实时解析 librespot stderr，发现 AP 断开/Spirc 关闭超 6s 未自行重连即立即重启；
    - 空闲期每 120s 调用 spotify-helper check-device 巡检设备列表，掉线即复检并重启。
 """
+import fcntl
 import os
 import select
 import signal
@@ -36,8 +37,9 @@ DEACT_FILE = f"{RUN_DIR}/spotify.deactivated_ts"
 CMD_FIFO = f"{RUN_DIR}/cmd.fifo"
 
 BYTES_PER_SEC = 176400  # 44100 * 2ch * 2bytes (s16le)
-READ_SIZE = 16384       # 单次从 librespot stdout 读取上限
+READ_SIZE = 4096        # 23ms 块粒度，提升 Spotify 曲目边界与桥接精度
 PIPE_ATOMIC = 4096      # <= POSIX PIPE_BUF (4096) 且为 4 字节立体声帧整数倍
+F_SETPIPE_SZ = 1031
 ZERO_ATOMIC = b"\x00" * PIPE_ATOMIC
 MAX_PREBUF = 11025 * 4  # 44100 字节 (~0.25s, 严格 4 字节整数倍)
 
@@ -307,6 +309,15 @@ def main():
     except OSError as e:
         log(f"无法打开 AUDIO_FIFO ({AUDIO_FIFO}): {e}")
         sys.exit(1)
+
+    sp_pipe_sz_raw = os.environ.get("SPOTIFY_PIPE_SZ", "").strip()
+    if sp_pipe_sz_raw.isdigit():
+        sp_pipe_sz = int(sp_pipe_sz_raw)
+        if sp_pipe_sz >= 4096:
+            try:
+                fcntl.fcntl(audio_fd, F_SETPIPE_SZ, sp_pipe_sz)
+            except OSError:
+                pass
 
     threading.Thread(target=watchdog_thread, daemon=True).start()
 

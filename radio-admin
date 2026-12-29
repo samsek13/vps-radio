@@ -178,11 +178,138 @@ NCM_HEADERS = {
     "X-Real-IP": "116.25.137.244",
 }
 
-# ---- 音频放大器 (服务端总线增益) & 播放倍速 ----
+# ---- 音频放大器 (服务端总线增益)、播放倍速 & 曲目桥接 (radio-bridge) ----
 VOL_FILE = Path("/var/lib/radiod/bus_volume")
 SPEED_FILE = Path("/var/lib/radiod/play_speed")
 RUN_SPEED_FILE = Path("/run/radiod/play_speed")
+BRIDGE_CONFIG_FILE = Path("/var/lib/radiod/bridge_config.json")
+BRIDGE_STATE_FILE = Path("/run/radiod/bridge.state")
+BRIDGE_SOCK_PATH = "/run/radiod/bridge.sock"
+BRIDGE_VALID_MODES = ("smart", "crossfade", "dj_eq", "echo", "vinyl", "off")
+BRIDGE_DEFAULT_CONFIG = {
+    "mode": "smart",
+    "duration": 5.0,
+    "spotify_bridge": True,
+    "trim_silence": True,
+    "loudness_match": True,
+}
 ZMQ_ADDR = "tcp://127.0.0.1:5555"
+
+def get_bridge_config() -> dict:
+    cfg = dict(BRIDGE_DEFAULT_CONFIG)
+    try:
+        raw = json.loads(BRIDGE_CONFIG_FILE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            m = str(raw.get("mode") or "").strip().lower()
+            if m in BRIDGE_VALID_MODES:
+                cfg["mode"] = m
+            if raw.get("duration") is not None:
+                d = float(raw["duration"])
+                if 1.0 <= d <= 12.0:
+                    cfg["duration"] = round(d, 2)
+            for bk in ("spotify_bridge", "trim_silence", "loudness_match"):
+                if bk in raw and isinstance(raw[bk], bool):
+                    cfg[bk] = raw[bk]
+    except Exception:
+        pass
+    return cfg
+
+def save_bridge_config(cfg: dict) -> bool:
+    try:
+        BRIDGE_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = BRIDGE_CONFIG_FILE.parent / f".bridge_config.tmp.{os.getpid()}.{threading.get_ident()}"
+        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            tmp.chmod(0o666)
+        except OSError:
+            pass
+        tmp.replace(BRIDGE_CONFIG_FILE)
+        return True
+    except OSError:
+        return False
+
+def get_bridge_state() -> dict:
+    try:
+        if BRIDGE_STATE_FILE.exists():
+            data = json.loads(BRIDGE_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {}
+
+def send_bridge_sock(payload: dict) -> tuple[bool, str]:
+    try:
+        import socket
+        if not os.path.exists(BRIDGE_SOCK_PATH):
+            return False, "bridge.sock missing"
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        s.settimeout(0.3)
+        try:
+            s.sendto(json.dumps(payload, ensure_ascii=False).encode("utf-8"), BRIDGE_SOCK_PATH)
+        finally:
+            s.close()
+        return True, "ok"
+    except Exception as e:
+        return False, str(e)
+
+def _parse_bridge_bool(val, field_name: str) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("1", "true", "on", "yes", "y"):
+            return True
+        if s in ("0", "false", "off", "no", "n"):
+            return False
+    raise ValueError(f"{field_name} 需为布尔值 (true/false 或 on/off)")
+
+def execute_bridge(params: dict) -> tuple[bool, str, dict]:
+    """校验并热更新曲目桥接配置 (持久化 + 直推 bridge.sock + 同步 cmd.fifo 刷新 radiod 预载参数)。"""
+    if not isinstance(params, dict):
+        return False, "参数必须是 JSON 对象", get_bridge_config()
+    cfg = get_bridge_config()
+    changed = False
+    if "mode" in params and params["mode"] is not None:
+        m = str(params["mode"]).strip().lower()
+        if m not in BRIDGE_VALID_MODES:
+            return False, f"桥接模式无效，仅支持: {' / '.join(BRIDGE_VALID_MODES)}", cfg
+        cfg["mode"] = m
+        changed = True
+    if "duration" in params and params["duration"] is not None:
+        try:
+            d = float(str(params["duration"]).strip().rstrip("s"))
+        except (TypeError, ValueError):
+            return False, "桥接时长需为数字 (1.0 ~ 12.0 秒)", cfg
+        if d < 1.0 or d > 12.0:
+            return False, "桥接时长需在 1.0 ~ 12.0 秒之间", cfg
+        cfg["duration"] = round(d, 2)
+        changed = True
+    for bk in ("spotify_bridge", "trim_silence", "loudness_match"):
+        if bk in params and params[bk] is not None:
+            try:
+                cfg[bk] = _parse_bridge_bool(params[bk], bk)
+            except ValueError as e:
+                return False, str(e), cfg
+            changed = True
+    if not changed:
+        return False, "未提供任何可修改的桥接参数", cfg
+
+    saved = save_bridge_config(cfg)
+    if not saved:
+        return False, "保存桥接配置失败", cfg
+    sock_ok, _ = send_bridge_sock({"cmd": "config", "config": cfg})
+    if CMD_FIFO.exists():
+        try:
+            _send_fifo_cmd_nonblock("bridge reload")
+        except Exception:
+            pass
+    mode_lbl = cfg["mode"]
+    dur_lbl = f"{cfg['duration']}s"
+    msg = f"曲目桥接已设为: {mode_lbl} ({dur_lbl})" + ("" if sock_ok else " [已存盘, 守护未在线]")
+    return True, msg, cfg
 
 def get_volume() -> float:
     try:
@@ -286,6 +413,7 @@ ALLOWED_COMMANDS = {
     "ffwd": lambda a: f"forward {a[0] if a else '30'}",
     "speed": lambda a: f"speed {a[0]}",
     "volume": lambda a: f"volume {a[0]}",
+    "bridge": lambda a: "bridge " + " ".join(a),
     "spotify-prev": lambda a: "spotify-prev",
     "spotify-skip": lambda a: "skip",
 }
@@ -1597,6 +1725,8 @@ def _classify_command(cmd: str, args: list[str]) -> tuple[str, str, str]:
         return ("speed", "audio", f"{args[0]}x" if args else "")
     if cmd == "volume":
         return ("volume", "audio", f"{args[0]}x" if args else "")
+    if cmd == "bridge":
+        return ("bridge", "audio", " ".join(args) if args else "")
     if cmd == "spotify":
         return ("switch_source", "source", "spotify")
     if cmd in ("playlist", "playlist-play"):
@@ -2197,6 +2327,11 @@ class Handler(BaseHTTPRequestHandler):
                 "paused_sec": st.get("paused_sec", 0),
                 "resumed": resumed,
                 "speed": st.get("speed", 1.0),
+                "bridge": {
+                    "mode": (st.get("bridge") or {}).get("mode", "smart"),
+                    "duration": (st.get("bridge") or {}).get("duration", 5.0),
+                    "bridging": bool((st.get("bridge") or {}).get("bridging", False)),
+                },
                 "progress": st.get("progress"),
                 "cover": np_cover(src) if src else None,
                 "preset": next((p for p, _, _ in PUBLIC_PRESETS if src and preset_active(p, src)), ""),
@@ -2274,6 +2409,8 @@ class Handler(BaseHTTPRequestHandler):
             self.api_volume()
         elif parsed_path == "/api/speed":
             self.api_speed()
+        elif parsed_path == "/api/bridge":
+            self.api_bridge()
         elif parsed_path == "/api/netease-search":
             self.api_netease_search()
         elif parsed_path == "/api/netease-podcast-search":
@@ -2785,6 +2922,40 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "speed": round(sp, 2), "sent": msg})
 
 
+        elif cmd == "bridge":
+            if not args:
+                return self._json(400, {"error": "bridge 需要参数 (如 ['dj_eq', '6'] 或 ['spotify', 'on'])"})
+            sub = str(args[0]).strip().lower()
+            b_params = {}
+            if sub in BRIDGE_VALID_MODES:
+                b_params["mode"] = sub
+                if len(args) > 1:
+                    b_params["duration"] = args[1]
+            elif sub == "duration" and len(args) > 1:
+                b_params["duration"] = args[1]
+            elif sub in ("spotify", "spotify_bridge") and len(args) > 1:
+                b_params["spotify_bridge"] = args[1]
+            elif sub in ("trim", "trim_silence") and len(args) > 1:
+                b_params["trim_silence"] = args[1]
+            elif sub in ("loudness", "loudness_match") and len(args) > 1:
+                b_params["loudness_match"] = args[1]
+            else:
+                return self._json(400, {"error": f"未知 bridge 子命令: {sub}"})
+            ok, msg, cfg = execute_bridge(b_params)
+            if not ok:
+                self._audit(
+                    "admin", "bridge", "audio", req_body=req,
+                    target=f"{sub}", command="bridge", args=[str(x) for x in args],
+                    status="rejected", http_status=400, detail=msg, before=before,
+                )
+                return self._json(400, {"error": msg})
+            self._audit(
+                "admin", "bridge", "audio", req_body=req,
+                target=f"{cfg['mode']} {cfg['duration']}s", command="bridge", args=[str(x) for x in args],
+                sent=msg, status="ok", http_status=200, detail=msg, before=before,
+            )
+            return self._json(200, {"ok": True, "bridge": cfg, "sent": msg})
+
         # 数字 id 校验 (这类命令必须给 args[0])
         if cmd in NUM_ID_CMDS:
             if not args or not re.fullmatch(r"\d+", args[0]):
@@ -3106,6 +3277,27 @@ class Handler(BaseHTTPRequestHandler):
             sent=msg, status="ok", http_status=200, detail=msg, before=before,
         )
         self._json(200, {"ok": True, "speed": sp, "message": msg})
+
+    def api_bridge(self):
+        req = self._read_json()
+        if not isinstance(req, dict):
+            return self._json(400, {"error": "请求体需为 JSON 对象"})
+        before = _current_source_snapshot()
+        ok, msg, cfg = execute_bridge(req)
+        if not ok:
+            self._audit(
+                "admin", "bridge", "audio", req_body=req,
+                target=str(req.get("mode") or ""), command="bridge", args=[json.dumps(req, ensure_ascii=False)[:160]],
+                status="rejected", http_status=400, detail=msg, before=before,
+            )
+            return self._json(400, {"error": msg})
+        self._audit(
+            "admin", "bridge", "audio", req_body=req,
+            target=f"{cfg['mode']} {cfg['duration']}s", command="bridge",
+            args=[cfg["mode"], str(cfg["duration"])],
+            sent=msg, status="ok", http_status=200, detail=msg, before=before,
+        )
+        self._json(200, {"ok": True, "bridge": cfg, "message": msg})
 
 
     def api_netease_search(self):
@@ -4269,13 +4461,18 @@ def compute_track_progress(src: dict | None, is_paused: bool, speed: float, now:
                     }
                 decoded_out_sec = out_us / 1_000_000.0
                 age = max(0.0, now - p_st.st_mtime)
-                buf_cap = min(decoded_out_sec, FIFO_BUF_SEC)
+                b_state = get_bridge_state()
+                if b_state and "active_buf_sec" in b_state:
+                    dyn_buf_sec = max(0.14, float(b_state.get("active_buf_sec") or 0.0) + 0.14)
+                else:
+                    dyn_buf_sec = FIFO_BUF_SEC
+                buf_cap = min(decoded_out_sec, dyn_buf_sec)
                 fifo_rem = max(0.0, buf_cap - age)
                 played_out_sec = max(0.0, decoded_out_sec - fifo_rem)
                 pos_sec = base_sec + played_out_sec * eff_speed
                 if duration_sec and duration_sec > 0:
                     pos_sec = min(pos_sec, duration_sec)
-                stalled = (prog_state != "end" and age > FIFO_BUF_SEC + 1.2)
+                stalled = (prog_state != "end" and age > dyn_buf_sec + 1.2)
                 return {
                     "pos_sec": round(max(0.0, pos_sec), 1),
                     "duration_sec": duration_sec,
@@ -4325,6 +4522,20 @@ def radio_status():
         except Exception:
             pass
     cur_speed = get_speed()
+    b_cfg = get_bridge_config()
+    b_rt = get_bridge_state()
+    b_info = dict(b_cfg)
+    if b_rt:
+        for k in (
+            "state", "bridging", "active_deck", "standby_deck",
+            "active_buf_sec", "standby_buf_sec", "sp_prefill_active",
+            "bridge_style", "bridge_progress", "bridges_count", "underruns", "last_bridge",
+        ):
+            if k in b_rt:
+                b_info[k] = b_rt[k]
+    else:
+        b_info.setdefault("state", "offline")
+        b_info.setdefault("bridging", False)
     st = {
         "radiod": service_active("radiod"),
         "mediamtx": service_active("mediamtx"),
@@ -4332,6 +4543,7 @@ def radio_status():
         "ncm-api": service_active("ncm-api"),
         "volume": get_volume(),
         "speed": cur_speed,
+        "bridge": b_info,
         "paused": is_paused,
         "paused_sec": paused_sec,
     }

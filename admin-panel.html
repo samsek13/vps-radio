@@ -799,6 +799,78 @@
     grid-template-columns: repeat(7, minmax(0, 1fr));
     gap: 4px;
   }
+
+  /* Bay 04: Track Bridge Console */
+  .bridge-bay {
+    grid-column: 1 / -1;
+    border-top: 1px solid var(--seam);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .bridge-mode-grid {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 4px;
+  }
+  .bridge-mode-btn, .bridge-dur-btn, .bridge-toggle-btn {
+    padding: 5px 6px;
+    font-size: 11px;
+    font-family: var(--font-mono);
+    justify-content: center;
+    background: var(--chassis-well);
+    border: 1px solid var(--line-strong);
+    color: var(--ink-2);
+  }
+  .bridge-mode-btn.active, .bridge-dur-btn.active {
+    background: var(--signal);
+    border-color: var(--signal-hi);
+    color: #fff;
+    font-weight: 700;
+  }
+  .bridge-toggle-btn.active {
+    background: rgba(0, 240, 128, 0.14);
+    border-color: rgba(0, 240, 128, 0.55);
+    color: var(--phosphor);
+    font-weight: 700;
+  }
+  .bridge-controls-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .bridge-status-pill {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 2px 7px;
+    border: 1px solid var(--line-strong);
+    color: var(--ink-2);
+    background: var(--chassis-well);
+    letter-spacing: 0.06em;
+  }
+  .bridge-status-pill.bridging {
+    border-color: var(--amber);
+    color: var(--amber);
+    background: rgba(255, 184, 0, 0.12);
+    animation: tallyBlink 0.9s ease-in-out infinite;
+  }
+  .bridge-status-pill.precued {
+    border-color: var(--phosphor);
+    color: var(--phosphor);
+    background: rgba(0, 240, 128, 0.1);
+  }
+  .bridge-status-pill.ready {
+    border-color: rgba(255, 255, 255, 0.25);
+    color: var(--bone);
+  }
+  .bridge-status-pill.off {
+    color: var(--ink-3);
+  }
+  @media (max-width: 720px) {
+    .bridge-mode-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
   .amp-btn {
     padding: 5px 2px;
     font-family: var(--font-mono);
@@ -1907,6 +1979,42 @@
         <div class="row" style="gap:5px;">
           <input type="number" id="customAmpInput" min="0.1" max="10.0" step="0.1" placeholder="手动倍数 0.1 ~ 10.0" style="flex:1; font-family:var(--font-mono); padding:6px 8px;" aria-label="自定义放大倍数">
           <button type="button" class="primary" id="applyAmpBtn" style="padding:6px 11px;">应用</button>
+        </div>
+      </div>
+
+      <!-- Bay 04: Real-Time Dual-Deck Track Bridge -->
+      <div class="hw-bay bridge-bay" id="bridgeCard">
+        <div class="bay-head">
+          <span class="bay-code">04 // 曲目桥接 · TRACK BRIDGE</span>
+          <div class="row" style="gap:6px;">
+            <span class="muted mono" id="bridgeLastInfo">—</span>
+            <span class="bridge-status-pill off" id="bridgeStatePill">READY</span>
+          </div>
+        </div>
+        <div class="bridge-mode-grid" id="bridgeModeGroup" role="group" aria-label="桥接模式">
+          <button type="button" class="bridge-mode-btn" data-mode="smart" title="智能切换: 播客短淡 / 切歌回声 / 低能淡化 / 高能低频交换">SMART 智能</button>
+          <button type="button" class="bridge-mode-btn" data-mode="crossfade" title="等功率余弦/正弦淡入淡出">XFADE 淡化</button>
+          <button type="button" class="bridge-mode-btn" data-mode="dj_eq" title="FFT 两段分频低频交换 + 高频扫频低通">DJ EQ 混音</button>
+          <button type="button" class="bridge-mode-btn" data-mode="echo" title="立体声乒乓 Dub 回声尾声">ECHO 回声</button>
+          <button type="button" class="bridge-mode-btn" data-mode="vinyl" title="黑胶唱机断电减速刹车">VINYL 刹车</button>
+          <button type="button" class="bridge-mode-btn" data-mode="off" title="直通模式 (仅保留 15ms 防爆音斜坡)">OFF 直通</button>
+        </div>
+        <div class="bridge-controls-row">
+          <div class="row" style="gap:4px;" id="bridgeDurGroup">
+            <span class="muted mono" style="margin-right:2px;">时长</span>
+            <button type="button" class="bridge-dur-btn" data-dur="2">2s</button>
+            <button type="button" class="bridge-dur-btn" data-dur="4">4s</button>
+            <button type="button" class="bridge-dur-btn" data-dur="5">5s</button>
+            <button type="button" class="bridge-dur-btn" data-dur="8">8s</button>
+            <button type="button" class="bridge-dur-btn" data-dur="10">10s</button>
+            <input type="number" id="customBridgeDur" min="1.0" max="12.0" step="0.5" placeholder="1~12s" style="width:70px; font-family:var(--font-mono); padding:4px 6px;" aria-label="自定义桥接时长">
+            <button type="button" id="applyBridgeDurBtn" style="padding:4px 8px; font-size:11px;">应用</button>
+          </div>
+          <div class="row" style="gap:5px;">
+            <button type="button" class="bridge-toggle-btn" id="bridgeSpotifyBtn" title="对 Spotify Connect 启用前瞻缓冲与双轨/切歌桥接">Spotify 桥接</button>
+            <button type="button" class="bridge-toggle-btn" id="bridgeTrimBtn" title="自动裁去曲首/曲尾死寂静音">去静音</button>
+            <button type="button" class="bridge-toggle-btn" id="bridgeLoudnessBtn" title="自动安全匹配跨曲响度并在 4s 内平滑释放">响度匹配</button>
+          </div>
         </div>
       </div>
     </section>
@@ -3274,6 +3382,7 @@ async function refreshStatus() {
     }
     if (typeof s.volume === "number") updateAmpUI(s.volume);
     if (typeof s.speed === "number") updateSpeedUI(s.speed);
+    if (s.bridge && typeof updateBridgeUI === "function") updateBridgeUI(s.bridge);
     $("#stListenersVal").textContent = typeof s.listeners === "number"
       ? (s.paused ? `${s.listeners} (待机)` : `${s.listeners} 人`)
       : "—";
@@ -3340,6 +3449,92 @@ $("#applySpeedBtn").addEventListener("click", () => {
   setPlaySpeed(val);
 });
 $("#customSpeedInput").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#applySpeedBtn").click(); });
+
+// ---------- Track Bridge Control (04 // radio-bridge) ----------
+let currentBridge = { mode: "smart", duration: 5.0, spotify_bridge: true, trim_silence: true, loudness_match: true };
+
+function updateBridgeUI(b) {
+  if (!b || typeof b !== "object") return;
+  currentBridge = Object.assign({}, currentBridge, b);
+  document.querySelectorAll("#bridgeModeGroup .bridge-mode-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mode === currentBridge.mode);
+  });
+  const durVal = Number(currentBridge.duration || 5.0);
+  document.querySelectorAll("#bridgeDurGroup .bridge-dur-btn").forEach((btn) => {
+    btn.classList.toggle("active", Math.abs(parseFloat(btn.dataset.dur) - durVal) < 0.05);
+  });
+  const spBtn = $("#bridgeSpotifyBtn");
+  const trBtn = $("#bridgeTrimBtn");
+  const ldBtn = $("#bridgeLoudnessBtn");
+  if (spBtn) spBtn.classList.toggle("active", !!currentBridge.spotify_bridge);
+  if (trBtn) trBtn.classList.toggle("active", !!currentBridge.trim_silence);
+  if (ldBtn) ldBtn.classList.toggle("active", !!currentBridge.loudness_match);
+
+  const pill = $("#bridgeStatePill");
+  if (pill) {
+    if (currentBridge.state === "offline") {
+      pill.className = "bridge-status-pill off";
+      pill.textContent = "OFFLINE";
+    } else if (currentBridge.mode === "off") {
+      pill.className = "bridge-status-pill off";
+      pill.textContent = "OFF";
+    } else if (currentBridge.bridging) {
+      pill.className = "bridge-status-pill bridging";
+      pill.textContent = `BRIDGING · ${(currentBridge.bridge_style || currentBridge.mode).toUpperCase()}`;
+    } else if (currentBridge.standby_deck) {
+      pill.className = "bridge-status-pill precued";
+      pill.textContent = `PRE-CUED ${String(currentBridge.standby_deck).toUpperCase()}`;
+    } else {
+      pill.className = "bridge-status-pill ready";
+      const buf = typeof currentBridge.active_buf_sec === "number" ? ` · ${currentBridge.active_buf_sec.toFixed(1)}s` : "";
+      pill.textContent = `READY${buf}`;
+    }
+  }
+
+  const info = $("#bridgeLastInfo");
+  if (info) {
+    const lb = currentBridge.last_bridge;
+    if (lb && lb.style) {
+      const cnt = currentBridge.bridges_count || 0;
+      info.textContent = `#${cnt} · ${lb.style}/${lb.reason || "auto"} ${lb.duration_sec || 0}s · gain ${lb.gain ?? 1}`;
+    } else if (currentBridge.state === "offline") {
+      info.textContent = "radio-bridge 未在线";
+    } else {
+      info.textContent = `已桥接 ${currentBridge.bridges_count || 0} 次 · 欠载 ${currentBridge.underruns || 0}`;
+    }
+  }
+}
+
+async function applyBridgeConfig(patch) {
+  try {
+    triggerSignalPulse();
+    const r = await api("/admin/api/bridge", patch);
+    toast((r.message || "桥接设置已更新") + " ✓");
+    if (r.bridge) updateBridgeUI(r.bridge);
+    setTimeout(refreshStatus, 400);
+  } catch (e) {
+    toast("桥接设置失败: " + e.message, true);
+  }
+}
+
+document.querySelectorAll("#bridgeModeGroup .bridge-mode-btn").forEach((btn) => {
+  btn.addEventListener("click", () => applyBridgeConfig({ mode: btn.dataset.mode }));
+});
+document.querySelectorAll("#bridgeDurGroup .bridge-dur-btn").forEach((btn) => {
+  btn.addEventListener("click", () => applyBridgeConfig({ duration: parseFloat(btn.dataset.dur) }));
+});
+$("#applyBridgeDurBtn").addEventListener("click", () => {
+  const val = parseFloat($("#customBridgeDur").value);
+  if (isNaN(val) || val < 1.0 || val > 12.0) {
+    toast("请输入 1.0 ~ 12.0 秒之间的桥接时长", true);
+    return;
+  }
+  applyBridgeConfig({ duration: val });
+});
+$("#customBridgeDur").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#applyBridgeDurBtn").click(); });
+$("#bridgeSpotifyBtn").addEventListener("click", () => applyBridgeConfig({ spotify_bridge: !currentBridge.spotify_bridge }));
+$("#bridgeTrimBtn").addEventListener("click", () => applyBridgeConfig({ trim_silence: !currentBridge.trim_silence }));
+$("#bridgeLoudnessBtn").addEventListener("click", () => applyBridgeConfig({ loudness_match: !currentBridge.loudness_match }));
 
 // ---------- Master Bus Amplifier (Zero-Knob Preset & Manual Control) ----------
 function updateAmpUI(vol) {

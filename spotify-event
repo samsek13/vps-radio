@@ -6,9 +6,30 @@ set -euo pipefail
 CMD_FIFO="/run/radiod/cmd.fifo"
 LAST_TRACK_FILE="/run/radiod/spotify_last_track"
 POS_FILE="${RADIOD_SPOTIFY_POS_FILE:-/run/radiod/spotify_pos.json}"
+BRIDGE_SOCK="${RADIOD_BRIDGE_SOCK:-/run/radiod/bridge.sock}"
 [ -p "$CMD_FIFO" ] || exit 0
 
 event="${PLAYER_EVENT:-}"
+
+notify_bridge_sp() {
+    # notify_bridge_sp <event> [track_id] [pos_ms] [dur_ms]
+    [ -S "$BRIDGE_SOCK" ] || return 0
+    python3 -c '
+import json, socket, sys
+sock_path, ev, tid, pos_s, dur_s = sys.argv[1:6]
+msg = {"cmd": "sp_event", "event": ev, "track_id": tid}
+if pos_s.strip().isdigit():
+    msg["pos_ms"] = int(pos_s.strip())
+if dur_s.strip().isdigit():
+    msg["duration_ms"] = int(dur_s.strip())
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.settimeout(0.1)
+try:
+    s.sendto(json.dumps(msg).encode("utf-8"), sock_path)
+finally:
+    s.close()
+' "$BRIDGE_SOCK" "${1:-}" "${2:-}" "${3:-}" "${4:-}" 2>/dev/null || true
+}
 
 write_sp_pos() {
     # write_sp_pos <playing:true|false|keep> [pos_ms_raw] [dur_ms_raw] [track_id_raw]
@@ -102,6 +123,7 @@ case "$event" in
         fi
 
         write_sp_pos "false" "${POSITION_MS:-0}" "${DURATION_MS:-0}" "$track_id"
+        notify_bridge_sp "track_changed" "$track_id" "${POSITION_MS:-0}" "${DURATION_MS:-0}"
         printf '%s\n' "$entry" > "$LAST_TRACK_FILE" 2>/dev/null || true
         printf 'spotify-track %s\n' "$entry" > "$CMD_FIFO" 2>/dev/null || true
         ;;
@@ -111,18 +133,25 @@ case "$event" in
         ;;
     paused)
         write_sp_pos "false" "${POSITION_MS:-}" "${DURATION_MS:-}" "${TRACK_ID:-}"
+        notify_bridge_sp "paused" "${TRACK_ID:-}" "${POSITION_MS:-}" "${DURATION_MS:-}"
         ;;
     seeked|position_correction)
         write_sp_pos "keep" "${POSITION_MS:-}" "${DURATION_MS:-}" "${TRACK_ID:-}"
+        if [ "$event" = "seeked" ]; then
+            notify_bridge_sp "seeked" "${TRACK_ID:-}" "${POSITION_MS:-}" "${DURATION_MS:-}"
+        fi
         ;;
     end_of_track)
+        notify_bridge_sp "end_of_track" "${TRACK_ID:-}" "${POSITION_MS:-}" "${DURATION_MS:-}"
         rm -f "$POS_FILE" 2>/dev/null || true
         ;;
     stopped)
+        notify_bridge_sp "stopped" "${TRACK_ID:-}" "${POSITION_MS:-}" "${DURATION_MS:-}"
         rm -f "$LAST_TRACK_FILE" "$POS_FILE" 2>/dev/null || true
         printf 'spotify-stop\n' > "$CMD_FIFO" 2>/dev/null || true
         ;;
     session_disconnected)
+        notify_bridge_sp "session_disconnected" "${TRACK_ID:-}" "${POSITION_MS:-}" "${DURATION_MS:-}"
         rm -f "$POS_FILE" 2>/dev/null || true
         printf 'spotify-stop\n' > "$CMD_FIFO" 2>/dev/null || true
         ;;

@@ -46,8 +46,10 @@
   - ☁️ **SoundCloud**: 匿名 `client_id` 双 Surface 抓取与自愈刷新；支持用户 Likes 循环、歌单、关键词搜索。
   - 📁 **本地媒体库 (Folder)**: 本地目录音频全库随机（shuffle）或顺序（seq）播放，每轮播完重扫新曲。
   - 💿 **单个音频 (File)**: 指定单个音频无限循环，支持带起始时点（如 `radioctl file xxx.mp3 01:30`）。
-- **切歌/换源永不断流**: 
-  - 总线 ffmpeg 始终持有音频 FIFO 读取端，换源或切歌时仅替换写入者，听众端仅有 ~0.5-2 秒平滑静音，播放器不断开重连。
+- **切歌/换源永不断流与全音源曲目桥接 (`radio-bridge`)**: 
+  - 内置纯 Python + NumPy 实时双卡座音频桥接引擎（Deck A / Deck B 预测式预载 Pre-Cueing + 独立 Spotify 前瞻缓冲），覆盖全部音源（含 Spotify Connect `librespot`）。
+  - 支持 `smart`（默认智能）、`crossfade`（等功率淡化）、`dj_eq`（FFT 2048 点两段分频低频交换 + 低通扫频）、`echo`（立体声乒乓 Dub 回声）、`vinyl`（黑胶断电减速刹车）与 `off`（直通防爆音）6 种过渡模式，配合自动去静音头尾与安全响度匹配。
+  - 若 `radio-bridge` 缺失则自动优雅回落至 `radio-silence-fill` 常驻总线静音垫架构，听众不断开重连。
 - **动态音量平滑控制**: 
   - 依托 ffmpeg `azmq` 滤镜，无需重启动进程即可实时按倍率无级调节音量（0.1x ~ 10.0x），并支持增益持久化。
 - **灵活的播放模式控制**: 
@@ -153,6 +155,9 @@ radioctl forward 30      # 当前曲目快进指定秒数 (默认 30 秒)
 radioctl seek 01:30      # 当前曲目快进/跳转至指定时点 (支持 mm:ss、hh:mm:ss 或纯秒数)
 radioctl speed 1.25      # 动态调整播放倍速 (0.5 ~ 3.0，不变调变速，当前进度无缝接力)
 radioctl volume 1.2      # 动态调整音量倍率 (0.1 ~ 10.0)
+radioctl bridge          # 查看曲目桥接状态 (模式/时长/缓冲/最近过渡)
+radioctl bridge dj_eq 6  # 热切换桥接模式与时长 (smart|crossfade|dj_eq|echo|vinyl|off)
+radioctl bridge spotify on  # 开关 Spotify Connect 双轨桥接
 radioctl mode shuffle    # 切换播放循环规则 (repeat|loop|seq|shuffle)
 radioctl logs 20         # 查看最近 20 条操作审计日志 (谁切歌/换源/调音)
 ```

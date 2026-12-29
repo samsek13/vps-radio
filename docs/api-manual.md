@@ -74,7 +74,7 @@
 |------------|---------------|--------------|
 | `playback` | `skip`, `prev`, `forward`, `seek`, `mode` | 切下一首、上一首、快进、指定时点跳转、切换播放循环模式 |
 | `source` | `switch_source`, `switch_preset` | 切换音源（Spotify / 媒体库 / 网易云 / SoundCloud / B站 / YouTube / Bandcamp / 小宇宙 / QQ音乐 / JAM 播放列表）或点击听众预设频道 |
-| `audio` | `volume`, `speed` | 总线实时音量倍率调整、播放倍速调整 |
+| `audio` | `volume`, `speed`, `bridge` | 总线实时音量倍率调整、播放倍速调整、曲目桥接模式与参数调整 |
 | `library` | `library_upload`, `library_delete` | 上传本地音频至媒体库、删除媒体库文件 |
 | `playlist` | `playlist_create`, `playlist_delete`, `playlist_rename`, `playlist_add`, `playlist_remove`, `playlist_move`, `playlist_reorder`, `playlist_clear`, `playlist_import` | JAM 跨源播放列表增删改排序 |
 | `auth` | `netease_login`, `qqmusic_login`, `qqmusic_logout`, `spotify_auth` | 平台扫码/Cookie/OAuth 登录与登出（不含凭据原文） |
@@ -231,7 +231,7 @@ curl -s -u admin:<密码> \
 
 | 方法与路径 | 说明 | 请求体 / 参数 | 返回示例 / 状态码 |
 |------------|------|---------------|-------------------|
-| `GET /np` | 获取当前播放信息并上报听众心跳 | Query: `cid`（客户端 UUID）、`listening=1\|0`、`leave=1` | `200 {source, listeners, paused, paused_sec, resumed, speed, progress, cover, preset, presets}` |
+| `GET /np` | 获取当前播放信息并上报听众心跳 | Query: `cid`（客户端 UUID）、`listening=1\|0`、`leave=1` | `200 {source, listeners, paused, paused_sec, resumed, speed, bridge, progress, cover, preset, presets}` |
 | `GET` / `POST /np/leave` | 听众离开/关闭标签页时快速缩短心跳 TTL | Query: `cid` | `200 {"ok": true}` |
 | `POST /np/skip` | 听众切下一首（共享 15s 冷却） | Query `cid` 或 Header `X-Client-Id` 或 Body `{"cid","actor"}` | `200 {"ok": true, "sent": "skip"}` / `429` / `503` |
 | `POST /np/preset` | 听众切换公开预设频道（共享 15s 冷却） | JSON: `{"id": "daily"\|"fm"\|"library", "cid"?, "actor"?}` | `200 {"ok": true, "sent": "..."}` / `400` / `429` |
@@ -244,7 +244,7 @@ curl -s -u admin:<密码> \
 ### 4.1 `GET /api/status`
 返回电台完整运行态：
 - 服务活性：`radiod`, `mediamtx`, `caddy`, `ncm-api`（布尔）
-- 音频状态：`volume`, `speed`, `paused`, `paused_sec`, `listeners`, `_now`
+- 音频状态：`volume`, `speed`, `bridge`（配置与实时双卡座状态）, `paused`, `paused_sec`, `listeners`, `_now`
 - 当前音源与进度：`source`（`{name, dir, file, idx, total, order, ts}`）, `progress`
 - 登录与授权状态：`netease_logged_in`, `qqmusic_logged_in`, `spotify_auth_ready`
 - 最近一次 `radiod` 回执：`last_cmd`（`{ts, status, text}`）
@@ -262,6 +262,7 @@ curl -s -u admin:<密码> \
 | `mode` | `[repeat\|loop\|seq\|shuffle]` | 切换当前列表播放模式（非 Spotify） |
 | `speed` | `[倍率]`（`0.5` ~ `3.0`） | 调整播放倍速并从当前位置无缝续播 |
 | `volume` | `[倍数]`（`0.1` ~ `10.0`） | 实时调整总线音量倍率 |
+| `bridge` | `[mode, duration?]` 或 `[duration\|spotify\|trim\|loudness, val]` | 热更新曲目桥接配置（`smart\|crossfade\|dj_eq\|echo\|vinyl\|off`） |
 | `spotify` | `[]` | 切换至 Spotify Connect 音源 |
 | `file` | `[绝对路径, 起始时点?]` | 循环播放 `/var/lib/radiod/media` 下单个文件 |
 | `folder` | `[目录路径, 模式?]` | 循环/随机播放媒体库目录 |
@@ -277,9 +278,10 @@ curl -s -u admin:<密码> \
 | `playlist` | `[列表名, 模式?]` | 从头播放指定 JAM 跨源播放列表 |
 | `playlist-play` | `[列表名, 0基起始下标]` | 从指定下标循环播放 JAM 列表 |
 
-### 4.3 `POST /api/volume` & `POST /api/speed`
+### 4.3 `POST /api/volume`, `POST /api/speed` & `POST /api/bridge`
 - `POST /api/volume`：请求体 `{"volume": 1.25}`（`0.1 ~ 10.0`），通过 ZMQ 即时调节并持久化。
 - `POST /api/speed`：请求体 `{"speed": 1.25}`（`0.5 ~ 3.0`），持久化倍速并无缝 `seek` 续播。
+- `POST /api/bridge`：请求体支持任意子集 `{"mode": "smart|crossfade|dj_eq|echo|vinyl|off", "duration": 5.0, "spotify_bridge": true, "trim_silence": true, "loudness_match": true}`（`duration` 范围 `1.0 ~ 12.0`），持久化至 `/var/lib/radiod/bridge_config.json` 并经 `/run/radiod/bridge.sock` 与 `cmd.fifo` 实时热生效。
 
 ---
 

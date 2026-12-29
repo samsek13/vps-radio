@@ -69,6 +69,7 @@
 #   radioctl seek <时点>                 # 从指定时点播放当前曲目 (如 01:30 或 90)
 #   radioctl speed [倍率]                # 查看或设置播放倍速 (0.5 ~ 3.0, 如 1.25 或 1.5)
 #   radioctl volume [倍数]               # 查看或设置音量放大倍数 (如 1.5)
+#   radioctl bridge [子命令]             # 查看或设置曲目桥接 (smart|crossfade|dj_eq|echo|vinyl|off [秒数])
 #   radioctl ls                          # 列出媒体库 (/var/lib/radiod/media)
 #   radioctl upload-hint                 # 提示 scp 命令行
 #   radioctl logs [条数]                 # 查看最近操作审计日志 (默认 20 条)
@@ -155,6 +156,8 @@ elif cmd == "speed":
     action, category, target = "speed", "audio", f"{args[0]}x" if args else ""
 elif cmd == "volume":
     action, category, target = "volume", "audio", f"{args[0]}x" if args else ""
+elif cmd == "bridge":
+    action, category, target = "bridge", "audio", " ".join(args) if args else ""
 elif cmd == "switch-to-spotify":
     action, category, target = "switch_source", "source", "spotify"
 elif cmd.startswith("switch-to-"):
@@ -340,10 +343,31 @@ case "${1:-status}" in
             _cur_sp="$(cat /var/lib/radiod/play_speed 2>/dev/null || cat /run/radiod/play_speed 2>/dev/null || echo '1.0')"
             _cur_vol="$(cat /var/lib/radiod/bus_volume 2>/dev/null || echo '1.0')"
             _cur_lst="$(cat /run/radiod/listeners 2>/dev/null || echo '0')"
+            _cur_br="$(python3 -c '
+import json
+cfg_p, st_p = "/var/lib/radiod/bridge_config.json", "/run/radiod/bridge.state"
+m, d, extra = "smart", 5.0, ""
+try:
+    c = json.load(open(cfg_p, encoding="utf-8"))
+    m = c.get("mode", "smart"); d = float(c.get("duration", 5.0))
+except Exception:
+    pass
+try:
+    s = json.load(open(st_p, encoding="utf-8"))
+    if s.get("bridging"):
+        st_lbl = s.get("bridge_style") or m
+        extra = f" [过渡:{st_lbl}]"
+    elif s.get("standby_deck"):
+        sb_lbl = s.get("standby_deck", "").upper()
+        extra = f" [已预载 Deck {sb_lbl}]"
+except Exception:
+    pass
+print(f"{m} {d:g}s{extra}")
+' 2>/dev/null || echo "smart 5s")"
             if [ -f /run/radiod/idle.on ]; then
-                echo "状态更新于 ${ago}s 前  (在线听众: ${_cur_lst} 人 [⏸ 0听众待机暂停] | 播放倍速: ${_cur_sp}x | 音量增益: ${_cur_vol}x)"
+                echo "状态更新于 ${ago}s 前  (在线听众: ${_cur_lst} 人 [⏸ 0听众待机暂停] | 播放倍速: ${_cur_sp}x | 音量增益: ${_cur_vol}x | 桥接: ${_cur_br})"
             else
-                echo "状态更新于 ${ago}s 前  (在线听众: ${_cur_lst} 人 | 播放倍速: ${_cur_sp}x | 音量增益: ${_cur_vol}x)"
+                echo "状态更新于 ${ago}s 前  (在线听众: ${_cur_lst} 人 | 播放倍速: ${_cur_sp}x | 音量增益: ${_cur_vol}x | 桥接: ${_cur_br})"
             fi
             # 最近一次控制命令的处理结果 (radiod 写 /run/radiod/cmd.result: ts|OK/FAIL|文本)
             if [ -r "$CMD_RESULT" ]; then
@@ -1505,6 +1529,67 @@ print(f"播放倍速已调整为 {sp}x (从 {hms} 无缝续播)")
             cur="$(cat /var/lib/radiod/bus_volume 2>/dev/null || echo '1.0')"
             echo "当前音量倍数: ${cur}x (设置请运行: radioctl volume <倍数>)"
         fi
+        ;;
+    bridge)
+        sub="${2:-status}"
+        case "$sub" in
+            status)
+                python3 -c '
+import json
+cfg_p, st_p = "/var/lib/radiod/bridge_config.json", "/run/radiod/bridge.state"
+cfg = {"mode": "smart", "duration": 5.0, "spotify_bridge": True, "trim_silence": True, "loudness_match": True}
+try:
+    cfg.update(json.load(open(cfg_p, encoding="utf-8")))
+except Exception:
+    pass
+cm = cfg.get("mode")
+cd = cfg.get("duration")
+cs = "on" if cfg.get("spotify_bridge") else "off"
+ct = "on" if cfg.get("trim_silence") else "off"
+cl = "on" if cfg.get("loudness_match") else "off"
+print(f"曲目桥接配置: mode={cm} duration={cd}s spotify={cs} trim={ct} loudness={cl}")
+try:
+    st = json.load(open(st_p, encoding="utf-8"))
+    ss = st.get("state")
+    ad = st.get("active_deck") or "-"
+    ab = st.get("active_buf_sec", 0)
+    sd = st.get("standby_deck") or "-"
+    sb = st.get("standby_buf_sec", 0)
+    cnt = st.get("bridges_count", 0)
+    ur = st.get("underruns", 0)
+    print(f"实时状态: state={ss} active={ad} (buf={ab:.2f}s) standby={sd} (buf={sb:.2f}s) count={cnt} underruns={ur}")
+    lb = st.get("last_bridge")
+    if isinstance(lb, dict):
+        ls = lb.get("style")
+        lr = lb.get("reason")
+        ld = lb.get("duration_sec")
+        lg = lb.get("gain")
+        lf = lb.get("from_source")
+        lt = lb.get("to_source")
+        print(f"最近桥接: [{ls}/{lr}] {ld}s gain={lg} {lf} -> {lt}")
+except Exception:
+    print("实时状态: radio-bridge 尚未写入状态 (offline)")
+'
+                ;;
+            smart|crossfade|dj_eq|echo|vinyl|off)
+                if [ $# -ge 3 ]; then
+                    send "bridge $sub $3"
+                    echo "已发送桥接设置命令: mode=$sub duration=${3}s"
+                else
+                    send "bridge $sub"
+                    echo "已发送桥接设置命令: mode=$sub"
+                fi
+                ;;
+            duration|spotify|spotify_bridge|trim|trim_silence|loudness|loudness_match)
+                [ $# -ge 3 ] || { echo "用法: radioctl bridge $sub <值>" >&2; exit 2; }
+                send "bridge $sub $3"
+                echo "已发送桥接设置命令: $sub $3"
+                ;;
+            *)
+                echo "用法: radioctl bridge [status | <smart|crossfade|dj_eq|echo|vinyl|off> [秒数] | duration <秒数> | spotify <on|off> | trim <on|off> | loudness <on|off>]" >&2
+                exit 2
+                ;;
+        esac
         ;;
     ls)
         if [ -d "$MEDIA_DIR" ]; then

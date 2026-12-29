@@ -126,19 +126,6 @@ BUS_PID=$!
 # O_RDWR 打开 FIFO 既不阻塞又常持读写两端 → 换源无缝的关键
 exec 3<>"$AUDIO_FIFO"
 
-# FIFO 容量扩到 512KB (~2.9s 音频): 默认 64KB(0.37s) 太浅, netease 源从 CDN 拉流一抖
-# >0.4s 总线即断粮 → 出口流出现缺口 → 听众端 NetEQ 时域拉伸 (忽快忽慢/变调)。
-# 容量是管道实例的属性: 必须在 fd3 持有实例后设置 (mkfifo 后立刻设会随临时 fd 关闭
-# 而失效); 命令替换子进程继承 fd3, 对 3 号 fcntl 即可。失败不致命 → 保留 64KB 默认。
-# fs.pipe-max-size=1MB 限内, 非特权可设 (F_SETPIPE_SZ=1031, 2026-09-14 实测)
-FIFO_CAPA="$(python3 -c 'import fcntl; fcntl.fcntl(3, fcntl.F_SETPIPE_SZ, 512*1024); print(f"{fcntl.fcntl(3, fcntl.F_GETPIPE_SZ)//1024}KB")' 2>/dev/null)" \
-    && log "音频 FIFO 缓冲 ${FIFO_CAPA} (~2.9s)" \
-    || log "警告: FIFO 扩容失败, 保持默认 64KB (~0.37s)"
-
-# 换曲静音垫 (2026-09-14): 换曲/切源空窗给 FIFO 垫静音, 总线 ffmpeg 持续出帧,
-# HLS 段不断流 → 听众时间轴不停走, 不再贴边追赶。
-# gap 信号: 本脚本 touch /run/radiod/gap.on → filler 补静音; 新源出声 (FIFO 水位涨)
-# 或 30s 超时 (spotify 空闲) → filler 自清标志退役。filler 缺席则静默跳过, 无损音质。
 GAP_FLAG="$RUN_DIR/gap.on"
 IDLE_FLAG="$RUN_DIR/idle.on"
 LISTENERS_FILE="$RUN_DIR/listeners"
@@ -153,11 +140,6 @@ export RADIOD_PROGRESS_FILE="$FFMPEG_PROGRESS_FILE"
 export RADIOD_DURATION_FILE="$FFMPEG_DURATION_FILE"
 export RADIOD_RELAY_OFFSET_FILE="$FFMPEG_RELAY_OFFSET_FILE"
 export RADIOD_SPOTIFY_POS_FILE="$SPOTIFY_POS_FILE"
-FILL_PID=""
-if [ -x /usr/local/bin/radio-silence-fill ]; then
-    python3 /usr/local/bin/radio-silence-fill &   # 继承 fd 3 (音频 FIFO)
-    FILL_PID=$!
-fi
 
 SPOTIFY_ACTIVE_FLAG="$RUN_DIR/spotify.active"
 SPOTIFY_RESTART_FLAG="$RUN_DIR/spotify.restart"
@@ -167,10 +149,221 @@ SPOTIFY_LAST_TRACK_FILE="$RUN_DIR/spotify_last_track"
 SKIP_SPOTIFY_PAUSE_ON_STOP=0
 rm -f "$SPOTIFY_ACTIVE_FLAG" "$SPOTIFY_RESTART_FLAG" "$SPOTIFY_STREAMING_FLAG" 2>/dev/null || true
 
+# ---------- 双卡座实时音频桥接引擎 (radio-bridge) ----------
+BRIDGE_BIN="/usr/local/bin/radio-bridge"
+BRIDGE_SOCK="$RUN_DIR/bridge.sock"
+BRIDGE_STATE="$RUN_DIR/bridge.state"
+BRIDGE_CONFIG="$CACHE_DIR/bridge_config.json"
+BRIDGE_ENABLED=0
+BRIDGE_PID=""
+BRIDGE_MODE="smart"
+BRIDGE_DUR="5.0"
+DECK_SP_FIFO=""
+ACTIVE_DECK="a"
+DECK_GEN=0
+ACTIVE_FIFO=""
+ACTIVE_GEN=0
+# 预载 (Pre-Cueing) 槽位状态
+NEXT_PID=""
+NEXT_DECK=""
+NEXT_GEN=0
+NEXT_FIFO=""
+NEXT_IDX=-1
+NEXT_SRC=""
+NEXT_ENTRY=""
+NEXT_READY=0
+NEXT_EOF=0
+PRECUE_TRIED=0
+PRECUE_SKIP_IDX=""
+
+export RADIOD_BRIDGE_SOCK="$BRIDGE_SOCK"
+
+if [ -x "$BRIDGE_BIN" ]; then
+    BRIDGE_ENABLED=1
+    DECK_SP_FIFO="$(mktemp -u /tmp/radiod.XXXXXX.deck_sp.fifo)"
+    mkfifo "$DECK_SP_FIFO" || exit 1
+    if [ ! -s "$BRIDGE_CONFIG" ]; then
+        printf '%s\n' '{"mode": "smart", "duration": 5.0, "spotify_bridge": true, "trim_silence": true, "loudness_match": true}' > "$BRIDGE_CONFIG" 2>/dev/null || true
+        chmod 666 "$BRIDGE_CONFIG" 2>/dev/null || true
+    fi
+fi
+
+bridge_send() {
+    [ "$BRIDGE_ENABLED" = 1 ] || return 0
+    [ -S "$BRIDGE_SOCK" ] || return 0
+    python3 -c '
+import socket, sys
+p, payload = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.settimeout(0.15)
+try:
+    s.sendto(payload.encode("utf-8"), p)
+finally:
+    s.close()
+' "$BRIDGE_SOCK" "$1" 2>/dev/null || true
+}
+
+bridge_json_send() {
+    [ "$BRIDGE_ENABLED" = 1 ] || return 0
+    [ -S "$BRIDGE_SOCK" ] || return 0
+    python3 -c '
+import json, socket, sys
+p = sys.argv[1]
+kv = sys.argv[2:]
+msg = {}
+for item in kv:
+    k, _, v = item.partition("=")
+    if k in ("gen",):
+        try: msg[k] = int(v)
+        except ValueError: msg[k] = 0
+    elif k in ("duration",):
+        try: msg[k] = float(v)
+        except ValueError: msg[k] = 5.0
+    elif k in ("persist", "spotify_bridge", "trim_silence", "loudness_match"):
+        msg[k] = v.lower() in ("1", "true", "on", "yes")
+    else:
+        msg[k] = v
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.settimeout(0.15)
+try:
+    s.sendto(json.dumps(msg, ensure_ascii=False).encode("utf-8"), p)
+finally:
+    s.close()
+' "$BRIDGE_SOCK" "$@" 2>/dev/null || true
+}
+
+get_bridge_settings() {
+    BRIDGE_MODE="smart"
+    BRIDGE_DUR="5.0"
+    [ -r "$BRIDGE_CONFIG" ] || return 0
+    local out m d
+    out="$(python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    m = d.get("mode", "smart")
+    du = d.get("duration", 5.0)
+    print(f"{m}|{du}")
+except Exception:
+    print("smart|5.0")
+' "$BRIDGE_CONFIG" 2>/dev/null || echo "smart|5.0")"
+    m="${out%%|*}"
+    d="${out#*|}"
+    case "$m" in
+        smart|crossfade|dj_eq|echo|vinyl|off) BRIDGE_MODE="$m" ;;
+        *) BRIDGE_MODE="smart" ;;
+    esac
+    if awk -v v="$d" 'BEGIN { exit !(v >= 1.0 && v <= 12.0) }' 2>/dev/null; then
+        BRIDGE_DUR="$d"
+    fi
+}
+
+deck_other() {
+    if [ "${1:-a}" = "a" ]; then
+        echo "b"
+    else
+        echo "a"
+    fi
+}
+
+deck_prog_file() { echo "$RUN_DIR/ffmpeg_${1}.progress"; }
+deck_dur_file()  { echo "$RUN_DIR/ffmpeg_${1}.duration"; }
+deck_relay_file(){ echo "$RUN_DIR/ffmpeg_${1}.relay_offset"; }
+
+reset_deck_progress() {
+    local dk="$1"
+    rm -f "$(deck_prog_file "$dk")" "$(deck_dur_file "$dk")" "$(deck_relay_file "$dk")" 2>/dev/null || true
+}
+
+link_active_deck_progress() {
+    local dk="$1"
+    ln -sfn "$(deck_prog_file "$dk")" "$FFMPEG_PROGRESS_FILE" 2>/dev/null || true
+    ln -sfn "$(deck_dur_file "$dk")" "$FFMPEG_DURATION_FILE" 2>/dev/null || true
+    ln -sfn "$(deck_relay_file "$dk")" "$FFMPEG_RELAY_OFFSET_FILE" 2>/dev/null || true
+}
+
+alloc_deck_fifo() {
+    local dk="$1"
+    DECK_GEN=$((DECK_GEN + 1))
+    local f
+    f="$(mktemp -u /tmp/radiod.deck_${dk}_${DECK_GEN}.XXXXXX.fifo)"
+    mkfifo "$f" || return 1
+    printf '%s' "$f"
+}
+
+remove_fifo_silent() {
+    local f="${1:-}"
+    [ -n "$f" ] && rm -f "$f" 2>/dev/null || true
+}
+
+probe_local_duration_async() {
+    local path="$1" dur_out="$2" key="$3"
+    [ -r "$path" ] || return 0
+    (
+        d="$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 "$path" 2>/dev/null | head -n1 || true)"
+        if [ -n "$d" ] && awk -v v="$d" 'BEGIN { exit !(v > 0) }' 2>/dev/null; then
+            tmp="${dur_out}.tmp.$$"
+            python3 -c 'import json, os, sys; k, v, t = sys.argv[1], float(sys.argv[2]), sys.argv[3]; open(t,"w").write(json.dumps({"key":k,"duration":round(v,1)})); os.chmod(t,0o644)' "$key" "$d" "$tmp" 2>/dev/null && mv -f "$tmp" "$dur_out" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+        fi
+    ) 3>&- 4>&- &
+}
+
+start_bridge() {
+    [ "$BRIDGE_ENABLED" = 1 ] || return 0
+    get_bridge_settings
+    rm -f "$BRIDGE_SOCK" "$BRIDGE_STATE" 2>/dev/null || true
+    AUDIO_FIFO="$AUDIO_FIFO" \
+    DECK_SP_FIFO="$DECK_SP_FIFO" \
+    BRIDGE_CONFIG="$BRIDGE_CONFIG" \
+    BRIDGE_SOCK="$BRIDGE_SOCK" \
+    BRIDGE_STATE="$BRIDGE_STATE" \
+    IDLE_FLAG="$IDLE_FLAG" \
+    python3 "$BRIDGE_BIN" &   # 继承 fd 3 (AUDIO_FIFO)
+    BRIDGE_PID=$!
+    # 等待 Unix DGRAM 控制套接字就绪 (最多 1.5s)
+    local _i=0
+    while [ "$_i" -lt 30 ]; do
+        [ -S "$BRIDGE_SOCK" ] && break
+        sleep 0.05
+        _i=$((_i + 1))
+    done
+    # 若 radio-bridge 在启动瞬间退出 (如缺失 numpy), 立即降级回旧静音垫保护
+    if ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
+        log "警告: radio-bridge 启动失败, 降级回 512KB FIFO + radio-silence-fill"
+        BRIDGE_ENABLED=0
+        BRIDGE_PID=""
+        if [ -z "${FILL_PID:-}" ] && [ -x /usr/local/bin/radio-silence-fill ]; then
+            python3 /usr/local/bin/radio-silence-fill &
+            FILL_PID=$!
+        fi
+    fi
+}
+
+# 旧路径 (仅当 radio-bridge 未部署时启用 512KB 缓冲 + radio-silence-fill 兜底)
+FILL_PID=""
+if [ "$BRIDGE_ENABLED" = 1 ]; then
+    log "已启用 radio-bridge 双卡座实时音频桥接引擎 (AUDIO_FIFO 64KB 轻量总线)"
+    start_bridge
+else
+    FIFO_CAPA="$(python3 -c 'import fcntl; fcntl.fcntl(3, fcntl.F_SETPIPE_SZ, 512*1024); print(f"{fcntl.fcntl(3, fcntl.F_GETPIPE_SZ)//1024}KB")' 2>/dev/null)" \
+        && log "音频 FIFO 缓冲 ${FIFO_CAPA} (~2.9s)" \
+        || log "警告: FIFO 扩容失败, 保持默认 64KB (~0.37s)"
+    if [ -x /usr/local/bin/radio-silence-fill ]; then
+        python3 /usr/local/bin/radio-silence-fill &   # 继承 fd 3 (音频 FIFO)
+        FILL_PID=$!
+    fi
+fi
+
 SPOTIFY_ROUTER_PID=""
 start_spotify_router() {
     if [ -x /usr/local/bin/radio-spotify-router ]; then
-        AUDIO_FIFO="$AUDIO_FIFO" \
+        local sp_target_fifo="$AUDIO_FIFO" sp_pipe_sz=""
+        if [ "$BRIDGE_ENABLED" = 1 ] && [ -n "$DECK_SP_FIFO" ]; then
+            sp_target_fifo="$DECK_SP_FIFO"
+            sp_pipe_sz="32768"
+        fi
+        AUDIO_FIFO="$sp_target_fifo" \
+        SPOTIFY_PIPE_SZ="$sp_pipe_sz" \
         LIBRESPOT_NAME="$LIBRESPOT_NAME" \
         SPOTIFY_BITRATE="$SPOTIFY_BITRATE" \
         CACHE_DIR="$CACHE_DIR" \
@@ -299,9 +492,13 @@ calc_live_pos_sec() {
     fi
     cur_sp=$(get_play_speed)
     if [ -s "$FFMPEG_PROGRESS_FILE" ]; then
+        local _buf_sec="2.972"
+        if [ "$BRIDGE_ENABLED" = 1 ] && [ -s "$BRIDGE_STATE" ]; then
+            _buf_sec=$(python3 -c 'import json, sys; print(float(json.load(open(sys.argv[1])).get("active_buf_sec") or 0.0) + 0.14)' "$BRIDGE_STATE" 2>/dev/null || echo "0.14")
+        fi
         cur_pos=$(python3 -c '
 import os, re, sys, time
-p, bss, sp = sys.argv[1], float(sys.argv[2] or 0), float(sys.argv[3] or 1.0)
+p, bss, sp, bcap = sys.argv[1], float(sys.argv[2] or 0), float(sys.argv[3] or 1.0), float(sys.argv[4] or 2.972)
 try:
     st = os.stat(p)
     with open(p, "rb") as f:
@@ -318,12 +515,12 @@ try:
         sys.exit(0)
     decoded = us / 1_000_000.0
     age = max(0.0, time.time() - st.st_mtime)
-    fifo_cap = min(decoded, 524288.0 / 176400.0)
+    fifo_cap = min(decoded, max(0.0, bcap))
     played_out = max(0.0, decoded - max(0.0, fifo_cap - age))
     print(int(max(0.0, bss + played_out * sp)))
 except Exception:
     sys.exit(1)
-' "$FFMPEG_PROGRESS_FILE" "$base_ss" "$cur_sp" 2>/dev/null || true)
+' "$FFMPEG_PROGRESS_FILE" "$base_ss" "$cur_sp" "$_buf_sec" 2>/dev/null || true)
         if [[ "${cur_pos:-}" =~ ^[0-9]+$ ]]; then
             echo "$cur_pos"
             return
@@ -375,7 +572,11 @@ clear_resume_checkpoint() {
 }
 
 reset_ffmpeg_progress() {
-    rm -f "$FFMPEG_PROGRESS_FILE" "$FFMPEG_DURATION_FILE" "$FFMPEG_RELAY_OFFSET_FILE" 2>/dev/null || true
+    if [ "$BRIDGE_ENABLED" = 1 ]; then
+        reset_deck_progress "$ACTIVE_DECK"
+    else
+        rm -f "$FFMPEG_PROGRESS_FILE" "$FFMPEG_DURATION_FILE" "$FFMPEG_RELAY_OFFSET_FILE" 2>/dev/null || true
+    fi
 }
 
 consume_startup_ss() {
@@ -472,8 +673,14 @@ finally:
 }
 
 stop_source() {
+    local _stop_reason="${1:-switch}"
+    cancel_precue
     if [ "$SRC_NAME" = "spotify" ]; then
-        touch "$GAP_FLAG" 2>/dev/null || true
+        if [ "$BRIDGE_ENABLED" = 1 ]; then
+            bridge_json_send "cmd=deactivate_spotify"
+        else
+            touch "$GAP_FLAG" 2>/dev/null || true
+        fi
         rm -f "$SPOTIFY_ACTIVE_FLAG" "$SPOTIFY_STREAMING_FLAG" 2>/dev/null || true
         date +%s > "$SPOTIFY_DEACT_FILE" 2>/dev/null || true
         if [ -n "$SRC_PID" ]; then
@@ -482,8 +689,14 @@ stop_source() {
             ( "$SPOTIFY_HELPER" pause >/dev/null 2>&1 || true ) 3>&- 4>&- &
         fi
     elif [ -n "$SRC_PID" ]; then
-        touch "$GAP_FLAG" 2>/dev/null   # 静音垫: 换源空窗总线不断粮
+        if [ "$BRIDGE_ENABLED" = 1 ]; then
+            bridge_json_send "cmd=eof" "deck=$ACTIVE_DECK" "gen=$ACTIVE_GEN" "reason=$_stop_reason"
+        else
+            touch "$GAP_FLAG" 2>/dev/null   # 静音垫: 换源空窗总线不断粮
+        fi
         term_kill "$SRC_PID"
+        remove_fifo_silent "$ACTIVE_FIFO"
+        ACTIVE_FIFO=""
     fi
     SKIP_SPOTIFY_PAUSE_ON_STOP=0
     reset_ffmpeg_progress
@@ -492,6 +705,294 @@ stop_source() {
     NT_CTX=""; SC_CTX=""; BILI_CTX=""; YT_CTX=""; BC_CTX=""; XYZ_CTX=""; QQM_CTX=""; XHS_CTX=""
     TRACK_START_SS=0; TRACK_START_TS=0; PAUSED_SS=0; SPOTIFY_IDLE_PAUSED=0
     LAST_SPOTIFY_RESUME_TS=0; SPOTIFY_RESUME_RETRIED=0
+    PRECUE_TRIED=0; PRECUE_SKIP_IDX=""
+}
+
+# ---------- 统一双卡座曲目拉起与预载 (Pre-Cueing) ----------
+spawn_track_to_deck() {
+    # spawn_track_to_deck <src_name> <entry> <deck> <role:active|standby> [ss] [reason]
+    # 成功后设置全局变量: SPAWN_PID SPAWN_FIFO SPAWN_GEN
+    local sname="$1" entry="$2" dk="$3" role="$4" ss="${5:-}" reason="${6:-natural}"
+    local fifo gen prog_f dur_f relay_f helper="" id="" sub_src="" sub_id="" sub_title="" ctx=""
+    local ss_args=() af_args=() af_str=""
+    SPAWN_PID=""; SPAWN_FIFO=""; SPAWN_GEN=0
+
+    fifo="$(alloc_deck_fifo "$dk")" || return 1
+    gen="$DECK_GEN"
+    prog_f="$(deck_prog_file "$dk")"
+    dur_f="$(deck_dur_file "$dk")"
+    relay_f="$(deck_relay_file "$dk")"
+    reset_deck_progress "$dk"
+
+    case "$sname" in
+        netease) ctx="${NT_CTX:-}" ;;
+        soundcloud) ctx="${SC_CTX:-}" ;;
+        bilibili) ctx="${BILI_CTX:-}" ;;
+        youtube) ctx="${YT_CTX:-}" ;;
+        bandcamp) ctx="${BC_CTX:-}" ;;
+        xiaoyuzhou) ctx="${XYZ_CTX:-}" ;;
+        qqmusic) ctx="${QQM_CTX:-}" ;;
+        xiaohongshu) ctx="${XHS_CTX:-}" ;;
+        playlist) ctx="${JAM_PLAYLIST_NAME:-}" ;;
+    esac
+
+    bridge_json_send "cmd=load" "deck=$dk" "gen=$gen" "fifo=$fifo" "role=$role" "reason=$reason" \
+        "source=$sname" "ctx=$ctx" "track=$entry"
+
+    if [ "$sname" = "file" ] || [ "$sname" = "folder" ]; then
+        [ -n "$ss" ] && ss_args=(-ss "$ss")
+        af_str=$(get_speed_af)
+        [ -n "$af_str" ] && af_args=(-af "$af_str")
+        probe_local_duration_async "$entry" "$dur_f" "$entry"
+        ffmpeg \
+            -hide_banner -loglevel warning -nostdin -y \
+            -stats_period 0.5 -progress "$prog_f" \
+            "${ss_args[@]}" \
+            -i "$entry" \
+            -vn -map 0:a:0 \
+            "${af_args[@]}" \
+            -ac 2 -ar 44100 -f s16le \
+            "$fifo" &
+        SPAWN_PID=$!
+    elif [ "$sname" = "playlist" ]; then
+        IFS=$'\t' read -r sub_src sub_id sub_title <<< "$entry"
+        [ -z "$sub_title" ] && sub_title="$sub_id"
+        if [ "$sub_src" = "file" ]; then
+            if [ -r "$sub_id" ]; then
+                [ -n "$ss" ] && ss_args=(-ss "$ss")
+                af_str=$(get_speed_af)
+                [ -n "$af_str" ] && af_args=(-af "$af_str")
+                probe_local_duration_async "$sub_id" "$dur_f" "${sub_src}:${sub_id}"
+                ffmpeg \
+                    -hide_banner -loglevel warning -nostdin -y \
+                    -stats_period 0.5 -progress "$prog_f" \
+                    "${ss_args[@]}" \
+                    -i "$sub_id" \
+                    -vn -map 0:a:0 \
+                    "${af_args[@]}" \
+                    -ac 2 -ar 44100 -f s16le \
+                    "$fifo" &
+                SPAWN_PID=$!
+            else
+                log "playlist: 本地文件不可读 '$sub_id'"
+                (sleep 1; exit 22) &
+                SPAWN_PID=$!
+            fi
+        else
+            case "$sub_src" in
+                netease)     helper="$NETEASE_HELPER" ;;
+                soundcloud)  helper="$SOUNDCLOUD_HELPER" ;;
+                bilibili)    helper="$BILIBILI_HELPER" ;;
+                youtube)     helper="$YOUTUBE_HELPER" ;;
+                bandcamp)    helper="$BANDCAMP_HELPER" ;;
+                xiaoyuzhou)  helper="$XIAOYUZHOU_HELPER" ;;
+                qqmusic)     helper="$QQMUSIC_HELPER" ;;
+                xiaohongshu) helper="$XIAOHONGSHU_HELPER" ;;
+            esac
+            if [ -n "$helper" ] && [ -x "$helper" ]; then
+                local helper_cmd=("$helper" stream "$sub_id" "$fifo")
+                [ -n "$ss" ] && helper_cmd+=("$ss")
+                RADIOD_PROGRESS_FILE="$prog_f" \
+                RADIOD_DURATION_FILE="$dur_f" \
+                RADIOD_RELAY_OFFSET_FILE="$relay_f" \
+                "${helper_cmd[@]}" &
+                SPAWN_PID=$!
+            else
+                log "playlist: 不支持的音源 '$sub_src'"
+                (sleep 1; exit 22) &
+                SPAWN_PID=$!
+            fi
+        fi
+    else
+        id="${entry%% *}"
+        case "$sname" in
+            netease)     helper="$NETEASE_HELPER" ;;
+            soundcloud)  helper="$SOUNDCLOUD_HELPER" ;;
+            bilibili)    helper="$BILIBILI_HELPER" ;;
+            youtube)     helper="$YOUTUBE_HELPER" ;;
+            bandcamp)    helper="$BANDCAMP_HELPER" ;;
+            xiaoyuzhou)  helper="$XIAOYUZHOU_HELPER" ;;
+            qqmusic)     helper="$QQMUSIC_HELPER" ;;
+            xiaohongshu) helper="$XIAOHONGSHU_HELPER" ;;
+        esac
+        local helper_cmd=("$helper" stream "$id" "$fifo")
+        [ -n "$ss" ] && helper_cmd+=("$ss")
+        RADIOD_PROGRESS_FILE="$prog_f" \
+        RADIOD_DURATION_FILE="$dur_f" \
+        RADIOD_RELAY_OFFSET_FILE="$relay_f" \
+        "${helper_cmd[@]}" &
+        SPAWN_PID=$!
+    fi
+    SPAWN_FIFO="$fifo"
+    SPAWN_GEN="$gen"
+    return 0
+}
+
+launch_active_track_cmd() {
+    # launch_active_track_cmd <src_name> <entry> [ss] [reason]
+    # 供所有 start_*_track 复用: 启用桥接时自动轮换 A/B 卡座并分轨软链进度文件
+    local sname="$1" entry="$2" ss="${3:-}" reason="${4:-natural}"
+    if [ "$BRIDGE_ENABLED" = 1 ]; then
+        local old_dk="$ACTIVE_DECK" old_fifo="$ACTIVE_FIFO"
+        ACTIVE_DECK="$(deck_other "$ACTIVE_DECK")"
+        if spawn_track_to_deck "$sname" "$entry" "$ACTIVE_DECK" "active" "$ss" "$reason"; then
+            SRC_PID="$SPAWN_PID"
+            ACTIVE_FIFO="$SPAWN_FIFO"
+            ACTIVE_GEN="$SPAWN_GEN"
+            link_active_deck_progress "$ACTIVE_DECK"
+            if [ -n "$old_fifo" ] && [ "$old_fifo" != "$ACTIVE_FIFO" ]; then
+                remove_fifo_silent "$old_fifo"
+            fi
+            PRECUE_TRIED=0; PRECUE_SKIP_IDX=""
+            return 0
+        fi
+        ACTIVE_DECK="$old_dk"
+        return 1
+    fi
+    return 2
+}
+
+cancel_precue() {
+    if [ -n "${NEXT_PID:-}" ]; then
+        term_kill "$NEXT_PID"
+    fi
+    if [ "$BRIDGE_ENABLED" = 1 ] && [ -n "${NEXT_DECK:-}" ]; then
+        bridge_json_send "cmd=cancel" "deck=$NEXT_DECK" "gen=$NEXT_GEN"
+        reset_deck_progress "$NEXT_DECK"
+    fi
+    remove_fifo_silent "${NEXT_FIFO:-}"
+    NEXT_PID=""; NEXT_DECK=""; NEXT_GEN=0; NEXT_FIFO=""
+    NEXT_IDX=-1; NEXT_SRC=""; NEXT_ENTRY=""; NEXT_READY=0; NEXT_EOF=0
+}
+
+compute_next_candidate() {
+    # 计算下一首候选, 填入 CAND_IDX CAND_ENTRY; 无合适预载目标则返回 1
+    CAND_IDX=-1; CAND_ENTRY=""
+    local total="${#PLAYLIST[@]}"
+    if [ "$SRC_NAME" = "file" ]; then
+        [ -n "$SRC_FILE" ] && [ -r "$SRC_FILE" ] || return 1
+        CAND_IDX=0; CAND_ENTRY="$SRC_FILE"
+        return 0
+    fi
+    [ "$total" -gt 0 ] || return 1
+    if [ "$PLAY_ORDER" = "repeat" ]; then
+        CAND_IDX="$PLAY_IDX"
+        CAND_ENTRY="${PLAYLIST[$CAND_IDX]}"
+        return 0
+    fi
+    local nxt=$((PLAY_IDX + 1))
+    if [ -n "${PRECUE_SKIP_IDX:-}" ] && [ "$PRECUE_SKIP_IDX" -ge 0 ] 2>/dev/null; then
+        nxt=$((PRECUE_SKIP_IDX + 1))
+    fi
+    if [ "$nxt" -ge "$total" ]; then
+        # loop/shuffle 末首不预载，留待原逻辑重扫/重洗；seq 末首无下一首
+        return 1
+    fi
+    CAND_IDX="$nxt"
+    CAND_ENTRY="${PLAYLIST[$CAND_IDX]}"
+    return 0
+}
+
+read_active_duration_sec() {
+    local df="$FFMPEG_DURATION_FILE"
+    if [ "$BRIDGE_ENABLED" = 1 ]; then
+        df="$(deck_dur_file "$ACTIVE_DECK")"
+    fi
+    [ -s "$df" ] || { echo "0"; return; }
+    python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+    val = float(d.get("duration") or 0)
+    print(f"{val:.1f}" if val > 0 else "0")
+except Exception:
+    print("0")
+' "$df" 2>/dev/null || echo "0"
+}
+
+maybe_precue_next() {
+    [ "$BRIDGE_ENABLED" = 1 ] || return 0
+    [ "${PAUSED_BY_IDLE:-0}" = 0 ] || return 0
+    [ ! -e "$IDLE_FLAG" ] || return 0
+    [ -n "${SRC_PID:-}" ] && kill -0 "$SRC_PID" 2>/dev/null || return 0
+    [ "$SRC_NAME" != "none" ] && [ "$SRC_NAME" != "spotify" ] || return 0
+    [ -z "${NEXT_PID:-}" ] && [ "${NEXT_READY:-0}" = 0 ] || return 0
+    [ "${PRECUE_TRIED:-0}" -lt 3 ] || return 0
+
+    local dur_sec cur_pos rem_sec sp win_sec
+    dur_sec="$(read_active_duration_sec)"
+    # 时长未知或太短 (<15s) 跳过预载，仍由前瞻尾缓冲兜底无缝衔接
+    awk -v d="$dur_sec" 'BEGIN { exit !(d >= 15.0) }' 2>/dev/null || return 0
+
+    cur_pos="$(calc_live_pos_sec)"
+    sp="$(get_play_speed)"
+    get_bridge_settings
+    # 实播剩余秒数 = (总时长 - 已播) / 倍速
+    rem_sec="$(awk -v d="$dur_sec" -v c="$cur_pos" -v s="$sp" 'BEGIN { if (s <= 0) s = 1.0; printf "%.1f", (d - c) / s }' 2>/dev/null || echo "999")"
+    win_sec="$(awk -v b="$BRIDGE_DUR" 'BEGIN { printf "%.1f", b + 14.0 }' 2>/dev/null || echo "19.0")"
+    awk -v r="$rem_sec" -v w="$win_sec" 'BEGIN { exit !(r <= w && r >= 2.0) }' 2>/dev/null || return 0
+
+    compute_next_candidate || return 0
+    local standby_dk
+    standby_dk="$(deck_other "$ACTIVE_DECK")"
+    if spawn_track_to_deck "$SRC_NAME" "$CAND_ENTRY" "$standby_dk" "standby" "" "natural"; then
+        NEXT_PID="$SPAWN_PID"
+        NEXT_DECK="$standby_dk"
+        NEXT_GEN="$SPAWN_GEN"
+        NEXT_FIFO="$SPAWN_FIFO"
+        NEXT_IDX="$CAND_IDX"
+        NEXT_SRC="$SRC_NAME"
+        NEXT_ENTRY="$CAND_ENTRY"
+        NEXT_READY=1
+        NEXT_EOF=0
+        log "预载下一曲 -> Deck ${standby_dk^^} ($SRC_NAME #$((CAND_IDX + 1)): ${CAND_ENTRY#* }, rem=${rem_sec}s)"
+    fi
+}
+
+promote_precue() {
+    # promote_precue <reason:natural|skip>
+    local reason="${1:-natural}"
+    [ "$BRIDGE_ENABLED" = 1 ] && [ "${NEXT_READY:-0}" = 1 ] && [ "$NEXT_SRC" = "$SRC_NAME" ] || return 1
+    if [ -n "${NEXT_PID:-}" ] && ! kill -0 "$NEXT_PID" 2>/dev/null && [ "${NEXT_EOF:-0}" = 0 ]; then
+        return 1
+    fi
+    local old_fifo="$ACTIVE_FIFO"
+    ACTIVE_DECK="$NEXT_DECK"
+    ACTIVE_GEN="$NEXT_GEN"
+    ACTIVE_FIFO="$NEXT_FIFO"
+    SRC_PID="${NEXT_PID:-}"
+    if [ -z "$SRC_PID" ] && [ "${NEXT_EOF:-0}" = 1 ]; then
+        # 超短预载曲在备用卡座期已完整解码退出: 挂轻量哨兵进程待内存缓冲播完后自然推进下一首
+        local _sb_wait=2
+        if [ -s "$BRIDGE_STATE" ]; then
+            _sb_wait=$(python3 -c 'import json, math, sys; d=json.load(open(sys.argv[1])); print(max(2, int(math.ceil(float(d.get("standby_buf_sec") or 0)))))' "$BRIDGE_STATE" 2>/dev/null || echo 2)
+        fi
+        ( sleep "$_sb_wait" ) 3>&- 4>&- &
+        SRC_PID=$!
+    fi
+    if [ "$SRC_NAME" = "file" ]; then
+        SRC_FILE="$NEXT_ENTRY"
+    elif [ "$SRC_NAME" = "playlist" ]; then
+        PLAY_IDX="$NEXT_IDX"
+        local _ss="" _si="" _st=""
+        IFS=$'\t' read -r _ss _si _st <<< "$NEXT_ENTRY"
+        [ -z "$_st" ] && _st="$_si"
+        SRC_FILE="${_ss}:${_si} ${_st}"
+    else
+        PLAY_IDX="$NEXT_IDX"
+        SRC_FILE="$NEXT_ENTRY"
+    fi
+    TRACK_START_SS=0; TRACK_START_TS=$(date +%s); PAUSED_SS=0
+    link_active_deck_progress "$ACTIVE_DECK"
+    bridge_json_send "cmd=promote" "deck=$ACTIVE_DECK" "gen=$ACTIVE_GEN" "reason=$reason"
+    remove_fifo_silent "$old_fifo"
+    NEXT_PID=""; NEXT_DECK=""; NEXT_GEN=0; NEXT_FIFO=""
+    NEXT_IDX=-1; NEXT_SRC=""; NEXT_ENTRY=""; NEXT_READY=0; NEXT_EOF=0
+    PRECUE_TRIED=0; PRECUE_SKIP_IDX=""
+    clear_resume_checkpoint
+    write_state; write_last
+    log "无缝提升预载曲目 -> Deck ${ACTIVE_DECK^^} ($SRC_NAME #$((PLAY_IDX + 1)): ${SRC_FILE#* }) [reason=$reason]"
+    return 0
 }
 
 
@@ -523,13 +1024,17 @@ start_spotify() {
     TRACK_START_SS=0; TRACK_START_TS=$(date +%s); PAUSED_SS=0
     rm -f "$SPOTIFY_DEACT_FILE" 2>/dev/null || true
     touch "$SPOTIFY_ACTIVE_FLAG" 2>/dev/null || true
+    if [ "$BRIDGE_ENABLED" = 1 ]; then
+        bridge_json_send "cmd=activate_spotify" "fifo=$DECK_SP_FIFO"
+    fi
     if [ -n "${SPOTIFY_ROUTER_PID:-}" ] && kill -0 "$SPOTIFY_ROUTER_PID" 2>/dev/null; then
         SRC_PID=""
         write_state; write_last
         log "source=spotify (router_pid=$SPOTIFY_ROUTER_PID)"
         return 0
     fi
-    local event_args=()
+    local event_args=() sp_out_fifo="$AUDIO_FIFO"
+    [ "$BRIDGE_ENABLED" = 1 ] && [ -n "$DECK_SP_FIFO" ] && sp_out_fifo="$DECK_SP_FIFO"
     [ -x "$SPOTIFY_EVENT_HELPER" ] && event_args=(--onevent "$SPOTIFY_EVENT_HELPER")
     librespot \
         --name "$LIBRESPOT_NAME" \
@@ -537,7 +1042,7 @@ start_spotify() {
         --disable-audio-cache --volume-ctrl fixed \
         --cache "$CACHE_DIR" \
         "${event_args[@]}" \
-        > "$AUDIO_FIFO" &
+        > "$sp_out_fifo" &
     SRC_PID=$!
     write_state; write_last
     log "source=spotify pid=$SRC_PID"
@@ -564,19 +1069,23 @@ start_file() {
     TRACK_START_TS=$(date +%s); PAUSED_SS=0
     reset_ffmpeg_progress
     local ss_args=() af_args=() af_str
-    [ -n "$ss" ] && ss_args=(-ss "$ss")
-    af_str=$(get_speed_af)
-    [ -n "$af_str" ] && af_args=(-af "$af_str")
-    ffmpeg \
-        -hide_banner -loglevel warning -nostdin -y \
-        -stats_period 0.5 -progress "$FFMPEG_PROGRESS_FILE" \
-        "${ss_args[@]}" \
-        -i "$f" \
-        -vn -map 0:a:0 \
-        "${af_args[@]}" \
-        -ac 2 -ar 44100 -f s16le \
-        "$AUDIO_FIFO" &
-    SRC_PID=$!
+    local _lrc=0
+    launch_active_track_cmd "file" "$f" "$ss" "${LAUNCH_REASON:-natural}" || _lrc=$?
+    if [ "$_lrc" -ne 0 ]; then
+        [ -n "$ss" ] && ss_args=(-ss "$ss")
+        af_str=$(get_speed_af)
+        [ -n "$af_str" ] && af_args=(-af "$af_str")
+        ffmpeg \
+            -hide_banner -loglevel warning -nostdin -y \
+            -stats_period 0.5 -progress "$FFMPEG_PROGRESS_FILE" \
+            "${ss_args[@]}" \
+            -i "$f" \
+            -vn -map 0:a:0 \
+            "${af_args[@]}" \
+            -ac 2 -ar 44100 -f s16le \
+            "$AUDIO_FIFO" &
+        SRC_PID=$!
+    fi
     write_state; write_last
     log "source=file($(basename "$f")) pid=$SRC_PID"
 }
@@ -602,19 +1111,23 @@ start_track() {
     TRACK_START_TS=$(date +%s); PAUSED_SS=0
     reset_ffmpeg_progress
     local ss_args=() af_args=() af_str
-    [ -n "$ss" ] && ss_args=(-ss "$ss")
-    af_str=$(get_speed_af)
-    [ -n "$af_str" ] && af_args=(-af "$af_str")
-    ffmpeg \
-        -hide_banner -loglevel warning -nostdin -y \
-        -stats_period 0.5 -progress "$FFMPEG_PROGRESS_FILE" \
-        "${ss_args[@]}" \
-        -i "$f" \
-        -vn -map 0:a:0 \
-        "${af_args[@]}" \
-        -ac 2 -ar 44100 -f s16le \
-        "$AUDIO_FIFO" &
-    SRC_PID=$!
+    local _lrc=0
+    launch_active_track_cmd "folder" "$f" "$ss" "${LAUNCH_REASON:-natural}" || _lrc=$?
+    if [ "$_lrc" -ne 0 ]; then
+        [ -n "$ss" ] && ss_args=(-ss "$ss")
+        af_str=$(get_speed_af)
+        [ -n "$af_str" ] && af_args=(-af "$af_str")
+        ffmpeg \
+            -hide_banner -loglevel warning -nostdin -y \
+            -stats_period 0.5 -progress "$FFMPEG_PROGRESS_FILE" \
+            "${ss_args[@]}" \
+            -i "$f" \
+            -vn -map 0:a:0 \
+            "${af_args[@]}" \
+            -ac 2 -ar 44100 -f s16le \
+            "$AUDIO_FIFO" &
+        SRC_PID=$!
+    fi
     write_state; write_last
     log "folder[$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: $(basename "$f") pid=$SRC_PID"
 }
@@ -699,10 +1212,14 @@ start_netease_track() {
     fi
     TRACK_START_TS=$(date +%s); PAUSED_SS=0
     reset_ffmpeg_progress
-    local helper_cmd=("$NETEASE_HELPER" stream "$id" "$AUDIO_FIFO")
-    [ -n "$ss" ] && helper_cmd+=("$ss")
-    "${helper_cmd[@]}" &
-    SRC_PID=$!
+    local _lrc=0
+    launch_active_track_cmd "netease" "$entry" "$ss" "${LAUNCH_REASON:-natural}" || _lrc=$?
+    if [ "$_lrc" -ne 0 ]; then
+        local helper_cmd=("$NETEASE_HELPER" stream "$id" "$AUDIO_FIFO")
+        [ -n "$ss" ] && helper_cmd+=("$ss")
+        "${helper_cmd[@]}" &
+        SRC_PID=$!
+    fi
     write_state; write_last
     log "netease[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) pid=$SRC_PID"
 }
@@ -822,10 +1339,14 @@ start_soundcloud_track() {
     fi
     TRACK_START_TS=$(date +%s); PAUSED_SS=0
     reset_ffmpeg_progress
-    local helper_cmd=("$SOUNDCLOUD_HELPER" stream "$id" "$AUDIO_FIFO")
-    [ -n "$ss" ] && helper_cmd+=("$ss")
-    "${helper_cmd[@]}" &
-    SRC_PID=$!
+    local _lrc=0
+    launch_active_track_cmd "soundcloud" "$entry" "$ss" "${LAUNCH_REASON:-natural}" || _lrc=$?
+    if [ "$_lrc" -ne 0 ]; then
+        local helper_cmd=("$SOUNDCLOUD_HELPER" stream "$id" "$AUDIO_FIFO")
+        [ -n "$ss" ] && helper_cmd+=("$ss")
+        "${helper_cmd[@]}" &
+        SRC_PID=$!
+    fi
     write_state; write_last
     log "soundcloud[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) pid=$SRC_PID"
 }
@@ -848,7 +1369,7 @@ start_soundcloud() {
 
     sc_load_list "$ctx" "$cid" || { log "soundcloud: 取 '$ctx' 列表失败"; return 1; }
 
-    stop_source
+    stop_source "switch"
     FAIL_COUNT=0
     PLAYLIST=("${_SC_NEW_LIST[@]}")
     if [ "$ord" = "shuffle" ]; then
@@ -861,7 +1382,9 @@ start_soundcloud() {
         PLAY_IDX="$start"
     fi
     apply_startup_resume_idx || true
+    LAUNCH_REASON="switch"
     start_soundcloud_track
+    LAUNCH_REASON="natural"
 }
 
 advance_soundcloud() {
@@ -948,10 +1471,14 @@ start_bilibili_track() {
     fi
     TRACK_START_TS=$(date +%s); PAUSED_SS=0
     reset_ffmpeg_progress
-    local helper_cmd=("$BILIBILI_HELPER" stream "$id" "$AUDIO_FIFO")
-    [ -n "$ss" ] && helper_cmd+=("$ss")
-    "${helper_cmd[@]}" &
-    SRC_PID=$!
+    local _lrc=0
+    launch_active_track_cmd "bilibili" "$entry" "$ss" "${LAUNCH_REASON:-natural}" || _lrc=$?
+    if [ "$_lrc" -ne 0 ]; then
+        local helper_cmd=("$BILIBILI_HELPER" stream "$id" "$AUDIO_FIFO")
+        [ -n "$ss" ] && helper_cmd+=("$ss")
+        "${helper_cmd[@]}" &
+        SRC_PID=$!
+    fi
     write_state; write_last
     log "bilibili[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) pid=$SRC_PID"
 }
@@ -1058,10 +1585,14 @@ start_youtube_track() {
     fi
     TRACK_START_TS=$(date +%s); PAUSED_SS=0
     reset_ffmpeg_progress
-    local helper_cmd=("$YOUTUBE_HELPER" stream "$id" "$AUDIO_FIFO")
-    [ -n "$ss" ] && helper_cmd+=("$ss")
-    "${helper_cmd[@]}" &
-    SRC_PID=$!
+    local _lrc=0
+    launch_active_track_cmd "youtube" "$entry" "$ss" "${LAUNCH_REASON:-natural}" || _lrc=$?
+    if [ "$_lrc" -ne 0 ]; then
+        local helper_cmd=("$YOUTUBE_HELPER" stream "$id" "$AUDIO_FIFO")
+        [ -n "$ss" ] && helper_cmd+=("$ss")
+        "${helper_cmd[@]}" &
+        SRC_PID=$!
+    fi
     write_state; write_last
     log "youtube[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) pid=$SRC_PID"
 }
@@ -1171,10 +1702,14 @@ start_bandcamp_track() {
     fi
     TRACK_START_TS=$(date +%s); PAUSED_SS=0
     reset_ffmpeg_progress
-    local helper_cmd=("$BANDCAMP_HELPER" stream "$id" "$AUDIO_FIFO")
-    [ -n "$ss" ] && helper_cmd+=("$ss")
-    "${helper_cmd[@]}" &
-    SRC_PID=$!
+    local _lrc=0
+    launch_active_track_cmd "bandcamp" "$entry" "$ss" "${LAUNCH_REASON:-natural}" || _lrc=$?
+    if [ "$_lrc" -ne 0 ]; then
+        local helper_cmd=("$BANDCAMP_HELPER" stream "$id" "$AUDIO_FIFO")
+        [ -n "$ss" ] && helper_cmd+=("$ss")
+        "${helper_cmd[@]}" &
+        SRC_PID=$!
+    fi
     write_state; write_last
     log "bandcamp[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) pid=$SRC_PID"
 }
@@ -1284,10 +1819,14 @@ start_xiaoyuzhou_track() {
     fi
     TRACK_START_TS=$(date +%s); PAUSED_SS=0
     reset_ffmpeg_progress
-    local helper_cmd=("$XIAOYUZHOU_HELPER" stream "$id" "$AUDIO_FIFO")
-    [ -n "$ss" ] && helper_cmd+=("$ss")
-    "${helper_cmd[@]}" &
-    SRC_PID=$!
+    local _lrc=0
+    launch_active_track_cmd "xiaoyuzhou" "$entry" "$ss" "${LAUNCH_REASON:-natural}" || _lrc=$?
+    if [ "$_lrc" -ne 0 ]; then
+        local helper_cmd=("$XIAOYUZHOU_HELPER" stream "$id" "$AUDIO_FIFO")
+        [ -n "$ss" ] && helper_cmd+=("$ss")
+        "${helper_cmd[@]}" &
+        SRC_PID=$!
+    fi
     write_state; write_last
     log "xiaoyuzhou[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) pid=$SRC_PID"
 }
@@ -1395,10 +1934,14 @@ start_qqmusic_track() {
     fi
     TRACK_START_TS=$(date +%s); PAUSED_SS=0
     reset_ffmpeg_progress
-    local helper_cmd=("$QQMUSIC_HELPER" stream "$id" "$AUDIO_FIFO")
-    [ -n "$ss" ] && helper_cmd+=("$ss")
-    "${helper_cmd[@]}" &
-    SRC_PID=$!
+    local _lrc=0
+    launch_active_track_cmd "qqmusic" "$entry" "$ss" "${LAUNCH_REASON:-natural}" || _lrc=$?
+    if [ "$_lrc" -ne 0 ]; then
+        local helper_cmd=("$QQMUSIC_HELPER" stream "$id" "$AUDIO_FIFO")
+        [ -n "$ss" ] && helper_cmd+=("$ss")
+        "${helper_cmd[@]}" &
+        SRC_PID=$!
+    fi
     write_state; write_last
     log "qqmusic[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) pid=$SRC_PID"
 }
@@ -1416,7 +1959,7 @@ start_qqmusic() {
     qqm_load_list "$ctx" "$cid" || { log "qqmusic: 取 '$ctx' 列表失败"; return 1; }
 
     clear_resume_checkpoint
-    stop_source
+    stop_source "switch"
     FAIL_COUNT=0
     PLAYLIST=("${_QQM_NEW_LIST[@]}")
     if [ "$ord" = "shuffle" ]; then
@@ -1429,7 +1972,9 @@ start_qqmusic() {
         PLAY_IDX="$start"
     fi
     apply_startup_resume_idx || true
+    LAUNCH_REASON="switch"
     start_qqmusic_track
+    LAUNCH_REASON="natural"
 }
 
 advance_qqmusic() {
@@ -1515,10 +2060,14 @@ start_xiaohongshu_track() {
     fi
     TRACK_START_TS=$(date +%s); PAUSED_SS=0
     reset_ffmpeg_progress
-    local helper_cmd=("$XIAOHONGSHU_HELPER" stream "$id" "$AUDIO_FIFO")
-    [ -n "$ss" ] && helper_cmd+=("$ss")
-    "${helper_cmd[@]}" &
-    SRC_PID=$!
+    local _lrc=0
+    launch_active_track_cmd "xiaohongshu" "$entry" "$ss" "${LAUNCH_REASON:-natural}" || _lrc=$?
+    if [ "$_lrc" -ne 0 ]; then
+        local helper_cmd=("$XIAOHONGSHU_HELPER" stream "$id" "$AUDIO_FIFO")
+        [ -n "$ss" ] && helper_cmd+=("$ss")
+        "${helper_cmd[@]}" &
+        SRC_PID=$!
+    fi
     write_state; write_last
     log "xiaohongshu[$PLAY_DIR/$PLAY_ORDER] $((PLAY_IDX + 1))/${#PLAYLIST[@]}: ${entry#* } (id=$id) pid=$SRC_PID"
 }
@@ -1536,7 +2085,7 @@ start_xiaohongshu() {
     xhs_load_list "$ctx" "$cid" || { log "xiaohongshu: 取 '$ctx' 列表失败"; return 1; }
 
     clear_resume_checkpoint
-    stop_source
+    stop_source "switch"
     FAIL_COUNT=0
     PLAYLIST=("${_XHS_NEW_LIST[@]}")
     if [ "$ord" = "shuffle" ]; then
@@ -1549,7 +2098,9 @@ start_xiaohongshu() {
         PLAY_IDX="$start"
     fi
     apply_startup_resume_idx || true
+    LAUNCH_REASON="switch"
     start_xiaohongshu_track
+    LAUNCH_REASON="natural"
 }
 
 advance_xiaohongshu() {
@@ -1633,48 +2184,52 @@ start_playlist_track() {
     TRACK_START_TS=$(date +%s); PAUSED_SS=0
     reset_ffmpeg_progress
 
-    if [ "$sub_src" = "file" ]; then
-        if [ -r "$sub_id" ]; then
-            local ss_args=() af_args=() af_str
-            [ -n "$ss" ] && ss_args=(-ss "$ss")
-            af_str=$(get_speed_af)
-            [ -n "$af_str" ] && af_args=(-af "$af_str")
-            ffmpeg \
-                -hide_banner -loglevel warning -nostdin -y \
-                -stats_period 0.5 -progress "$FFMPEG_PROGRESS_FILE" \
-                "${ss_args[@]}" \
-                -i "$sub_id" \
-                -vn -map 0:a:0 \
-                "${af_args[@]}" \
-                -ac 2 -ar 44100 -f s16le \
-                "$AUDIO_FIFO" &
-            SRC_PID=$!
+    local _lrc=0
+    launch_active_track_cmd "playlist" "$entry" "$ss" "${LAUNCH_REASON:-natural}" || _lrc=$?
+    if [ "$_lrc" -ne 0 ]; then
+        if [ "$sub_src" = "file" ]; then
+            if [ -r "$sub_id" ]; then
+                local ss_args=() af_args=() af_str
+                [ -n "$ss" ] && ss_args=(-ss "$ss")
+                af_str=$(get_speed_af)
+                [ -n "$af_str" ] && af_args=(-af "$af_str")
+                ffmpeg \
+                    -hide_banner -loglevel warning -nostdin -y \
+                    -stats_period 0.5 -progress "$FFMPEG_PROGRESS_FILE" \
+                    "${ss_args[@]}" \
+                    -i "$sub_id" \
+                    -vn -map 0:a:0 \
+                    "${af_args[@]}" \
+                    -ac 2 -ar 44100 -f s16le \
+                    "$AUDIO_FIFO" &
+                SRC_PID=$!
+            else
+                log "playlist: 本地文件不可读 '$sub_id'"
+                (sleep 1; exit 22) &
+                SRC_PID=$!
+            fi
         else
-            log "playlist: 本地文件不可读 '$sub_id'"
-            (sleep 1; exit 22) &
-            SRC_PID=$!
-        fi
-    else
-        local helper=""
-        case "$sub_src" in
-            netease)    helper="$NETEASE_HELPER" ;;
-            soundcloud) helper="$SOUNDCLOUD_HELPER" ;;
-            bilibili)   helper="$BILIBILI_HELPER" ;;
-            youtube)    helper="$YOUTUBE_HELPER" ;;
-            bandcamp)   helper="$BANDCAMP_HELPER" ;;
-            xiaoyuzhou) helper="$XIAOHUZHOU_HELPER" ;;
-            qqmusic)    helper="$QQMUSIC_HELPER" ;;
-            xiaohongshu) helper="$XIAOHONGSHU_HELPER" ;;
-        esac
-        if [ -n "$helper" ] && [ -x "$helper" ]; then
-            local helper_cmd=("$helper" stream "$sub_id" "$AUDIO_FIFO")
-            [ -n "$ss" ] && helper_cmd+=("$ss")
-            "${helper_cmd[@]}" &
-            SRC_PID=$!
-        else
-            log "playlist: 不支持的音源 '$sub_src'"
-            (sleep 1; exit 22) &
-            SRC_PID=$!
+            local helper=""
+            case "$sub_src" in
+                netease)    helper="$NETEASE_HELPER" ;;
+                soundcloud) helper="$SOUNDCLOUD_HELPER" ;;
+                bilibili)   helper="$BILIBILI_HELPER" ;;
+                youtube)    helper="$YOUTUBE_HELPER" ;;
+                bandcamp)   helper="$BANDCAMP_HELPER" ;;
+                xiaoyuzhou) helper="$XIAOYUZHOU_HELPER" ;;
+                qqmusic)    helper="$QQMUSIC_HELPER" ;;
+                xiaohongshu) helper="$XIAOHONGSHU_HELPER" ;;
+            esac
+            if [ -n "$helper" ] && [ -x "$helper" ]; then
+                local helper_cmd=("$helper" stream "$sub_id" "$AUDIO_FIFO")
+                [ -n "$ss" ] && helper_cmd+=("$ss")
+                "${helper_cmd[@]}" &
+                SRC_PID=$!
+            else
+                log "playlist: 不支持的音源 '$sub_src'"
+                (sleep 1; exit 22) &
+                SRC_PID=$!
+            fi
         fi
     fi
     write_state; write_last
@@ -1809,7 +2364,7 @@ handle_cmd() {
                     local _prev_src="${SRC_NAME:-}" _prev_dir="${PLAY_DIR:-}" _prev_file="${SRC_FILE:-}"
                     log "检测到 Spotify Connect (VPS Radio) 开始播放, 自动切换至 Spotify 音源"
                     stop_source
-                    drain_audio_fifo
+                    [ "$BRIDGE_ENABLED" = 1 ] || drain_audio_fifo
                     start_spotify
                     (
                         python3 -c '
@@ -1953,8 +2508,10 @@ except OSError: pass
                 return 1
             fi
             clear_resume_checkpoint
-            stop_source
+            stop_source "switch"
+            LAUNCH_REASON="switch"
             start_file "$f" "$ss"
+            LAUNCH_REASON="natural"
             ;;
         switch-to-folder)
             case "$rest" in
@@ -1969,8 +2526,10 @@ except OSError: pass
                 return 1
             fi
             clear_resume_checkpoint
-            stop_source
-            start_folder "$d" "$ord" || { fail "目录无音频文件/启动失败, 回落 spotify"; start_spotify; }
+            stop_source "switch"
+            LAUNCH_REASON="switch"
+            start_folder "$d" "$ord" || { LAUNCH_REASON="natural"; fail "目录无音频文件/启动失败, 回落 spotify"; start_spotify; }
+            LAUNCH_REASON="natural"
             ;;
         switch-to-netease)
             # 协议: switch-to-netease <ctx> <cid> [repeat|loop|seq|shuffle]
@@ -1993,9 +2552,11 @@ except OSError: pass
                 *) fail "switch-to-netease: 未知上下文 '$ctx', 忽略"; return 1 ;;
             esac
             clear_resume_checkpoint
-            stop_source
+            stop_source "switch"
+            LAUNCH_REASON="switch"
             start_netease "$ctx" "$([ "$ctx" = search ] && echo "" || echo "$cid")" "$ord" "$start" \
-                || { fail "取 '$ctx' 列表失败, 回落 spotify"; start_spotify; }
+                || { LAUNCH_REASON="natural"; fail "取 '$ctx' 列表失败, 回落 spotify"; start_spotify; }
+            LAUNCH_REASON="natural"
             ;;
         switch-to-soundcloud)
             # 协议: switch-to-soundcloud <ctx> <cid> [repeat|loop|seq|shuffle]
@@ -2045,9 +2606,11 @@ except OSError: pass
                 *) fail "switch-to-bilibili: 未知上下文 '$ctx', 忽略"; return 1 ;;
             esac
             clear_resume_checkpoint
-            stop_source
+            stop_source "switch"
+            LAUNCH_REASON="switch"
             start_bilibili "$ctx" "$cid" "$ord" "$start" \
-                || { fail "bilibili 切换失败 (取列表失败), 保持之前的音源"; return 1; }
+                || { LAUNCH_REASON="natural"; fail "bilibili 切换失败 (取列表失败), 保持之前的音源"; return 1; }
+            LAUNCH_REASON="natural"
             ;;
         switch-to-youtube)
             # 协议: switch-to-youtube <ctx> <cid> [repeat|loop|seq|shuffle]
@@ -2068,9 +2631,11 @@ except OSError: pass
                 *) fail "switch-to-youtube: 未知上下文 '$ctx', 忽略"; return 1 ;;
             esac
             clear_resume_checkpoint
-            stop_source
+            stop_source "switch"
+            LAUNCH_REASON="switch"
             start_youtube "$ctx" "$cid" "$ord" "$start" \
-                || { fail "youtube 切换失败 (取列表失败), 保持之前的音源"; return 1; }
+                || { LAUNCH_REASON="natural"; fail "youtube 切换失败 (取列表失败), 保持之前的音源"; return 1; }
+            LAUNCH_REASON="natural"
             ;;
         switch-to-bandcamp)
             # 协议: switch-to-bandcamp <ctx> <cid> [repeat|loop|seq|shuffle]
@@ -2091,9 +2656,11 @@ except OSError: pass
                 *) fail "switch-to-bandcamp: 未知上下文 '$ctx', 忽略"; return 1 ;;
             esac
             clear_resume_checkpoint
-            stop_source
+            stop_source "switch"
+            LAUNCH_REASON="switch"
             start_bandcamp "$ctx" "$cid" "$ord" "$start" \
-                || { fail "bandcamp 切换失败 (取列表失败), 保持之前的音源"; return 1; }
+                || { LAUNCH_REASON="natural"; fail "bandcamp 切换失败 (取列表失败), 保持之前的音源"; return 1; }
+            LAUNCH_REASON="natural"
             ;;
         switch-to-xiaoyuzhou)
             # 协议: switch-to-xiaoyuzhou <ctx> <cid> [repeat|loop|seq|shuffle]
@@ -2114,9 +2681,11 @@ except OSError: pass
                 *) fail "switch-to-xiaoyuzhou: 未知上下文 '$ctx', 忽略"; return 1 ;;
             esac
             clear_resume_checkpoint
-            stop_source
+            stop_source "switch"
+            LAUNCH_REASON="switch"
             start_xiaoyuzhou "$ctx" "$cid" "$ord" "$start" \
-                || { fail "xiaoyuzhou 切换失败 (取列表失败或为付费内容), 保持之前的音源"; return 1; }
+                || { LAUNCH_REASON="natural"; fail "xiaoyuzhou 切换失败 (取列表失败或为付费内容), 保持之前的音源"; return 1; }
+            LAUNCH_REASON="natural"
             ;;
         switch-to-qqmusic)
             # 协议: switch-to-qqmusic <ctx> <cid> [repeat|loop|seq|shuffle]
@@ -2185,9 +2754,11 @@ except OSError: pass
                 return 1
             fi
             clear_resume_checkpoint
-            stop_source
+            stop_source "switch"
+            LAUNCH_REASON="switch"
             start_playlist "$pl_name" "$ord" "$start" \
-                || { fail "playlist 切换失败 ('$pl_name'), 保持之前的音源"; return 1; }
+                || { LAUNCH_REASON="natural"; fail "playlist 切换失败 ('$pl_name'), 保持之前的音源"; return 1; }
+            LAUNCH_REASON="natural"
             note "已切换到播放列表: $pl_name ($ord)"
             ;;
         mode)
@@ -2199,6 +2770,7 @@ except OSError: pass
             local new_ord="$rest"
             case "$new_ord" in
                 repeat|loop|seq|shuffle)
+                    cancel_precue
                     PLAY_ORDER="$new_ord"
                     write_state
                     write_last
@@ -2209,6 +2781,81 @@ except OSError: pass
                     return 1
                     ;;
             esac
+            ;;
+        bridge)
+            # 协议: bridge <mode> [duration] | bridge duration <sec> | bridge spotify <on|off> | bridge trim <on|off> | bridge loudness <on|off>
+            if [ "$BRIDGE_ENABLED" != 1 ]; then
+                fail "bridge: 当前未安装 radio-bridge 守护进程"
+                return 1
+            fi
+            local bsub="${rest%% *}" bval="" _bout="" _brc=0
+            [ "$bsub" != "$rest" ] && bval="${rest#* }"
+            bval="${bval#"${bval%%[![:space:]]*}"}"
+            _bout="$(python3 -c '
+import json, os, socket, sys
+cfg_path, sock_path, sub, val = sys.argv[1:5]
+VALID = ("smart", "crossfade", "dj_eq", "echo", "vinyl", "off")
+try:
+    cfg = json.load(open(cfg_path, encoding="utf-8"))
+except Exception:
+    cfg = {"mode": "smart", "duration": 5.0, "spotify_bridge": True, "trim_silence": True, "loudness_match": True}
+def parse_bool(s):
+    sl = s.strip().lower()
+    if sl in ("1", "true", "on", "yes"): return True
+    if sl in ("0", "false", "off", "no"): return False
+    return None
+sub_l = sub.strip().lower()
+if sub_l in VALID:
+    cfg["mode"] = sub_l
+    if val.strip():
+        d = float(val.strip().rstrip("s"))
+        if d < 1.0 or d > 12.0: raise ValueError("时长需在 1.0 ~ 12.0 秒之间")
+        cfg["duration"] = round(d, 2)
+elif sub_l == "duration":
+    d = float(val.strip().rstrip("s"))
+    if d < 1.0 or d > 12.0: raise ValueError("时长需在 1.0 ~ 12.0 秒之间")
+    cfg["duration"] = round(d, 2)
+elif sub_l in ("spotify", "spotify_bridge"):
+    b = parse_bool(val)
+    if b is None: raise ValueError("参数需为 on 或 off")
+    cfg["spotify_bridge"] = b
+elif sub_l in ("trim", "trim_silence"):
+    b = parse_bool(val)
+    if b is None: raise ValueError("参数需为 on 或 off")
+    cfg["trim_silence"] = b
+elif sub_l in ("loudness", "loudness_match"):
+    b = parse_bool(val)
+    if b is None: raise ValueError("参数需为 on 或 off")
+    cfg["loudness_match"] = b
+elif sub_l == "reload":
+    pass
+else:
+    raise ValueError(f"未知 bridge 子命令: {sub}")
+if sub_l != "reload":
+    tmp = f"{cfg_path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    try: os.chmod(tmp, 0o666)
+    except OSError: pass
+    os.replace(tmp, cfg_path)
+if os.path.exists(sock_path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    s.settimeout(0.2)
+    try:
+        s.sendto(json.dumps({"cmd": "config", "config": cfg}).encode("utf-8"), sock_path)
+    finally:
+        s.close()
+bm = cfg["mode"]
+bd = cfg["duration"]
+print(f"{bm}|{bd}")
+' "$BRIDGE_CONFIG" "$BRIDGE_SOCK" "$bsub" "$bval" 2>&1)" || _brc=$?
+            if [ "$_brc" -eq 0 ]; then
+                get_bridge_settings
+                note "曲目桥接已设为: mode=$BRIDGE_MODE duration=${BRIDGE_DUR}s"
+            else
+                fail "bridge: ${_bout:-参数无效}"
+                return 1
+            fi
             ;;
         skip)
             local now_ts; now_ts=$(date +%s)
@@ -2224,14 +2871,33 @@ except OSError: pass
                     fi
                     LAST_SKIP_TS="$now_ts"
                     clear_resume_checkpoint
-                    # 立即置位静音垫, 避免杀进程到主循环检测之间的空窗断流
-                    touch "$GAP_FLAG" 2>/dev/null
+                    # 优先直接提升已预载卡座实现零等待桥接切歌
+                    if [ "$BRIDGE_ENABLED" = 1 ] && [ "${NEXT_READY:-0}" = 1 ] && [ "$NEXT_SRC" = "$SRC_NAME" ] && [ "$NEXT_IDX" -ne "$PLAY_IDX" ]; then
+                        bridge_json_send "cmd=eof" "deck=$ACTIVE_DECK" "gen=$ACTIVE_GEN" "reason=skip"
+                        if [ -n "$SRC_PID" ]; then
+                            term_kill "$SRC_PID"
+                        fi
+                        if promote_precue "skip"; then
+                            LAST_START=$(date +%s)
+                            note "skip: 已无缝桥接提升预载曲目 ($SRC_NAME $((PLAY_IDX + 1))/${#PLAYLIST[@]})"
+                            return 0
+                        fi
+                    fi
+                    cancel_precue
+                    if [ "$BRIDGE_ENABLED" = 1 ]; then
+                        bridge_json_send "cmd=eof" "deck=$ACTIVE_DECK" "gen=$ACTIVE_GEN" "reason=skip"
+                    else
+                        # 立即置位静音垫, 避免杀进程到主循环检测之间的空窗断流
+                        touch "$GAP_FLAG" 2>/dev/null
+                    fi
                     SKIP_PENDING=1
                     if [ -n "$SRC_PID" ]; then
                         term_kill "$SRC_PID"
                         note "skip: 已发送跳曲信号 (下一首由主循环衔接)"
                     else
+                        LAUNCH_REASON="skip"
                         "advance_${SRC_NAME}"
+                        LAUNCH_REASON="natural"
                         SKIP_PENDING=0
                         note "skip: 已切至下一首 ($SRC_NAME $((PLAY_IDX + 1))/${#PLAYLIST[@]})"
                     fi
@@ -2274,8 +2940,14 @@ except OSError: pass
                 return 1
             fi
 
+            cancel_precue
             term_kill "$SRC_PID"
-            drain_audio_fifo
+            if [ "$BRIDGE_ENABLED" = 1 ]; then
+                bridge_json_send "cmd=seek_reset"
+            else
+                drain_audio_fifo
+            fi
+            LAUNCH_REASON="seek"
             IN_SEEK=1
             SEEK_TIME=$(date +%s)
             SEEK_RETRY_SS="$ss"
@@ -2284,75 +2956,77 @@ except OSError: pass
             case "$SRC_NAME" in
                 file)
                     f="$SRC_FILE"
-                    [ -n "$f" ] && [ -r "$f" ] || { fail "seek: 当前文件不可读"; return 1; }
+                    [ -n "$f" ] && [ -r "$f" ] || { LAUNCH_REASON="natural"; fail "seek: 当前文件不可读"; return 1; }
                     start_file "$f" "$ss"
                     note "已从 $ss 开始播放当前文件: $(basename "$f")"
                     ;;
                 folder)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前播放列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "seek: 当前播放列表为空"; return 1; }
                     start_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: $(basename "${PLAYLIST[$PLAY_IDX]}")"
                     ;;
                 netease)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前网易云列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "seek: 当前网易云列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_netease_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: ${entry#* }"
                     ;;
                 soundcloud)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前 SoundCloud 列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "seek: 当前 SoundCloud 列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_soundcloud_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: ${entry#* }"
                     ;;
                 bilibili)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前哔哩哔哩列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "seek: 当前哔哩哔哩列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_bilibili_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: ${entry#* }"
                     ;;
                 youtube)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前 YouTube 列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "seek: 当前 YouTube 列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_youtube_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: ${entry#* }"
                     ;;
                 bandcamp)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前 Bandcamp 列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "seek: 当前 Bandcamp 列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_bandcamp_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: ${entry#* }"
                     ;;
                 xiaoyuzhou)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前小宇宙列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "seek: 当前小宇宙列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_xiaoyuzhou_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 集: ${entry#* }"
                     ;;
                 qqmusic)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前 QQ音乐列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "seek: 当前 QQ音乐列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_qqmusic_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: ${entry#* }"
                     ;;
                 xiaohongshu)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前小红书列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "seek: 当前小红书列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_xiaohongshu_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 个: ${entry#* }"
                     ;;
                 playlist)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "seek: 当前播放列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "seek: 当前播放列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}" sub_src sub_id sub_title
                     IFS=$'\t' read -r sub_src sub_id sub_title <<< "$entry"
                     start_playlist_track "$ss"
                     note "已从 $ss 开始播放第 $((PLAY_IDX + 1))/${#PLAYLIST[@]} 首: $sub_title"
                     ;;
                 *)
+                    LAUNCH_REASON="natural"
                     fail "seek: 当前音源 ($SRC_NAME) 不支持从指定时点播放"
                     return 1
                     ;;
             esac
+            LAUNCH_REASON="natural"
             [ "${PAUSED_BY_IDLE:-0}" = 1 ] && save_resume_checkpoint "$PAUSED_SS" 1
             FAIL_COUNT=0
             LAST_START=$(date +%s)
@@ -2386,8 +3060,14 @@ except OSError: pass
             local ss
             ss=$(format_hms "$target_sec")
 
+            cancel_precue
             term_kill "$SRC_PID"
-            drain_audio_fifo
+            if [ "$BRIDGE_ENABLED" = 1 ]; then
+                bridge_json_send "cmd=seek_reset"
+            else
+                drain_audio_fifo
+            fi
+            LAUNCH_REASON="seek"
             IN_SEEK=1
             SEEK_TIME=$(date +%s)
             SEEK_RETRY_SS="$ss"
@@ -2396,75 +3076,77 @@ except OSError: pass
             case "$SRC_NAME" in
                 file)
                     f="$SRC_FILE"
-                    [ -n "$f" ] && [ -r "$f" ] || { fail "forward: 当前文件不可读"; return 1; }
+                    [ -n "$f" ] && [ -r "$f" ] || { LAUNCH_REASON="natural"; fail "forward: 当前文件不可读"; return 1; }
                     start_file "$f" "$ss"
                     note "已快进 $step 秒至 $ss: $(basename "$f")"
                     ;;
                 folder)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前播放列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "forward: 当前播放列表为空"; return 1; }
                     start_track "$ss"
                     note "已快进 $step 秒至 $ss: $(basename "${PLAYLIST[$PLAY_IDX]}")"
                     ;;
                 netease)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前网易云列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "forward: 当前网易云列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_netease_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
                 soundcloud)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前 SoundCloud 列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "forward: 当前 SoundCloud 列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_soundcloud_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
                 bilibili)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前哔哩哔哩列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "forward: 当前哔哩哔哩列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_bilibili_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
                 youtube)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前 YouTube 列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "forward: 当前 YouTube 列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_youtube_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
                 bandcamp)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前 Bandcamp 列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "forward: 当前 Bandcamp 列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_bandcamp_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
                 xiaoyuzhou)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前小宇宙列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "forward: 当前小宇宙列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_xiaoyuzhou_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
                 qqmusic)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前 QQ音乐列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "forward: 当前 QQ音乐列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_qqmusic_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
                 xiaohongshu)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前小红书列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "forward: 当前小红书列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}"
                     start_xiaohongshu_track "$ss"
                     note "已快进 $step 秒至 $ss: ${entry#* }"
                     ;;
                 playlist)
-                    [ "${#PLAYLIST[@]}" -gt 0 ] || { fail "forward: 当前播放列表为空"; return 1; }
+                    [ "${#PLAYLIST[@]}" -gt 0 ] || { LAUNCH_REASON="natural"; fail "forward: 当前播放列表为空"; return 1; }
                     local entry="${PLAYLIST[$PLAY_IDX]}" sub_src sub_id sub_title
                     IFS=$'\t' read -r sub_src sub_id sub_title <<< "$entry"
                     start_playlist_track "$ss"
                     note "已快进 $step 秒至 $ss: $sub_title"
                     ;;
                 *)
+                    LAUNCH_REASON="natural"
                     fail "forward: 当前音源 ($SRC_NAME) 不支持快进"
                     return 1
                     ;;
             esac
+            LAUNCH_REASON="natural"
             [ "${PAUSED_BY_IDLE:-0}" = 1 ] && save_resume_checkpoint "$PAUSED_SS" 1
             FAIL_COUNT=0
             LAST_START=$(date +%s)
@@ -2505,8 +3187,14 @@ except OSError: pass
             local ss
             ss=$(format_hms "$cur_pos")
 
+            cancel_precue
             term_kill "$SRC_PID"
-            drain_audio_fifo
+            if [ "$BRIDGE_ENABLED" = 1 ]; then
+                bridge_json_send "cmd=seek_reset"
+            else
+                drain_audio_fifo
+            fi
+            LAUNCH_REASON="seek"
             IN_SEEK=1
             SEEK_TIME=$(date +%s)
             SEEK_RETRY_SS="$ss"
@@ -2548,6 +3236,7 @@ except OSError: pass
                     [ "${#PLAYLIST[@]}" -gt 0 ] && start_playlist_track "$ss"
                     ;;
             esac
+            LAUNCH_REASON="natural"
             [ "${PAUSED_BY_IDLE:-0}" = 1 ] && save_resume_checkpoint "$PAUSED_SS" 1
             note "播放倍速已调整为 ${sp}x (从 $ss 续播)"
             FAIL_COUNT=0
@@ -2580,6 +3269,8 @@ except OSError: pass
             if [ "$SRC_NAME" = "spotify" ]; then
                 PAUSED_BY_IDLE=1
                 touch "$IDLE_FLAG" 2>/dev/null || true
+                cancel_precue
+                [ "$BRIDGE_ENABLED" = 1 ] && bridge_json_send "cmd=idle_pause"
                 if [ -x "$SPOTIFY_HELPER" ]; then
                     (
                         out=$("$SPOTIFY_HELPER" idle-pause 2>&1)
@@ -2608,18 +3299,23 @@ except OSError: pass
                 PAUSED_BY_IDLE=1
                 TRACK_START_SS="$PAUSED_SS"
                 TRACK_START_TS=0
+                cancel_precue
                 touch "$IDLE_FLAG" 2>/dev/null || true
+                [ "$BRIDGE_ENABLED" = 1 ] && bridge_json_send "cmd=idle_pause"
                 write_state
                 save_resume_checkpoint "$PAUSED_SS" 1
                 if [ -n "$SRC_PID" ]; then
                     term_kill "$SRC_PID"
                     SRC_PID=""
                 fi
+                remove_fifo_silent "$ACTIVE_FIFO"
+                ACTIVE_FIFO=""
                 reset_ffmpeg_progress
                 log "在线听众 0 人, 停止播放并挂起于 $(format_hms "$PAUSED_SS") ($SRC_NAME: ${SRC_FILE:-无})"
             else
                 PAUSED_BY_IDLE=1
                 touch "$IDLE_FLAG" 2>/dev/null || true
+                [ "$BRIDGE_ENABLED" = 1 ] && bridge_json_send "cmd=idle_pause"
             fi
             ;;
         idle-resume)
@@ -2632,11 +3328,13 @@ except OSError: pass
             fi
             PAUSED_BY_IDLE=0
             rm -f "$IDLE_FLAG" 2>/dev/null || true
+            [ "$BRIDGE_ENABLED" = 1 ] && bridge_json_send "cmd=idle_resume"
             if [ "$SRC_NAME" != "spotify" ] || [ ! -e "$SPOTIFY_STREAMING_FLAG" ]; then
-                touch "$GAP_FLAG" 2>/dev/null || true
+                [ "$BRIDGE_ENABLED" = 1 ] || touch "$GAP_FLAG" 2>/dev/null || true
             fi
             if [ "$SRC_NAME" = "spotify" ]; then
                 touch "$SPOTIFY_ACTIVE_FLAG" 2>/dev/null || true
+                [ "$BRIDGE_ENABLED" = 1 ] && bridge_json_send "cmd=activate_spotify" "fifo=$DECK_SP_FIFO"
                 LAST_SPOTIFY_RESUME_TS=$(date +%s)
                 SPOTIFY_RESUME_RETRIED=0
                 if [ -x "$SPOTIFY_HELPER" ]; then
@@ -2659,7 +3357,12 @@ except OSError: pass
                     local resume_sec="${PAUSED_SS:-${TRACK_START_SS:-0}}"
                     local ss=""
                     [ "${resume_sec:-0}" -gt 0 ] 2>/dev/null && ss=$(format_hms "$resume_sec")
-                    drain_audio_fifo
+                    if [ "$BRIDGE_ENABLED" = 1 ]; then
+                        bridge_json_send "cmd=seek_reset"
+                    else
+                        drain_audio_fifo
+                    fi
+                    LAUNCH_REASON="seek"
                     IN_SEEK=1
                     SEEK_TIME=$(date +%s)
                     SEEK_RETRY_SS="$ss"
@@ -2679,6 +3382,7 @@ except OSError: pass
                         xiaohongshu) [ "${#PLAYLIST[@]}" -gt 0 ] && start_xiaohongshu_track "$ss" ;;
                         playlist)   [ "${#PLAYLIST[@]}" -gt 0 ] && start_playlist_track "$ss" ;;
                     esac
+                    LAUNCH_REASON="natural"
                     rm -f "$RESUME_STATE_FILE" "$RESUME_CHECKPOINT_FILE" 2>/dev/null || true
                     log "在线听众 >0 人, 立即从 $(format_hms "${resume_sec:-0}") 恢复播放 ($SRC_NAME: ${SRC_FILE:-无})"
                 fi
@@ -2698,17 +3402,22 @@ cleanup() {
         _save_sec=$(get_cur_pos_sec)
         save_resume_checkpoint "${_save_sec:-0}" "${PAUSED_BY_IDLE:-0}"
     fi
+    cancel_precue
     reset_ffmpeg_progress
     SKIP_SPOTIFY_PAUSE_ON_STOP=1
-    # 先杀静音垫与常驻 Spotify 路由守护 (它们持有或打开了音频 FIFO, 不杀会挡住下面"关 fd 3 → 总线读 EOF"的退出路径)
+    # 先杀静音垫 / 桥接守护与常驻 Spotify 路由守护 (它们持有或打开了音频 FIFO, 不杀会挡住下面"关 fd 3 → 总线读 EOF"的退出路径)
     [ -n "$FILL_PID" ] && term_kill "$FILL_PID"
+    [ -n "${BRIDGE_PID:-}" ] && term_kill "$BRIDGE_PID"
     [ -n "${SPOTIFY_ROUTER_PID:-}" ] && term_kill "$SPOTIFY_ROUTER_PID"
     rm -f "$GAP_FLAG" "$IDLE_FLAG" "$SPOTIFY_ACTIVE_FLAG" "$SPOTIFY_RESTART_FLAG" "$SPOTIFY_STREAMING_FLAG"
     # 先关音频 FIFO fd: 这是唯一写者时, 总线 ffmpeg 立即读到 EOF 退出 (不关闭 fd 4 以免 SIGTERM 打断 read -u 4 时触发 Bash 5.2 释放 buffered_fds 崩溃)
     exec 3>&- 2>/dev/null || true
     stop_source
     term_kill "$BUS_PID"
-    rm -f "$AUDIO_FIFO"
+    remove_fifo_silent "$ACTIVE_FIFO"
+    remove_fifo_silent "$NEXT_FIFO"
+    remove_fifo_silent "$DECK_SP_FIFO"
+    rm -f "$AUDIO_FIFO" "$BRIDGE_SOCK"
 }
 trap cleanup EXIT
 trap 'exit 143' TERM INT
@@ -2860,17 +3569,47 @@ while true; do
     # 总线死 → 整链退出 (空闲 300s 被 MediaMTX 断开也走此路, 同旧设计)
     kill -0 "$BUS_PID" 2>/dev/null || exit 0
 
+    if [ "$BRIDGE_ENABLED" = 1 ]; then
+        if [ -z "${BRIDGE_PID:-}" ] || ! kill -0 "$BRIDGE_PID" 2>/dev/null; then
+            log "检测到 radio-bridge 意外退出, 正在重启..."
+            start_bridge
+            if [ "$SRC_NAME" = "spotify" ]; then
+                bridge_json_send "cmd=activate_spotify" "fifo=$DECK_SP_FIFO"
+            fi
+        fi
+    fi
+
     if [ -x /usr/local/bin/radio-spotify-router ]; then
         if [ -z "${SPOTIFY_ROUTER_PID:-}" ] || ! kill -0 "$SPOTIFY_ROUTER_PID" 2>/dev/null; then
             start_spotify_router
         fi
     fi
 
-    # 音源退出 → folder 前进下一首; 其他回落 spotify
+    # 监控备用卡座预载进程: 自然提前解码完则发 eof 保留缓冲待提升; 异常退出则静默跳过尝试再下一首
+    if [ -n "${NEXT_PID:-}" ] && ! kill -0 "$NEXT_PID" 2>/dev/null; then
+        wait "$NEXT_PID"; _nrc=$?
+        NEXT_PID=""
+        if [ "$_nrc" -eq 0 ]; then
+            NEXT_EOF=1
+            bridge_json_send "cmd=eof" "deck=$NEXT_DECK" "gen=$NEXT_GEN" "reason=natural"
+        else
+            log "预载曲目失败 (rc=$_nrc, $NEXT_SRC #$((NEXT_IDX + 1))), 静默取消并尝试跳过"
+            _bad_idx="$NEXT_IDX"
+            cancel_precue
+            PRECUE_TRIED=$((PRECUE_TRIED + 1))
+            PRECUE_SKIP_IDX="$_bad_idx"
+        fi
+    fi
+
+    # 音源退出 → 优先提升已预载卡座无缝衔接; 否则 folder/netease/... 前进下一首; 其他回落 spotify
     if [ -n "$SRC_PID" ] && ! kill -0 "$SRC_PID" 2>/dev/null; then
         wait "$SRC_PID"; rc=$?
         SRC_PID=""
-        touch "$GAP_FLAG" 2>/dev/null   # 静音垫: 自然播完/skip/崩溃的空窗也覆盖
+        if [ "$BRIDGE_ENABLED" = 1 ]; then
+            bridge_json_send "cmd=eof" "deck=$ACTIVE_DECK" "gen=$ACTIVE_GEN" "reason=$([ "$SKIP_PENDING" = 1 ] && echo skip || echo natural)"
+        else
+            touch "$GAP_FLAG" 2>/dev/null   # 静音垫: 自然播完/skip/崩溃的空窗也覆盖
+        fi
         now=$(date +%s)
         if [ "$rc" -eq 0 ]; then
             # 自然播完: 无论时长都不算失败 (短曲目/jingle 合法)
@@ -2882,6 +3621,20 @@ while true; do
             FAIL_COUNT=$((FAIL_COUNT + 1))
         else
             FAIL_COUNT=0
+        fi
+
+        # 若当前是自然结束或 skip 且预载卡座已就绪，直接无缝提升！
+        if [ "$BRIDGE_ENABLED" = 1 ] && [ "${IN_SEEK:-0}" = 0 ] && [ "${PAUSED_BY_IDLE:-0}" = 0 ] && [ "${NEXT_READY:-0}" = 1 ] && [ "$NEXT_SRC" = "$SRC_NAME" ]; then
+            if [ "$rc" -eq 0 ] || [ "$SKIP_PENDING" = 1 ]; then
+                _pr="natural"
+                [ "$SKIP_PENDING" = 1 ] && _pr="skip"
+                if promote_precue "$_pr"; then
+                    FAIL_COUNT=0
+                    LAST_START=$(date +%s)
+                    SKIP_PENDING=0
+                    continue
+                fi
+            fi
         fi
 
         # 快进/断点续播保护: 仅当非自然播完(rc!=0)、非切歌(SKIP_PENDING=0)且非待机挂起、
@@ -2922,6 +3675,11 @@ while true; do
         SEEK_RETRY_SS=""
         SEEK_RETRIED_ONCE=0
 
+        if [ "$SKIP_PENDING" = 1 ]; then
+            LAUNCH_REASON="skip"
+        else
+            LAUNCH_REASON="natural"
+        fi
         if [ "$SRC_NAME" = "file" ]; then
             clear_resume_checkpoint
             if [ "$FAIL_COUNT" -ge 3 ]; then
@@ -3017,6 +3775,7 @@ while true; do
             start_spotify
         fi
         SKIP_PENDING=0
+        LAUNCH_REASON="natural"
     fi
 
     # 命令轮询, 0.3s 节拍 (缩短曲目切换检测延迟, 保证 FIFO 缓冲能盖住间隙)
@@ -3049,6 +3808,7 @@ while true; do
     _loop_now=$(date +%s)
     if [ "${_loop_now:-0}" != "${_LAST_IDLE_CHK_TS:-0}" ]; then
         _LAST_IDLE_CHK_TS="$_loop_now"
+        maybe_precue_next || true
         if [ -s "$LISTENERS_FILE" ]; then
             _lcnt=$(tr -d '[:space:]' < "$LISTENERS_FILE" 2>/dev/null || echo "")
             if [ "$_lcnt" = "0" ] && [ "${PAUSED_BY_IDLE:-0}" = 0 ]; then
