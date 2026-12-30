@@ -281,7 +281,7 @@ curl -s -u admin:<密码> \
 ### 4.3 `POST /api/volume`, `POST /api/speed` & `POST /api/bridge`
 - `POST /api/volume`：请求体 `{"volume": 1.25}`（`0.1 ~ 10.0`），通过 ZMQ 即时调节并持久化。
 - `POST /api/speed`：请求体 `{"speed": 1.25}`（`0.5 ~ 3.0`），持久化倍速并无缝 `seek` 续播。
-- `POST /api/bridge`：请求体支持任意子集 `{"mode": "dj|smart|crossfade|dj_eq|echo|vinyl|off", "duration": 8.0, "intro_skip": "auto|always|off", "self_loop": "auto|runway|off", "beatmatch": true, "dj_order": false, "spotify_bridge": true, "trim_silence": true, "loudness_match": true}`（`duration` 范围 `1.0 ~ 16.0`），持久化至 `/var/lib/radiod/bridge_config.json` 并经 `/run/radiod/bridge.sock` 与 `cmd.fifo` 实时热生效。
+- `POST /api/bridge`：请求体支持任意子集 `{"mode": "dj|smart|crossfade|dj_eq|echo|vinyl|off", "duration": 8.0, "intro_skip": "auto|always|off", "self_loop": "auto|runway|off", "beatmatch": true, "dj_order": false, "spotify_bridge": true, "trim_silence": true, "loudness_match": true}`（`duration` 范围 `1.0 ~ 16.0`），持久化至 `/var/lib/radiod/bridge_config.json` 并经 `/run/radiod/bridge.sock` 与 `cmd.fifo` 实时热生效。完整的 AI DJ 返回字段定义与适配说明见 [第 8 章](#8-ai-dj-智能接歌引擎与-api-适配指南)。
 
 ---
 
@@ -332,3 +332,181 @@ curl -s -u admin:<密码> \
 | `POST /api/playlists/clear` | 清空播放列表 | `{"name"}` |
 | `POST /api/playlists/import` | 导入整张歌单/专辑/频道 | `{"name", "source", "ctx", "cid"?}` |
 | `POST /api/playlists/play` | 从指定下标起播播放列表 | `{"name", "index"?: 0, "order"?: "loop"}` |
+
+---
+
+## 8. AI DJ 智能接歌引擎与 API 适配指南
+
+本节面向听众端、第三方客户端与管理面板接入方，说明 AI DJ 引擎上线后的字段结构、进度条行为变化及热更新配置方式。
+
+### 8.1 兼容性总览
+
+- **零破坏性升级**：原有接口路径、鉴权方式与核心字段完全保留，旧版听众端和管理端可不改代码继续正常运行。
+- **公开端点严格隔离**：`GET /np` 的 `bridge` 对象保持旧版 3 字段（`mode`、`duration`、`bridging`）；所有 AI DJ 实时状态均放在顶层新增的 `dj` 对象中。
+- **增量配置更新**：`POST /api/bridge` 支持传入任意字段子集做局部热更新；参数校验失败统一返回 `400 {"error": "..."}`。
+
+### 8.2 公开听众端 `GET /np` 适配说明
+
+#### 响应示例（节选）
+
+```json
+{
+  "source": {
+    "name": "playlist",
+    "dir": "its-my-house",
+    "file": "netease:1394579744 Who Am I (Original Main Mix)",
+    "idx": 0,
+    "total": 423,
+    "order": "shuffle",
+    "ts": 1798613310
+  },
+  "listeners": 1,
+  "paused": false,
+  "paused_sec": 0,
+  "resumed": false,
+  "speed": 1.0,
+  "bridge": {
+    "mode": "dj",
+    "duration": 8.0,
+    "bridging": false
+  },
+  "dj": {
+    "style": "",
+    "active_bpm": 120.0,
+    "active_key": "4A",
+    "dj_loop_active": false,
+    "dj_loop_info": "",
+    "dj_plan": {
+      "style": "dj_beatmatch",
+      "intro_action": "skip_to_drum",
+      "overlap_beats": 16,
+      "bpm_a": 123.62,
+      "bpm_b": 124.0,
+      "key_a": "6A",
+      "key_b": "6A",
+      "key_compat": 1.0,
+      "out_cue_sec": 223.8,
+      "in_cue_sec": 16.4,
+      "use_outro_loop_a": false,
+      "use_intro_loop_b": false,
+      "reason_text": "跳过 16.4s 无鼓前奏，直奔鼓点 16 拍对拍 (124→124 BPM)"
+    }
+  },
+  "progress": {
+    "pos_sec": 44.6,
+    "duration_sec": 383.7,
+    "playing": true,
+    "buffering": false,
+    "speed": 1.0,
+    "source_type": "dj_spool"
+  }
+}
+```
+
+#### `dj` 对象字段说明
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `dj.style` | string | 当前过渡风格：`""` \| `"dj_beatmatch"` \| `"dj_eq"` \| `"crossfade"` \| `"echo"` \| `"vinyl"` \| `"off"`；非过渡态为空字符串 |
+| `dj.active_bpm` | float | 当前曲目真实小数 BPM（如 `123.62`、`120.0`）；播客、无稳定节拍或尚未完成分析时为 `0.0` |
+| `dj.active_key` | string | Camelot 调性代码（如 `"4A"`、`"6B"`）；未知或非音乐内容时为 `""` |
+| `dj.dj_loop_active` | bool | 当前是否正在执行曲中鼓点自循环（或 Spotify 尾奏撑场 Loop） |
+| `dj.dj_loop_info` | string | 自循环实时展示文案（如 `"🥁 4小节 ×2 (第1遍)"`）；未触发时为 `""` |
+| `dj.dj_plan` | object \| null | 下一曲已预载并完成分析时的过渡规划摘要，否则为 `null` |
+
+`dj.dj_plan` 内部字段：
+
+| 字段 | 类型 | 说明 |
+|------|------|------|
+| `style` | string | 规划采用的过渡风格（如 `"dj_beatmatch"`、`"echo"`） |
+| `intro_action` | string | 入歌策略：`"skip_to_drum"`（跳过无鼓前奏直奔鼓点）\| `"layer_intro"`（保留无鼓前奏叠轨 Drop-in）\| `"keep_intro"`（保留前奏并用回声重置）\| `"normal"`（正常带鼓开场） |
+| `overlap_beats` | int | 重叠拍数 |
+| `bpm_a` / `bpm_b` | float | 当前曲目与下一曲目的 BPM |
+| `key_a` / `key_b` | string | 当前曲目与下一曲目的 Camelot 调性 |
+| `key_compat` | float | 调性兼容度评分（`0.0 ~ 1.0`） |
+| `out_cue_sec` | float | 当前曲目出点（秒） |
+| `in_cue_sec` | float | 下一曲目入点（秒） |
+| `use_outro_loop_a` | bool | 是否启用 A 轨尾奏跑道 Loop |
+| `use_intro_loop_b` | bool | 是否启用 B 轨前奏跑道 Loop |
+| `reason_text` | string | 面向用户的中文决策说明 |
+
+#### `progress` 进度条适配重点（`source_type: "dj_spool"`）
+
+DJ 模式下 `progress.source_type` 会返回 `"dj_spool"`（取代 `"ffmpeg"`），直接读取 `radio-bridge` 的 `DeckSpool` 真实逻辑游标（支持约 `17.5` 分钟立体声 PCM 无损入卷）：
+
+- **跳过无鼓前奏（`intro_action == "skip_to_drum"`）**：新曲切入时 `progress.pos_sec` 可能直接从第一下鼓点起跳（例如 `16.4` 秒），属于正常行为，前端不要强行归零。
+- **曲中鼓点自循环（`dj_loop_active == true`）**：循环期间 `progress.pos_sec` 会在 Loop 区间内周期性回绕，前端进度条应允许 `pos_sec` 回退，不要对 `pos_sec` 做单调递增锁死。
+- **入卷期间的动态时长**：曲目刚开始下载入卷时，`duration_sec` 会随缓冲推进收敛至精确全曲时长，且绝不会短于已入卷缓冲时长。
+
+### 8.3 管理端 `GET /api/status` 扩展字段（`bridge` 对象）
+
+在 `GET /api/status` 返回的 `bridge` 对象中，除基础配置外还会透出双卡座与 AI DJ 实时遥测字段：
+
+- **配置项**：`mode`、`duration`、`intro_skip`、`self_loop`、`beatmatch`、`dj_order`、`spotify_bridge`、`trim_silence`、`loudness_match`
+- **运行态与缓冲**：`state`（`"idle"` \| `"playing"` \| `"bridging"` \| `"wash_wait"` \| `"fade_out"` \| `"offline"`）、`bridging`、`active_deck`、`standby_deck`、`active_buf_sec`、`standby_buf_sec`、`sp_prefill_active`
+- **游标与剩余时长**：`active_source_pos_sec`、`active_source_dur_sec`、`active_rem_sec`（在曲目入卷期间即实时返回，无需等待解码完成）
+- **AI DJ 引擎遥测**：`rubberband_ok`、`active_bpm`、`active_key`、`standby_bpm`、`standby_key`、`dj_plan`、`dj_loop_active`、`dj_loop_info`、`dj_last_event`
+- **过渡统计与最近一次桥接**：`bridge_style`、`bridge_progress`（`0.0 ~ 1.0`）、`bridges_count`、`underruns`、`last_bridge`
+
+> **响度增益说明**：DJ 模式下 `last_bridge.gain` 优先依据两首曲目的综合 LUFS 差值计算，并安全钳制在 `[0.78, 1.28]`（约 `±2.2 dB`）；缺乏 LUFS 时回落至 RMS 匹配，钳制在 `[0.75, 1.35]`。
+
+### 8.4 配置更新：`POST /api/bridge` 与 `POST /api/command`（`cmd="bridge"`）
+
+#### 参数校验表
+
+| 字段 | 类型 / 取值范围 | 默认值 | 说明 |
+|------|-----------------|--------|------|
+| `mode` | `"dj"` \| `"smart"` \| `"crossfade"` \| `"dj_eq"` \| `"echo"` \| `"vinyl"` \| `"off"` | `"smart"` | 桥接模式；启用 AI DJ 请设为 `"dj"` |
+| `duration` | float，`1.0 ~ 16.0` | `5.0` | 默认重叠过渡时长（秒），DJ 模式推荐 `8.0` |
+| `intro_skip` | `"auto"` \| `"always"` \| `"off"` | `"auto"` | 无鼓前奏处理策略 |
+| `self_loop` | `"auto"` \| `"runway"` \| `"off"` | `"auto"` | `auto` 含曲中鼓点自循环 + 首尾跑道；`runway` 仅首尾跑道；`off` 全部关闭 |
+| `beatmatch` | bool（支持 `true/false`、`on/off`、`1/0`） | `true` | 是否启用不变调变速对拍（`librubberband.so.2`） |
+| `dj_order` | bool（支持 `true/false`、`on/off`、`1/0`） | `false` | 是否按 Camelot 调性与 BPM 兼容度智能选下一曲 |
+| `spotify_bridge` | bool（支持 `true/false`、`on/off`、`1/0`） | `true` | 是否启用 Spotify 切入/切出过渡桥接 |
+| `trim_silence` | bool（支持 `true/false`、`on/off`、`1/0`） | `true` | 是否裁剪曲首尾静音 |
+| `loudness_match` | bool（支持 `true/false`、`on/off`、`1/0`） | `true` | 是否启用跨曲响度匹配 |
+
+- **成功响应**：`200 {"ok": true, "bridge": { ...完整配置... }, "message": "曲目桥接已设为: ..."}`
+- **错误响应**：参数非法返回 `400 {"error": "..."}`；未鉴权返回 `401 {"error": "unauthorized"}`。
+
+#### 常用 `curl` 示例
+
+> 通过公网 Caddy 访问时请在路径前加 `/admin`（即 `/admin/api/bridge`、`/admin/api/command`），并同时携带外层 Basic Auth 与内层 `Authorization: Bearer <admin_token>`。
+
+```bash
+# 1. 开启全自动 AI DJ 模式（推荐 8s 窗口）
+curl -s -X POST -u admin:<密码> \
+  -H "Authorization: Bearer <admin_token>" \
+  -H "Content-Type: application/json" \
+  -d '{"mode":"dj","duration":8.0,"intro_skip":"auto","self_loop":"auto","beatmatch":true}' \
+  "https://jam.yashixiang.top/admin/api/bridge" | jq
+
+# 2. 改为仅保留首尾接歌跑道 Loop（关闭曲中鼓点自循环）
+curl -s -X POST -u admin:<密码> \
+  -H "Authorization: Bearer <admin_token>" \
+  -H "Content-Type: application/json" \
+  -d '{"self_loop":"runway"}' \
+  "https://jam.yashixiang.top/admin/api/bridge" | jq
+
+# 3. 开启基于 Camelot 调性与 BPM 的智能排歌
+curl -s -X POST -u admin:<密码> \
+  -H "Authorization: Bearer <admin_token>" \
+  -H "Content-Type: application/json" \
+  -d '{"dj_order":true}' \
+  "https://jam.yashixiang.top/admin/api/bridge" | jq
+
+# 4. 通过通用控制接口单项热调
+curl -s -X POST -u admin:<密码> \
+  -H "Authorization: Bearer <admin_token>" \
+  -H "Content-Type: application/json" \
+  -d '{"cmd":"bridge","args":["intro_skip","always"]}' \
+  "https://jam.yashixiang.top/admin/api/command" | jq
+```
+
+### 8.5 接入方最佳实践清单
+
+1. **容忍非单调与非零起播进度**：当 `progress.source_type == "dj_spool"` 时，允许 `pos_sec` 从非 `0` 起播（跳前奏）以及在 `dj_loop_active == true` 期间周期回绕。
+2. **优雅降级节拍与调性徽章**：当 `active_bpm <= 0` 或 `active_key == ""`（播客、尚未完成分析或无稳定鼓点曲目）时隐藏 BPM/Camelot 标签，不要展示 `0 BPM` 或空占位符。
+3. **防御性访问新增对象**：使用可选链读取 `data?.dj?.active_bpm` 与 `data?.dj?.dj_plan?.reason_text`，并在 `dj_plan === null` 时回退到常规“即将播放”状态。
+4. **理解智能排歌的冷启动特性**：`dj_order: true` 依赖服务端 `/var/lib/radiod/dj_cache.sqlite` 中积累的 `v2` 特征缓存，新歌单会在播放过程中逐步沉淀分析结果，效果随覆盖率提升而变好。
+5. **遵守静默调试规范**：接入调试阶段请仅调用只读接口（`/np`、`/api/status`）；对线上服务验证 `POST /api/bridge`、`POST /api/command` 等写接口时务必避开高峰收听时段或先在测试/mock 环境完成校验。
