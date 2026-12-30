@@ -149,8 +149,10 @@ SPOTIFY_LAST_TRACK_FILE="$RUN_DIR/spotify_last_track"
 SKIP_SPOTIFY_PAUSE_ON_STOP=0
 rm -f "$SPOTIFY_ACTIVE_FLAG" "$SPOTIFY_RESTART_FLAG" "$SPOTIFY_STREAMING_FLAG" 2>/dev/null || true
 
-# ---------- 双卡座实时音频桥接引擎 (radio-bridge) ----------
+# ---------- 双卡座实时音频桥接 & AI DJ 引擎 (radio-bridge + radio-dj) ----------
 BRIDGE_BIN="/usr/local/bin/radio-bridge"
+DJ_BIN="/usr/local/bin/radio-dj"
+DJ_CACHE_DB="$CACHE_DIR/dj_cache.sqlite"
 BRIDGE_SOCK="$RUN_DIR/bridge.sock"
 BRIDGE_STATE="$RUN_DIR/bridge.state"
 BRIDGE_CONFIG="$CACHE_DIR/bridge_config.json"
@@ -158,6 +160,11 @@ BRIDGE_ENABLED=0
 BRIDGE_PID=""
 BRIDGE_MODE="smart"
 BRIDGE_DUR="5.0"
+BRIDGE_INTRO_SKIP="auto"
+BRIDGE_SELF_LOOP="auto"
+BRIDGE_BEATMATCH=1
+BRIDGE_DJ_ORDER=0
+ACTIVE_SPOOL_PLAYING=0
 DECK_SP_FIFO=""
 ACTIVE_DECK="a"
 DECK_GEN=0
@@ -235,27 +242,38 @@ finally:
 get_bridge_settings() {
     BRIDGE_MODE="smart"
     BRIDGE_DUR="5.0"
+    BRIDGE_INTRO_SKIP="auto"
+    BRIDGE_SELF_LOOP="auto"
+    BRIDGE_BEATMATCH=1
+    BRIDGE_DJ_ORDER=0
     [ -r "$BRIDGE_CONFIG" ] || return 0
-    local out m d
+    local out m d isk slp bm djo
     out="$(python3 -c '
 import json, sys
 try:
     d = json.load(open(sys.argv[1], encoding="utf-8"))
     m = d.get("mode", "smart")
     du = d.get("duration", 5.0)
-    print(f"{m}|{du}")
+    isk = d.get("intro_skip", "auto")
+    slp = d.get("self_loop", "auto")
+    bm = 1 if d.get("beatmatch", True) else 0
+    djo = 1 if d.get("dj_order", False) else 0
+    print(f"{m}|{du}|{isk}|{slp}|{bm}|{djo}")
 except Exception:
-    print("smart|5.0")
-' "$BRIDGE_CONFIG" 2>/dev/null || echo "smart|5.0")"
-    m="${out%%|*}"
-    d="${out#*|}"
+    print("smart|5.0|auto|auto|1|0")
+' "$BRIDGE_CONFIG" 2>/dev/null || echo "smart|5.0|auto|auto|1|0")"
+    IFS='|' read -r m d isk slp bm djo <<< "$out"
     case "$m" in
-        smart|crossfade|dj_eq|echo|vinyl|off) BRIDGE_MODE="$m" ;;
+        dj|smart|crossfade|dj_eq|echo|vinyl|off) BRIDGE_MODE="$m" ;;
         *) BRIDGE_MODE="smart" ;;
     esac
-    if awk -v v="$d" 'BEGIN { exit !(v >= 1.0 && v <= 12.0) }' 2>/dev/null; then
+    if awk -v v="$d" 'BEGIN { exit !(v >= 1.0 && v <= 16.0) }' 2>/dev/null; then
         BRIDGE_DUR="$d"
     fi
+    case "$isk" in auto|always|off) BRIDGE_INTRO_SKIP="$isk" ;; esac
+    case "$slp" in auto|runway|off) BRIDGE_SELF_LOOP="$slp" ;; esac
+    [ "$bm" = "0" ] && BRIDGE_BEATMATCH=0 || BRIDGE_BEATMATCH=1
+    [ "$djo" = "1" ] && BRIDGE_DJ_ORDER=1 || BRIDGE_DJ_ORDER=0
 }
 
 deck_other() {
@@ -491,6 +509,30 @@ calc_live_pos_sec() {
         [[ "$relay_ss" =~ ^[0-9]+$ ]] && base_ss="$relay_ss"
     fi
     cur_sp=$(get_play_speed)
+    if [ "$BRIDGE_ENABLED" = 1 ] && [ -s "$BRIDGE_STATE" ] && [ "${ACTIVE_GEN:-0}" -gt 0 ] 2>/dev/null; then
+        local _dj_pos
+        _dj_pos=$(python3 -c '
+import json, sys, time
+p, ag, bss, sp = sys.argv[1], int(sys.argv[2]), float(sys.argv[3] or 0), float(sys.argv[4] or 1.0)
+try:
+    st = json.load(open(p, encoding="utf-8"))
+    ts = float(st.get("ts") or 0)
+    if (time.time() - ts) > 3.5:
+        sys.exit(1)
+    if int(st.get("active_gen") or 0) != ag:
+        sys.exit(1)
+    pos = st.get("active_source_pos_sec")
+    if pos is None:
+        sys.exit(1)
+    print(int(max(0.0, bss + float(pos) * sp)))
+except Exception:
+    sys.exit(1)
+' "$BRIDGE_STATE" "$ACTIVE_GEN" "$base_ss" "$cur_sp" 2>/dev/null || true)
+        if [[ "${_dj_pos:-}" =~ ^[0-9]+$ ]]; then
+            echo "$_dj_pos"
+            return
+        fi
+    fi
     if [ -s "$FFMPEG_PROGRESS_FILE" ]; then
         local _buf_sec="2.972"
         if [ "$BRIDGE_ENABLED" = 1 ] && [ -s "$BRIDGE_STATE" ]; then
@@ -700,6 +742,7 @@ stop_source() {
     fi
     SKIP_SPOTIFY_PAUSE_ON_STOP=0
     IN_SEEK=0; SEEK_RETRY_SS=""; SEEK_RETRIED_ONCE=0
+    ACTIVE_SPOOL_PLAYING=0
     reset_ffmpeg_progress
     SRC_PID=""; SRC_NAME="none"; SRC_FILE=""
     PLAY_DIR=""; PLAYLIST=(); PLAY_IDX=0
@@ -862,6 +905,7 @@ launch_active_track_cmd() {
             if [ -n "$old_fifo" ] && [ "$old_fifo" != "$ACTIVE_FIFO" ]; then
                 remove_fifo_silent "$old_fifo"
             fi
+            ACTIVE_SPOOL_PLAYING=0
             PRECUE_TRIED=0; PRECUE_SKIP_IDX=""
             return 0
         fi
@@ -929,28 +973,100 @@ except Exception:
 ' "$df" 2>/dev/null || echo "0"
 }
 
+entry_to_track_key() {
+    local sname="$1" entry="$2"
+    if [ "$sname" = "playlist" ]; then
+        local _ss="" _si="" _st=""
+        IFS=$'\t' read -r _ss _si _st <<< "$entry"
+        printf '%s:%s' "${_ss,,}" "$_si"
+    elif [ "$sname" = "file" ] || [ "$sname" = "folder" ]; then
+        printf 'file:%s' "$entry"
+    else
+        printf '%s:%s' "${sname,,}" "${entry%% *}"
+    fi
+}
+
+maybe_reorder_next_dj() {
+    [ "${BRIDGE_DJ_ORDER:-0}" = 1 ] || return 0
+    [ "$PLAY_ORDER" = "shuffle" ] || return 0
+    [ -x "$DJ_BIN" ] || [ -f "$DJ_BIN" ] || return 0
+    local total="${#PLAYLIST[@]}"
+    local next_pos=$((PLAY_IDX + 1))
+    [ "$next_pos" -lt "$total" ] || return 0
+    local span=$((total - next_pos))
+    [ "$span" -gt 1 ] || return 0
+    [ "$span" -gt 24 ] && span=24
+    local cur_key tmp_c pick_json pick_idx swap_pos tmp_e
+    cur_key="$(entry_to_track_key "$SRC_NAME" "${PLAYLIST[$PLAY_IDX]}")"
+    tmp_c="$(mktemp /tmp/radiod.djcands.XXXXXX)" || return 0
+    local i=0
+    while [ "$i" -lt "$span" ]; do
+        entry_to_track_key "$SRC_NAME" "${PLAYLIST[$((next_pos + i))]}" >> "$tmp_c"
+        printf '\n' >> "$tmp_c"
+        i=$((i + 1))
+    done
+    pick_json="$(python3 "$DJ_BIN" pick-next "$DJ_CACHE_DB" "$cur_key" "$tmp_c" 2>/dev/null || echo "")"
+    rm -f "$tmp_c" 2>/dev/null || true
+    pick_idx="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(int(d["index"]) if d.get("matched") else -1)' "$pick_json" 2>/dev/null || echo -1)"
+    if [ "$pick_idx" -gt 0 ] 2>/dev/null && [ "$pick_idx" -lt "$span" ]; then
+        swap_pos=$((next_pos + pick_idx))
+        tmp_e="${PLAYLIST[$next_pos]}"
+        PLAYLIST[$next_pos]="${PLAYLIST[$swap_pos]}"
+        PLAYLIST[$swap_pos]="$tmp_e"
+        log "DJ 智能排歌: 将 $((swap_pos + 1)) 调至下一首 ($(format_entry_label "$SRC_NAME" "${PLAYLIST[$next_pos]}"))"
+    fi
+}
+
 maybe_precue_next() {
     [ "$BRIDGE_ENABLED" = 1 ] || return 0
     [ "${PAUSED_BY_IDLE:-0}" = 0 ] || return 0
     [ ! -e "$IDLE_FLAG" ] || return 0
-    [ -n "${SRC_PID:-}" ] && kill -0 "$SRC_PID" 2>/dev/null || return 0
+    if [ -z "${SRC_PID:-}" ] && [ "${ACTIVE_SPOOL_PLAYING:-0}" != 1 ]; then
+        return 0
+    fi
+    if [ -n "${SRC_PID:-}" ] && ! kill -0 "$SRC_PID" 2>/dev/null && [ "${ACTIVE_SPOOL_PLAYING:-0}" != 1 ]; then
+        return 0
+    fi
     [ "$SRC_NAME" != "none" ] && [ "$SRC_NAME" != "spotify" ] || return 0
     [ -z "${NEXT_PID:-}" ] && [ "${NEXT_READY:-0}" = 0 ] || return 0
     [ "${PRECUE_TRIED:-0}" -lt 3 ] || return 0
 
-    local dur_sec cur_pos rem_sec sp win_sec
-    dur_sec="$(read_active_duration_sec)"
-    # 时长未知或太短 (<15s) 跳过预载，仍由前瞻尾缓冲兜底无缝衔接
-    awk -v d="$dur_sec" 'BEGIN { exit !(d >= 15.0) }' 2>/dev/null || return 0
-
-    cur_pos="$(calc_live_pos_sec)"
-    sp="$(get_play_speed)"
+    local dur_sec cur_pos rem_sec sp win_sec spool_rem=""
     get_bridge_settings
-    # 实播剩余秒数 = (总时长 - 已播) / 倍速; 收紧提前量至 BRIDGE_DUR + 9.5s 避免备用卡座背压暂停逼近 helper 15s 超时
-    rem_sec="$(awk -v d="$dur_sec" -v c="$cur_pos" -v s="$sp" 'BEGIN { if (s <= 0) s = 1.0; printf "%.1f", (d - c) / s }' 2>/dev/null || echo "999")"
-    win_sec="$(awk -v b="$BRIDGE_DUR" 'BEGIN { printf "%.1f", b + 9.5 }' 2>/dev/null || echo "14.5")"
-    awk -v r="$rem_sec" -v w="$win_sec" 'BEGIN { exit !(r <= w && r >= 2.0) }' 2>/dev/null || return 0
+    if [ "$BRIDGE_MODE" = "dj" ] && [ -s "$BRIDGE_STATE" ]; then
+        spool_rem="$(python3 -c '
+import json, sys, time
+p, ag = sys.argv[1], int(sys.argv[2] or 0)
+try:
+    st = json.load(open(p, encoding="utf-8"))
+    if (time.time() - float(st.get("ts") or 0)) <= 3.5 and int(st.get("active_gen") or 0) == ag:
+        r = st.get("active_rem_sec")
+        if r is not None:
+            print(f"{float(r):.1f}")
+except Exception:
+    pass
+' "$BRIDGE_STATE" "$ACTIVE_GEN" 2>/dev/null || echo "")"
+    fi
 
+    if [ -n "$spool_rem" ]; then
+        rem_sec="$spool_rem"
+    else
+        dur_sec="$(read_active_duration_sec)"
+        # 时长未知或太短 (<15s) 跳过预载，仍由前瞻尾缓冲兜底无缝衔接
+        awk -v d="$dur_sec" 'BEGIN { exit !(d >= 15.0) }' 2>/dev/null || return 0
+        cur_pos="$(calc_live_pos_sec)"
+        sp="$(get_play_speed)"
+        rem_sec="$(awk -v d="$dur_sec" -v c="$cur_pos" -v s="$sp" 'BEGIN { if (s <= 0) s = 1.0; printf "%.1f", (d - c) / s }' 2>/dev/null || echo "999")"
+    fi
+
+    if [ "$BRIDGE_MODE" = "dj" ]; then
+        win_sec="40.0"
+    else
+        win_sec="$(awk -v b="$BRIDGE_DUR" 'BEGIN { printf "%.1f", b + 9.5 }' 2>/dev/null || echo "14.5")"
+    fi
+    awk -v r="$rem_sec" -v w="$win_sec" 'BEGIN { exit !(r <= w && r >= 1.5) }' 2>/dev/null || return 0
+
+    maybe_reorder_next_dj || true
     compute_next_candidate || return 0
     local standby_dk cand_lbl
     standby_dk="$(deck_other "$ACTIVE_DECK")"
@@ -965,30 +1081,40 @@ maybe_precue_next() {
         NEXT_ENTRY="$CAND_ENTRY"
         NEXT_READY=1
         NEXT_EOF=0
-        log "预载下一曲 -> Deck ${standby_dk^^} ($SRC_NAME #$((CAND_IDX + 1)): $cand_lbl, rem=${rem_sec}s)"
+        log "预载下一曲 -> Deck ${standby_dk^^} ($SRC_NAME #$((CAND_IDX + 1)): $cand_lbl, rem=${rem_sec}s, mode=${BRIDGE_MODE})"
     fi
 }
 
 promote_precue() {
-    # promote_precue <reason:natural|skip>
-    local reason="${1:-natural}"
+    # promote_precue <reason:natural|skip> [mode:promote|ack]
+    local reason="${1:-natural}" pmode="${2:-promote}"
     [ "$BRIDGE_ENABLED" = 1 ] && [ "${NEXT_READY:-0}" = 1 ] && [ "$NEXT_SRC" = "$SRC_NAME" ] || return 1
     if [ -n "${NEXT_PID:-}" ] && ! kill -0 "$NEXT_PID" 2>/dev/null && [ "${NEXT_EOF:-0}" = 0 ]; then
         return 1
+    fi
+    if [ "$pmode" = "ack" ] && [ -n "${SRC_PID:-}" ]; then
+        term_kill "$SRC_PID"
+        SRC_PID=""
     fi
     local old_fifo="$ACTIVE_FIFO"
     ACTIVE_DECK="$NEXT_DECK"
     ACTIVE_GEN="$NEXT_GEN"
     ACTIVE_FIFO="$NEXT_FIFO"
+    ACTIVE_SPOOL_PLAYING=0
     SRC_PID="${NEXT_PID:-}"
     if [ -z "$SRC_PID" ] && [ "${NEXT_EOF:-0}" = 1 ]; then
-        # 超短预载曲在备用卡座期已完整解码退出: 挂轻量哨兵进程待内存缓冲播完后自然推进下一首
-        local _sb_wait=2
-        if [ -s "$BRIDGE_STATE" ]; then
-            _sb_wait=$(python3 -c 'import json, math, sys; d=json.load(open(sys.argv[1])); print(max(2, int(math.ceil(float(d.get("standby_buf_sec") or 0)))))' "$BRIDGE_STATE" 2>/dev/null || echo 2)
+        # 超短预载曲或已入卷 Spool 预载曲在备用卡座期已完整解码退出
+        if [ "$BRIDGE_MODE" = "dj" ]; then
+            ACTIVE_SPOOL_PLAYING=1
+            SRC_PID=""
+        else
+            local _sb_wait=2
+            if [ -s "$BRIDGE_STATE" ]; then
+                _sb_wait=$(python3 -c 'import json, math, sys; d=json.load(open(sys.argv[1])); print(max(2, int(math.ceil(float(d.get("standby_buf_sec") or 0)))))' "$BRIDGE_STATE" 2>/dev/null || echo 2)
+            fi
+            ( sleep "$_sb_wait" ) 3>&- 4>&- &
+            SRC_PID=$!
         fi
-        ( sleep "$_sb_wait" ) 3>&- 4>&- &
-        SRC_PID=$!
     fi
     if [ "$SRC_NAME" = "file" ]; then
         SRC_FILE="$NEXT_ENTRY"
@@ -1004,7 +1130,11 @@ promote_precue() {
     fi
     TRACK_START_SS=0; TRACK_START_TS=$(date +%s); PAUSED_SS=0
     link_active_deck_progress "$ACTIVE_DECK"
-    bridge_json_send "cmd=promote" "deck=$ACTIVE_DECK" "gen=$ACTIVE_GEN" "reason=$reason"
+    if [ "$pmode" = "ack" ]; then
+        bridge_json_send "cmd=promote_ack" "deck=$ACTIVE_DECK" "gen=$ACTIVE_GEN"
+    else
+        bridge_json_send "cmd=promote" "deck=$ACTIVE_DECK" "gen=$ACTIVE_GEN" "reason=$reason"
+    fi
     remove_fifo_silent "$old_fifo"
     local _plbl
     _plbl="$(format_entry_label "$SRC_NAME" "$NEXT_ENTRY")"
@@ -1013,7 +1143,7 @@ promote_precue() {
     PRECUE_TRIED=0; PRECUE_SKIP_IDX=""
     clear_resume_checkpoint
     write_state; write_last
-    log "无缝提升预载曲目 -> Deck ${ACTIVE_DECK^^} ($SRC_NAME #$((PLAY_IDX + 1)): $_plbl) [reason=$reason]"
+    log "无缝提升预载曲目 -> Deck ${ACTIVE_DECK^^} ($SRC_NAME #$((PLAY_IDX + 1)): $_plbl) [reason=$reason/$pmode]"
     return 0
 }
 
@@ -2805,7 +2935,9 @@ except OSError: pass
             esac
             ;;
         bridge)
-            # 协议: bridge <mode> [duration] | bridge duration <sec> | bridge spotify <on|off> | bridge trim <on|off> | bridge loudness <on|off>
+            # 协议: bridge <mode> [duration] | bridge duration <sec> | bridge intro_skip <auto|always|off>
+            #       bridge self_loop <auto|runway|off> | bridge beatmatch <on|off> | bridge dj_order <on|off>
+            #       bridge spotify <on|off> | bridge trim <on|off> | bridge loudness <on|off> | bridge reload
             if [ "$BRIDGE_ENABLED" != 1 ]; then
                 fail "bridge: 当前未安装 radio-bridge 守护进程"
                 return 1
@@ -2816,37 +2948,48 @@ except OSError: pass
             _bout="$(python3 -c '
 import json, os, socket, sys
 cfg_path, sock_path, sub, val = sys.argv[1:5]
-VALID = ("smart", "crossfade", "dj_eq", "echo", "vinyl", "off")
+VALID = ("dj", "smart", "crossfade", "dj_eq", "echo", "vinyl", "off")
 try:
     cfg = json.load(open(cfg_path, encoding="utf-8"))
 except Exception:
-    cfg = {"mode": "smart", "duration": 5.0, "spotify_bridge": True, "trim_silence": True, "loudness_match": True}
+    cfg = {"mode": "smart", "duration": 5.0, "spotify_bridge": True, "trim_silence": True, "loudness_match": True, "intro_skip": "auto", "self_loop": "auto", "beatmatch": True, "dj_order": False}
 def parse_bool(s):
     sl = s.strip().lower()
     if sl in ("1", "true", "on", "yes"): return True
     if sl in ("0", "false", "off", "no"): return False
     return None
 sub_l = sub.strip().lower()
+val_l = val.strip().lower()
 if sub_l in VALID:
     cfg["mode"] = sub_l
-    if val.strip():
-        d = float(val.strip().rstrip("s"))
-        if d < 1.0 or d > 12.0: raise ValueError("时长需在 1.0 ~ 12.0 秒之间")
+    if val_l:
+        d = float(val_l.rstrip("s"))
+        if d < 1.0 or d > 16.0: raise ValueError("时长需在 1.0 ~ 16.0 秒之间")
         cfg["duration"] = round(d, 2)
 elif sub_l == "duration":
-    d = float(val.strip().rstrip("s"))
-    if d < 1.0 or d > 12.0: raise ValueError("时长需在 1.0 ~ 12.0 秒之间")
+    d = float(val_l.rstrip("s"))
+    if d < 1.0 or d > 16.0: raise ValueError("时长需在 1.0 ~ 16.0 秒之间")
     cfg["duration"] = round(d, 2)
+elif sub_l == "intro_skip":
+    if val_l not in ("auto", "always", "off"): raise ValueError("intro_skip 需为 auto | always | off")
+    cfg["intro_skip"] = val_l
+elif sub_l == "self_loop":
+    if val_l not in ("auto", "runway", "off"): raise ValueError("self_loop 需为 auto | runway | off")
+    cfg["self_loop"] = val_l
+elif sub_l in ("beatmatch", "dj_order"):
+    b = parse_bool(val_l)
+    if b is None: raise ValueError("参数需为 on 或 off")
+    cfg[sub_l] = b
 elif sub_l in ("spotify", "spotify_bridge"):
-    b = parse_bool(val)
+    b = parse_bool(val_l)
     if b is None: raise ValueError("参数需为 on 或 off")
     cfg["spotify_bridge"] = b
 elif sub_l in ("trim", "trim_silence"):
-    b = parse_bool(val)
+    b = parse_bool(val_l)
     if b is None: raise ValueError("参数需为 on 或 off")
     cfg["trim_silence"] = b
 elif sub_l in ("loudness", "loudness_match"):
-    b = parse_bool(val)
+    b = parse_bool(val_l)
     if b is None: raise ValueError("参数需为 on 或 off")
     cfg["loudness_match"] = b
 elif sub_l == "reload":
@@ -2873,7 +3016,7 @@ print(f"{bm}|{bd}")
 ' "$BRIDGE_CONFIG" "$BRIDGE_SOCK" "$bsub" "$bval" 2>&1)" || _brc=$?
             if [ "$_brc" -eq 0 ]; then
                 get_bridge_settings
-                note "曲目桥接已设为: mode=$BRIDGE_MODE duration=${BRIDGE_DUR}s"
+                note "曲目桥接已设为: mode=$BRIDGE_MODE duration=${BRIDGE_DUR}s intro_skip=$BRIDGE_INTRO_SKIP self_loop=$BRIDGE_SELF_LOOP"
             else
                 fail "bridge: ${_bout:-参数无效}"
                 return 1
@@ -3623,12 +3766,95 @@ while true; do
         fi
     fi
 
-    # 音源退出 → 优先提升已预载卡座无缝衔接; 否则 folder/netease/... 前进下一首; 其他回落 spotify
+    # 检查 radio-bridge 是否已在精确 Downbeat 样本点自动提升预载卡座
+    if [ "$BRIDGE_ENABLED" = 1 ] && [ "${NEXT_READY:-0}" = 1 ] && [ "${NEXT_GEN:-0}" -gt 0 ] 2>/dev/null && [ -s "$BRIDGE_STATE" ]; then
+        _ap_gen="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print(int(d.get("auto_promoted_gen") or 0))' "$BRIDGE_STATE" 2>/dev/null || echo 0)"
+        if [ "$_ap_gen" = "$NEXT_GEN" ]; then
+            if promote_precue "natural" "ack"; then
+                FAIL_COUNT=0
+                LAST_START=$(date +%s)
+                SKIP_PENDING=0
+                continue
+            fi
+        fi
+    fi
+
+    # 若当前曲目处于 DeckSpool 离线高速抽干后播放阶段: 播空后才推进下一首
+    if [ "$BRIDGE_ENABLED" = 1 ] && [ "${ACTIVE_SPOOL_PLAYING:-0}" = 1 ] && [ -z "${SRC_PID:-}" ]; then
+        _sp_drained="$(python3 -c '
+import json, sys, time
+p, ag = sys.argv[1], int(sys.argv[2] or 0)
+try:
+    st = json.load(open(p, encoding="utf-8"))
+    if (time.time() - float(st.get("ts") or 0)) > 5.0:
+        print("0"); sys.exit(0)
+    cur_ag = int(st.get("active_gen") or 0)
+    if cur_ag != ag:
+        print("1"); sys.exit(0)
+    print("1" if st.get("active_eof_drained") else "0")
+except Exception:
+    print("0")
+' "$BRIDGE_STATE" "$ACTIVE_GEN" 2>/dev/null || echo 0)"
+        if [ "$_sp_drained" = "1" ]; then
+            ACTIVE_SPOOL_PLAYING=0
+            if [ "${NEXT_READY:-0}" = 1 ] && [ "$NEXT_SRC" = "$SRC_NAME" ] && [ "${PAUSED_BY_IDLE:-0}" = 0 ]; then
+                if promote_precue "natural"; then
+                    FAIL_COUNT=0
+                    LAST_START=$(date +%s)
+                    SKIP_PENDING=0
+                    continue
+                fi
+            fi
+            FAIL_COUNT=0
+            LAUNCH_REASON="natural"
+            case "$SRC_NAME" in
+                file) start_file "$SRC_FILE" ;;
+                folder) advance_folder ;;
+                netease) advance_netease ;;
+                soundcloud) advance_soundcloud ;;
+                bilibili) advance_bilibili ;;
+                youtube) advance_youtube ;;
+                bandcamp) advance_bandcamp ;;
+                xiaoyuzhou) advance_xiaoyuzhou ;;
+                qqmusic) advance_qqmusic ;;
+                xiaohongshu) advance_xiaohongshu ;;
+                playlist) advance_playlist ;;
+            esac
+            LAST_START=$(date +%s)
+            SKIP_PENDING=0
+            continue
+        fi
+    fi
+
+    # 音源退出 → 若处于 DJ Spool 且仍有充足剩余时长则挂起等待样本级精准提升; 否则提升预载卡座/前进下一首
     if [ -n "$SRC_PID" ] && ! kill -0 "$SRC_PID" 2>/dev/null; then
         wait "$SRC_PID"; rc=$?
         SRC_PID=""
         if [ "$BRIDGE_ENABLED" = 1 ]; then
             bridge_json_send "cmd=eof" "deck=$ACTIVE_DECK" "gen=$ACTIVE_GEN" "reason=$([ "$SKIP_PENDING" = 1 ] && echo skip || echo natural)"
+            if [ "$rc" -eq 0 ] && [ "$SKIP_PENDING" = 0 ] && [ "$BRIDGE_MODE" = "dj" ] && [ "${PAUSED_BY_IDLE:-0}" = 0 ]; then
+                sleep 0.12
+                _sp_hold="$(python3 -c '
+import json, sys, time
+p, ag = sys.argv[1], int(sys.argv[2] or 0)
+try:
+    st = json.load(open(p, encoding="utf-8"))
+    if int(st.get("active_gen") or 0) != ag:
+        print("0"); sys.exit(0)
+    if st.get("active_eof_drained"):
+        print("0"); sys.exit(0)
+    rem = st.get("active_rem_sec")
+    print("1" if (rem is not None and float(rem) > 3.5) else "0")
+except Exception:
+    print("0")
+' "$BRIDGE_STATE" "$ACTIVE_GEN" 2>/dev/null || echo 0)"
+                if [ "$_sp_hold" = "1" ]; then
+                    ACTIVE_SPOOL_PLAYING=1
+                    FAIL_COUNT=0
+                    log "音源解码已完成入卷 ($SRC_NAME), 进入 DeckSpool 精准播控等待"
+                    continue
+                fi
+            fi
         else
             touch "$GAP_FLAG" 2>/dev/null   # 静音垫: 自然播完/skip/崩溃的空窗也覆盖
         fi

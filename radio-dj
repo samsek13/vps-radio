@@ -1,0 +1,1965 @@
+#!/usr/bin/env python3
+"""radio-dj — VPS Radio 轻量高速 MIR 音乐理解、Loop 评分、过渡导演与 SQLite 缓存引擎。
+
+完全基于 Python 3.12 标准库 + NumPy + SQLite（零额外三方依赖），专为 2核/4G VPS 设计：
+- analyze:   读取 44.1kHz s16le 立体声 PCM 文件（或经 ffmpeg 解码的音频文件），输出 TrackProfile JSON
+- plan:      根据前后两曲 TrackProfile 与配置，规划节拍对齐、无鼓前奏决策、变速比与 Loop 策略
+- pick-next: 从 SQLite 缓存按 BPM (含 0.5x/1x/2x) + Camelot 调性 + 能量连续性挑最佳下一首
+- cache-stats / inspect: 运维与离线调试辅助
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import closing
+import json
+import math
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+# ============================================================
+# 1. 常量与调性表
+# ============================================================
+SAMPLE_RATE = 44100
+CHANNELS = 2
+BYTES_PER_SAMPLE = 2
+BYTES_PER_FRAME = CHANNELS * BYTES_PER_SAMPLE  # 4
+
+DECIM = 4
+SR_AN = SAMPLE_RATE // DECIM  # 11025 Hz
+N_FFT = 1024
+HOP = 256
+FPS = SR_AN / float(HOP)  # 43.06640625 fps (~23.22ms)
+FREQ_BINS = np.fft.rfftfreq(N_FFT, d=1.0 / SR_AN).astype(np.float32)
+
+MIN_BPM = 65.0
+MAX_BPM = 175.0
+MAX_CACHE_ROWS = 5000
+DEFAULT_DB_PATH = os.environ.get("DJ_CACHE_DB", "/var/lib/radiod/dj_cache.sqlite")
+
+# Krumhansl-Schmuckler 24 大小调轮廓
+KS_MAJOR = np.array(
+    [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88],
+    dtype=np.float64,
+)
+KS_MINOR = np.array(
+    [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17],
+    dtype=np.float64,
+)
+PITCH_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+
+KEY_TO_CAMELOT = {
+    "B major": "1B", "F# major": "2B", "C# major": "3B", "Ab major": "4B",
+    "Eb major": "5B", "Bb major": "6B", "F major": "7B", "C major": "8B",
+    "G major": "9B", "D major": "10B", "A major": "11B", "E major": "12B",
+    "Ab minor": "1A", "Eb minor": "2A", "Bb minor": "3A", "F minor": "4A",
+    "C minor": "5A", "G minor": "6A", "D minor": "7A", "A minor": "8A",
+    "E minor": "9A", "B minor": "10A", "F# minor": "11A", "C# minor": "12A",
+}
+
+# 预计算频带索引与 Chroma 映射矩阵
+_KICK_MASK = (FREQ_BINS >= 35.0) & (FREQ_BINS <= 115.0)
+_SUB_MASK = (FREQ_BINS >= 30.0) & (FREQ_BINS <= 160.0)
+_PERC_MASK = (FREQ_BINS >= 35.0) & (FREQ_BINS <= 5000.0)
+_SNARE_MASK = (FREQ_BINS >= 180.0) & (FREQ_BINS <= 4200.0)
+_HAT_MASK = (FREQ_BINS >= 3200.0) & (FREQ_BINS <= 5400.0)
+_VOCAL_MASK = (FREQ_BINS >= 280.0) & (FREQ_BINS <= 3200.0)
+_HPSS_BINS = int(np.searchsorted(FREQ_BINS, 3900.0))  # 0..~3900Hz 覆盖底鼓/贝斯/人声/军鼓主体
+
+
+def _build_chroma_matrix() -> np.ndarray:
+    """构建 (12, N_FFT//2+1) 轻量频率→半音色度映射矩阵 (80Hz ~ 2200Hz)。"""
+    mat = np.zeros((12, len(FREQ_BINS)), dtype=np.float32)
+    valid = (FREQ_BINS >= 75.0) & (FREQ_BINS <= 2200.0)
+    idxs = np.nonzero(valid)[0]
+    for i in idxs:
+        f = float(FREQ_BINS[i])
+        midi = 69.0 + 12.0 * math.log2(f / 440.0)
+        pc = int(round(midi)) % 12
+        frac = midi - round(midi)
+        w = math.exp(-0.5 * (frac / 0.35) ** 2)
+        mat[pc, i] = float(w)
+    row_sum = np.maximum(mat.sum(axis=1, keepdims=True), 1e-6)
+    return mat / row_sum
+
+
+_CHROMA_MAT = _build_chroma_matrix()
+
+
+def _build_dct_basis(n_bands: int = 24, n_ceps: int = 12) -> np.ndarray:
+    k = np.arange(n_ceps, dtype=np.float32)[:, None]
+    n = np.arange(n_bands, dtype=np.float32)[None, :]
+    basis = np.cos(math.pi * k * (n + 0.5) / n_bands)
+    return basis.astype(np.float32)
+
+
+def _build_log_bands(n_bands: int = 24) -> np.ndarray:
+    edges = np.geomspace(60.0, SR_AN * 0.48, n_bands + 1)
+    mat = np.zeros((n_bands, len(FREQ_BINS)), dtype=np.float32)
+    for b in range(n_bands):
+        m = (FREQ_BINS >= edges[b]) & (FREQ_BINS < edges[b + 1])
+        cnt = int(np.sum(m))
+        if cnt > 0:
+            mat[b, m] = 1.0 / cnt
+        else:
+            near = int(np.argmin(np.abs(FREQ_BINS - 0.5 * (edges[b] + edges[b + 1]))))
+            mat[b, near] = 1.0
+    return mat
+
+
+_LOG_BAND_MAT = _build_log_bands(24)
+_DCT_BASIS = _build_dct_basis(24, 12)
+
+
+# ============================================================
+# 2. Camelot 调性工具
+# ============================================================
+def parse_camelot(code: str | None) -> tuple[int, str] | None:
+    if not code or not isinstance(code, str):
+        return None
+    s = code.strip().upper()
+    if len(s) < 2 or s[-1] not in ("A", "B"):
+        return None
+    try:
+        num = int(s[:-1])
+    except ValueError:
+        return None
+    if 1 <= num <= 12:
+        return num, s[-1]
+    return None
+
+
+def camelot_score(c1: str | None, c2: str | None) -> float:
+    """计算两个 Camelot 调性代码之间的和声兼容度 [0.0, 1.0]。"""
+    p1, p2 = parse_camelot(c1), parse_camelot(c2)
+    if p1 is None or p2 is None:
+        return 0.5
+    n1, m1 = p1
+    n2, m2 = p2
+    diff = min((n1 - n2) % 12, (n2 - n1) % 12)
+    if m1 == m2:
+        if diff == 0:
+            return 1.0
+        if diff == 1:
+            return 0.90
+        if diff == 2:
+            return 0.65
+        if diff == 5:
+            return 0.55
+        if diff == 3:
+            return 0.40
+        return 0.20
+    # 大小调互换
+    if diff == 0:
+        return 0.88  # 关系大小调 (e.g. 8A <-> 8B)
+    if diff == 1:
+        return 0.72  # 能量升/降过渡
+    if diff == 3:
+        return 0.60  # 同主音大小调近似
+    if diff == 2:
+        return 0.42
+    return 0.18
+
+
+def estimate_key_from_chroma(chroma: np.ndarray) -> tuple[str, str, float]:
+    """用 Krumhansl-Schmuckler 24 大小调模板估算主调性。"""
+    vec = np.asarray(chroma, dtype=np.float64)
+    if vec.shape != (12,) or float(np.sum(np.abs(vec))) < 1e-8:
+        return "unknown", "", 0.0
+    vec = vec - float(np.mean(vec))
+    norm_v = float(np.linalg.norm(vec))
+    if norm_v < 1e-8:
+        return "unknown", "", 0.0
+    maj_c = KS_MAJOR - float(np.mean(KS_MAJOR))
+    min_c = KS_MINOR - float(np.mean(KS_MINOR))
+    maj_n = float(np.linalg.norm(maj_c))
+    min_n = float(np.linalg.norm(min_c))
+
+    scores: list[tuple[float, str]] = []
+    for i in range(12):
+        r_maj = float(np.dot(vec, np.roll(maj_c, i)) / (norm_v * maj_n))
+        r_min = float(np.dot(vec, np.roll(min_c, i)) / (norm_v * min_n))
+        scores.append((r_maj, f"{PITCH_NAMES[i]} major"))
+        scores.append((r_min, f"{PITCH_NAMES[i]} minor"))
+    scores.sort(key=lambda x: x[0], reverse=True)
+    best_r, best_key = scores[0]
+    second_r = scores[1][0]
+    conf = max(0.0, min(1.0, (best_r - 0.15) * 1.1 + max(0.0, best_r - second_r) * 1.5))
+    return best_key, KEY_TO_CAMELOT.get(best_key, ""), round(float(conf), 3)
+
+
+def normalize_bpm_ratio(bpm_a: float, bpm_b: float) -> tuple[float, float, float]:
+    """在 {0.5, 1.0, 2.0} 倍频里选择最贴近 bpm_a 的有效 BPM_b。
+    返回 (eff_bpm_b, mult, diff_ratio)。
+    """
+    if bpm_a <= 1e-3 or bpm_b <= 1e-3:
+        return bpm_b, 1.0, 1.0
+    best = (bpm_b, 1.0, abs(bpm_b - bpm_a) / bpm_a)
+    for mult in (0.5, 1.0, 2.0):
+        cand = bpm_b * mult
+        ratio = abs(cand - bpm_a) / bpm_a
+        if ratio < best[2]:
+            best = (cand, mult, ratio)
+    return best
+
+
+def is_podcast_source(source: str = "", ctx: str = "", title: str = "") -> bool:
+    s = (source or "").strip().lower()
+    c = (ctx or "").strip().lower()
+    t = (title or "").strip().lower()
+    if s == "xiaoyuzhou":
+        return True
+    if s == "netease" and (c.startswith("podcast") or c.startswith("program")):
+        return True
+    if s == "playlist" and ("xiaoyuzhou:" in t or t.startswith("xiaoyuzhou\t")):
+        return True
+    return False
+
+
+# ============================================================
+# 3. 纯 NumPy 向量化 DSP 与 HPSS
+# ============================================================
+def _chunked_hpss_mask(mag: np.ndarray, k_time: int = 13, k_freq: int = 13) -> np.ndarray:
+    """内存友好的纯 NumPy 分块 HPSS 打击乐软 Wiener 掩码 (谐波掩码直接由 1 - m_perc 得到)。"""
+    n_frames, n_bins = mag.shape
+    f_lim = min(n_bins, _HPSS_BINS)
+    kt = k_time if k_time % 2 == 1 else k_time + 1
+    kf = k_freq if k_freq % 2 == 1 else k_freq + 1
+    ht = kt // 2
+    hf = kf // 2
+
+    m_perc = np.full((n_frames, n_bins), 0.5, dtype=np.float32)
+    if n_frames < 5 or f_lim < 5:
+        return m_perc
+
+    sub = mag[:, :f_lim]
+    padded_f = np.pad(sub, ((0, 0), (hf, hf)), mode="edge")
+    padded_t = np.pad(sub, ((ht, ht), (0, 0)), mode="edge")
+    chunk_t = 256
+    eps = 1e-10
+    mid_t = ht
+    mid_f = hf
+
+    for start in range(0, n_frames, chunk_t):
+        end = min(n_frames, start + chunk_t)
+        win_f = np.lib.stride_tricks.sliding_window_view(padded_f[start:end], kf, axis=1)
+        p_med = np.partition(win_f, mid_f, axis=-1)[..., mid_f]
+        win_t = np.lib.stride_tricks.sliding_window_view(padded_t[start:end + 2 * ht], kt, axis=0)
+        h_med = np.partition(win_t, mid_t, axis=-1)[..., mid_t]
+
+        p2 = p_med * p_med
+        h2 = h_med * h_med
+        m_perc[start:end, :f_lim] = p2 / (p2 + h2 + eps)
+
+    del padded_f, padded_t
+    if f_lim < n_bins:
+        hi = mag[:, f_lim:]
+        hi_pad = np.pad(hi, ((2, 2), (0, 0)), mode="edge")
+        hi_avg = (hi_pad[:-4] + hi_pad[1:-3] + hi_pad[2:-2] + hi_pad[3:-1] + hi_pad[4:]) * 0.2
+        p2 = np.maximum(hi - hi_avg * 0.7, 0.0) ** 2
+        h2 = (hi_avg * 0.8) ** 2
+        m_perc[:, f_lim:] = p2 / (p2 + h2 + eps)
+
+    return m_perc
+
+
+def _compute_stft_mag(mono_11k: np.ndarray) -> np.ndarray:
+    if len(mono_11k) < N_FFT:
+        mono_11k = np.pad(mono_11k, (0, N_FFT - len(mono_11k)))
+    n_frames = 1 + (len(mono_11k) - N_FFT) // HOP
+    win = np.hanning(N_FFT).astype(np.float32)
+    frames = np.lib.stride_tricks.sliding_window_view(mono_11k, N_FFT)[::HOP][:n_frames]
+    mag = np.empty((n_frames, N_FFT // 2 + 1), dtype=np.float32)
+    chunk = 512
+    for s in range(0, n_frames, chunk):
+        e = min(n_frames, s + chunk)
+        spec = np.fft.rfft(frames[s:e] * win, axis=1)
+        mag[s:e] = np.abs(spec).astype(np.float32)
+    return mag
+
+
+def _positive_flux(spec_slice: np.ndarray) -> np.ndarray:
+    """对 log 压缩频谱做半波整流正向通量 (类似 SuperFlux 简化版)。"""
+    log_s = np.log1p(spec_slice * 8.0)
+    if log_s.shape[0] <= 1:
+        return np.zeros(log_s.shape[0], dtype=np.float32)
+    diff = np.maximum(0.0, log_s[1:] - log_s[:-1])
+    flux = np.mean(diff, axis=1).astype(np.float32)
+    return np.concatenate(([0.0], flux))
+
+
+def _moving_avg(x: np.ndarray, k: int) -> np.ndarray:
+    if len(x) == 0 or k <= 1:
+        return x.copy()
+    k = min(k, len(x))
+    kernel = np.ones(k, dtype=np.float32) / float(k)
+    return np.convolve(x, kernel, mode="same").astype(np.float32)
+
+
+def _approx_lufs(mono_11k: np.ndarray) -> float:
+    """基于简易 K-weighting 高频预加重近似的综合响度 (LUFS)。"""
+    if len(mono_11k) < 1024:
+        return -70.0
+    # 一阶高通 + 微弱高频提升近似 K-weighting 对低频衰减与 2-4kHz 敏感度
+    y = np.empty_like(mono_11k)
+    y[0] = mono_11k[0]
+    y[1:] = mono_11k[1:] - 0.94 * mono_11k[:-1]
+    blk = int(0.4 * SR_AN)
+    hop = int(0.1 * SR_AN)
+    if len(y) < blk:
+        ms = float(np.mean(np.square(y, dtype=np.float64)))
+        return -70.0 if ms <= 1e-10 else float(-0.691 + 10.0 * math.log10(ms))
+    n = 1 + (len(y) - blk) // hop
+    # 采样上限防止极长块内存浪费
+    step = max(1, n // 1500)
+    vals = []
+    for idx in range(0, n, step):
+        seg = y[idx * hop:idx * hop + blk]
+        ms = float(np.mean(np.square(seg, dtype=np.float64)))
+        if ms > 1e-7:
+            vals.append(ms)
+    if not vals:
+        return -70.0
+    arr = np.asarray(vals, dtype=np.float64)
+    # 绝对门限 -70 LKFS
+    l_abs = -0.691 + 10.0 * np.log10(arr)
+    g1 = arr[l_abs > -70.0]
+    if len(g1) == 0:
+        return -70.0
+    rel_thr = (-0.691 + 10.0 * math.log10(float(np.mean(g1)))) - 10.0
+    l_g1 = -0.691 + 10.0 * np.log10(g1)
+    g2 = g1[l_g1 > rel_thr]
+    mean_ms = float(np.mean(g2)) if len(g2) > 0 else float(np.mean(g1))
+    return round(float(-0.691 + 10.0 * math.log10(max(mean_ms, 1e-10))), 2)
+
+
+def _compute_onset_autocorr_bpm(onset: np.ndarray, fps: float = FPS) -> tuple[float, float, float]:
+    """基于 FFT 自相关 + 122 BPM 对数高斯先验估算 BPM、脉冲清晰度与置信度。
+    返回 (bpm, pulse_clarity, beat_conf)。
+    """
+    n = len(onset)
+    if n < int(fps * 3.0):
+        return 0.0, 0.0, 0.0
+    x = onset.astype(np.float64)
+    x = x - float(np.mean(x))
+    std = float(np.std(x))
+    if std < 1e-6:
+        return 0.0, 0.0, 0.0
+    x = x / std
+
+    n_fft = 1 << int(math.ceil(math.log2(max(2, n * 2))))
+    spec = np.fft.rfft(x, n=n_fft)
+    ac = np.fft.irfft(spec * np.conj(spec), n=n_fft)[:n]
+    if ac[0] <= 1e-9:
+        return 0.0, 0.0, 0.0
+    ac = ac / ac[0]
+
+    lag_min = max(2, int(round(fps * 60.0 / MAX_BPM)))
+    lag_max = min(n - 2, int(round(fps * 60.0 / MIN_BPM)))
+    if lag_max <= lag_min + 2:
+        return 0.0, 0.0, 0.0
+
+    lags = np.arange(lag_min, lag_max + 1, dtype=np.float64)
+    bpms = 60.0 * fps / lags
+    # 轻微音乐 tempo 先验 (以 122 BPM 为中心, std = 0.72 octaves 避免压死 Hip-Hop 80-95 或 DnB 165-174)
+    prior = np.exp(-0.5 * ((np.log2(bpms / 122.0)) / 0.72) ** 2)
+    raw_corr = np.maximum(0.0, ac[lag_min:lag_max + 1])
+    # 同时奖励 2 拍和 4 拍周期谐波以压制倍频/半频抖动
+    score = raw_corr.copy()
+    for mult, w in ((2, 0.35), (4, 0.20)):
+        hl = np.round(lags * mult).astype(int)
+        valid = hl < len(ac)
+        score[valid] += w * np.maximum(0.0, ac[hl[valid]])
+    score *= (0.45 + 0.55 * prior)
+
+    best_idx = int(np.argmax(score))
+    best_lag = float(lags[best_idx])
+    # 抛物线插值精修子帧 lag
+    if 0 < best_idx < len(score) - 1:
+        y0, y1, y2 = float(score[best_idx - 1]), float(score[best_idx]), float(score[best_idx + 1])
+        denom = y0 - 2.0 * y1 + y2
+        if abs(denom) > 1e-10:
+            delta = 0.5 * (y0 - y2) / denom
+            delta = max(-0.5, min(0.5, delta))
+            best_lag += delta
+
+    bpm = 60.0 * fps / max(best_lag, 1.0)
+    # 脉冲清晰度: 主周期自相关峰高 + 二次谐波持续性
+    lag_i = int(round(best_lag))
+    c1 = float(ac[min(len(ac) - 1, max(0, lag_i))])
+    c2 = float(ac[min(len(ac) - 1, max(0, lag_i * 2))]) if lag_i * 2 < len(ac) else c1 * 0.5
+    pulse_clarity = max(0.0, min(1.0, 0.65 * max(0.0, c1) + 0.35 * max(0.0, c2)))
+    # 置信度结合峰值相对背景的显著度
+    med_ac = float(np.median(raw_corr))
+    snr = max(0.0, c1 - med_ac)
+    beat_conf = max(0.0, min(1.0, pulse_clarity * 0.72 + min(1.0, snr / 0.35) * 0.28))
+    return round(float(bpm), 2), round(float(pulse_clarity), 3), round(float(beat_conf), 3)
+
+
+def _track_beats_dp(onset: np.ndarray, bpm: float, fps: float = FPS) -> list[int]:
+    """Ellis 动态规划节拍追踪 (纯 NumPy/Python，4 分钟歌 ~10k 帧仅耗时 ~25ms)。"""
+    n = len(onset)
+    if bpm < 30.0 or n < 16:
+        return []
+    period = 60.0 * fps / bpm
+    p_lo = max(2, int(math.floor(period * 0.55)))
+    p_hi = max(p_lo + 1, int(math.ceil(period * 1.45)))
+
+    # 对 onset 平滑并做轻微高斯展宽以提高抗微抖动能力
+    local_onset = onset.astype(np.float64)
+    if float(np.max(local_onset)) <= 1e-8:
+        return []
+    local_onset = local_onset / (float(np.percentile(local_onset, 98)) + 1e-8)
+    local_onset = np.clip(local_onset, 0.0, 2.5)
+    # 3 帧三角平滑
+    sm = np.convolve(local_onset, np.array([0.25, 0.5, 0.25]), mode="same")
+
+    # 预计算转移惩罚表
+    offsets = np.arange(p_lo, p_hi + 1, dtype=np.float64)
+    # tightness=120 贴合电子/流行稳定鼓点，允许轻微真人摇摆
+    alpha = 18.0
+    penalties = -alpha * (np.log(offsets / period) ** 2)
+
+    cum = sm.copy()
+    back = np.full(n, -1, dtype=np.int32)
+    for t in range(p_lo, n):
+        s_idx = max(0, t - p_hi)
+        e_idx = t - p_lo + 1
+        if e_idx <= s_idx:
+            continue
+        prev_vals = cum[s_idx:e_idx]
+        # 与 offsets 对齐 (末尾对应 p_lo)
+        pen_slice = penalties[:e_idx - s_idx][::-1]
+        cand = prev_vals + pen_slice
+        best_rel = int(np.argmax(cand))
+        cum[t] = sm[t] + cand[best_rel]
+        back[t] = s_idx + best_rel
+
+    # 从最后约 1.5 拍内选得分最高终点回溯
+    tail_len = min(n, max(4, int(round(period * 1.5))))
+    end_idx = (n - tail_len) + int(np.argmax(cum[n - tail_len:]))
+    beats: list[int] = []
+    cur = end_idx
+    while cur >= 0:
+        beats.append(int(cur))
+        cur = int(back[cur])
+    beats.reverse()
+    return beats
+
+
+def _estimate_downbeat_phase(
+    beat_frames: list[int],
+    kick_env: np.ndarray,
+    snare_env: np.ndarray,
+    chroma_frames: np.ndarray,
+    rms_frames: np.ndarray,
+) -> tuple[int, list[int]]:
+    """综合底鼓重音 + 反拍军鼓 + 和声变化新颖度，确定 4/4 小节首拍相位 {0,1,2,3}。"""
+    n_beats = len(beat_frames)
+    if n_beats < 8:
+        return 0, beat_frames[::4]
+
+    b_kick = np.zeros(n_beats, dtype=np.float64)
+    b_snare = np.zeros(n_beats, dtype=np.float64)
+    b_chord = np.zeros(n_beats, dtype=np.float64)
+    b_energy = np.zeros(n_beats, dtype=np.float64)
+
+    n_f = len(kick_env)
+    for i, bf in enumerate(beat_frames):
+        lo = max(0, bf - 2)
+        hi = min(n_f, bf + 3)
+        b_kick[i] = float(np.max(kick_env[lo:hi])) if hi > lo else 0.0
+        b_snare[i] = float(np.max(snare_env[lo:hi])) if hi > lo else 0.0
+        b_energy[i] = float(np.mean(rms_frames[lo:hi])) if hi > lo else 0.0
+    # 用每拍平均 chroma 计算和声突变 (进入新和弦通常在小节第 1 拍)
+    beat_ch = np.zeros((n_beats, 12), dtype=np.float64)
+    for i, bf in enumerate(beat_frames):
+        nxt = beat_frames[i + 1] if i + 1 < n_beats else min(chroma_frames.shape[0], bf + 16)
+        hi = max(bf + 1, min(chroma_frames.shape[0], nxt))
+        if hi > bf:
+            beat_ch[i] = np.mean(chroma_frames[bf:hi], axis=0)
+            nm = float(np.linalg.norm(beat_ch[i]))
+            if nm > 1e-8:
+                beat_ch[i] /= nm
+    for i in range(1, n_beats):
+        cos = float(np.dot(beat_ch[i], beat_ch[i - 1]))
+        b_chord[i] = max(0.0, 1.0 - cos)
+
+    # 归一化
+    def _n(a: np.ndarray) -> np.ndarray:
+        mx = float(np.percentile(a, 95)) + 1e-8
+        return np.clip(a / mx, 0.0, 2.0)
+
+    nk = _n(b_kick)
+    ns = _n(b_snare)
+    nc = _n(b_chord)
+    # 若存在能量骤升 (如无鼓前奏后突然进鼓)，第一下砸进来的重拍给额外强锚点
+    energy_jump = np.maximum(0.0, np.diff(b_energy, prepend=b_energy[0]))
+    nej = _n(energy_jump)
+
+    scores = np.zeros(4, dtype=np.float64)
+    for ph in range(4):
+        idx_1 = np.arange(ph, n_beats, 4)
+        idx_24 = np.concatenate((np.arange((ph + 1) % 4, n_beats, 4), np.arange((ph + 3) % 4, n_beats, 4)))
+        s_kick1 = float(np.mean(nk[idx_1])) if len(idx_1) else 0.0
+        s_chord1 = float(np.mean(nc[idx_1])) if len(idx_1) else 0.0
+        s_jump1 = float(np.mean(nej[idx_1])) if len(idx_1) else 0.0
+        s_snare24 = float(np.mean(ns[idx_24])) if len(idx_24) else 0.0
+        s_snare1 = float(np.mean(ns[idx_1])) if len(idx_1) else 0.0
+        scores[ph] = 0.35 * s_kick1 + 0.30 * s_chord1 + 0.25 * s_jump1 + 0.20 * (s_snare24 - 0.5 * s_snare1)
+
+    best_ph = int(np.argmax(scores))
+    downbeats = [beat_frames[i] for i in range(best_ph, n_beats, 4)]
+    return best_ph, downbeats
+
+
+# ============================================================
+# 4. 轻量实时 BPM 估算 (供 Spotify Connect wash_wait 使用)
+# ============================================================
+def estimate_quick_bpm(audio_blocks_or_array: Any, sample_rate: int = SAMPLE_RATE) -> dict[str, Any]:
+    """~5ms 纯 NumPy 快速 BPM 估计，输入可为 list[(N,2) float32] 或 ndarray。"""
+    try:
+        if isinstance(audio_blocks_or_array, (list, tuple)):
+            if not audio_blocks_or_array:
+                return {"bpm": 0.0, "beat_conf": 0.0, "rhythmic": False}
+            arr = np.vstack(audio_blocks_or_array)
+        else:
+            arr = np.asarray(audio_blocks_or_array)
+        if arr.size < sample_rate * 2:
+            return {"bpm": 0.0, "beat_conf": 0.0, "rhythmic": False}
+        mono = np.mean(arr, axis=1).astype(np.float32) if arr.ndim == 2 else arr.astype(np.float32)
+        decim = max(1, int(round(sample_rate / SR_AN)))
+        usable = (len(mono) // decim) * decim
+        if usable < decim * 2048:
+            return {"bpm": 0.0, "beat_conf": 0.0, "rhythmic": False}
+        m11 = mono[:usable].reshape(-1, decim).mean(axis=1)
+        mag = _compute_stft_mag(m11)
+        kick_f = _positive_flux(mag[:, _KICK_MASK])
+        perc_f = _positive_flux(mag[:, _PERC_MASK])
+        onset = 0.6 * kick_f + 0.4 * perc_f
+        bpm, pulse, conf = _compute_onset_autocorr_bpm(onset, fps=(sample_rate / decim) / float(HOP))
+        return {
+            "bpm": bpm,
+            "pulse_clarity": pulse,
+            "beat_conf": conf,
+            "rhythmic": bool(bpm >= MIN_BPM and conf >= 0.30),
+        }
+    except Exception:
+        return {"bpm": 0.0, "beat_conf": 0.0, "rhythmic": False}
+
+
+# ============================================================
+# 5. 无缝 Loop 边界波形精修 (PyMusicLooper 思路)
+# ============================================================
+def _refine_loop_seam(
+    pcm_mono_reader,
+    total_samples: int,
+    start_sample: int,
+    end_sample: int,
+    max_shift_ms: float = 15.0,
+) -> tuple[int, int, float]:
+    """按需读取循环头尾 ±50ms 片段，做波形互相关 + 过零点微调 (零整曲内存常驻)。"""
+    if pcm_mono_reader is None or total_samples <= 0:
+        return start_sample, end_sample, 0.72
+    n = int(total_samples)
+    win = int(round(0.025 * SAMPLE_RATE))  # 25ms 相关性比对窗
+    shift = int(round(max_shift_ms * SAMPLE_RATE / 1000.0))
+    if start_sample < win or end_sample <= start_sample + SAMPLE_RATE // 2 or end_sample + win >= n:
+        return start_sample, end_sample, 0.70
+
+    def _nearest_zc(pos: int, radius: int = 220) -> int:
+        lo = max(1, pos - radius)
+        hi = min(n - 1, pos + radius)
+        seg = pcm_mono_reader(lo, hi - lo)
+        if seg is None or len(seg) < 4:
+            return pos
+        cross = np.nonzero((seg[:-1] <= 0.0) & (seg[1:] > 0.0))[0]
+        if len(cross) == 0:
+            cross = np.nonzero(np.diff(np.signbit(seg)))[0]
+        if len(cross) == 0:
+            return pos
+        best = cross[int(np.argmin(np.abs((lo + cross) - pos)))]
+        return int(lo + best)
+
+    s_ref = _nearest_zc(start_sample)
+    tpl_start = max(0, s_ref - win)
+    tpl = pcm_mono_reader(tpl_start, s_ref - tpl_start)
+    if tpl is None or len(tpl) < 64:
+        return s_ref, end_sample, 0.70
+    tpl_norm = float(np.linalg.norm(tpl))
+    if tpl_norm < 1e-6:
+        return s_ref, end_sample, 0.65
+
+    e_lo = max(s_ref + SAMPLE_RATE // 2, end_sample - shift)
+    e_hi = min(n - 1, end_sample + shift)
+    buf_lo = max(0, e_lo - len(tpl))
+    buf = pcm_mono_reader(buf_lo, e_hi - buf_lo)
+    if buf is None or len(buf) < len(tpl) + 4:
+        return s_ref, end_sample, 0.70
+
+    best_e = end_sample
+    best_corr = -1.0
+    step = 4
+    tpl_len = len(tpl)
+    for cand in range(e_lo, e_hi + 1, step):
+        rel_end = cand - buf_lo
+        rel_start = rel_end - tpl_len
+        if rel_start < 0 or rel_end > len(buf):
+            continue
+        seg = buf[rel_start:rel_end]
+        sn = float(np.linalg.norm(seg))
+        if sn < 1e-6:
+            continue
+        c = float(np.dot(tpl, seg) / (tpl_norm * sn))
+        if c > best_corr:
+            best_corr = c
+            best_e = cand
+    e_ref = _nearest_zc(best_e, radius=180)
+    seam_score = max(0.0, min(1.0, 0.5 + 0.5 * best_corr))
+    return s_ref, e_ref, round(float(seam_score), 3)
+
+
+def _cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
+    na = float(np.linalg.norm(a))
+    nb = float(np.linalg.norm(b))
+    if na < 1e-8 or nb < 1e-8:
+        return 0.5
+    return float(max(-1.0, min(1.0, np.dot(a, b) / (na * nb))))
+
+
+# ============================================================
+# 6. 主分析入口: TrackProfile
+# ============================================================
+def _analyze_decimated(
+    mono_11k: np.ndarray,
+    side_11k: np.ndarray,
+    n_samples: int,
+    sample_rate: int,
+    rms_all: float,
+    pcm_mono_reader,
+    t0: float,
+    track_key: str = "",
+    source: str = "",
+    ctx: str = "",
+    title: str = "",
+    is_podcast: bool = False,
+) -> dict[str, Any]:
+    """在 11025Hz 降采样单声道/侧声道上执行完整低内存 MIR 分析。"""
+    dur_sec = n_samples / float(sample_rate)
+    podcast_flag = bool(is_podcast or is_podcast_source(source, ctx, title))
+    if n_samples < sample_rate * 4 or len(mono_11k) < N_FFT:
+        return {
+            "version": 1,
+            "track_key": track_key,
+            "source": source,
+            "ctx": ctx,
+            "title": title,
+            "duration_sec": round(dur_sec, 3),
+            "sample_rate": sample_rate,
+            "total_samples": n_samples,
+            "is_podcast": podcast_flag,
+            "rhythmic": False,
+            "bpm": 0.0,
+            "beat_conf": 0.0,
+            "pulse_clarity": 0.0,
+            "key": "unknown",
+            "camelot": "",
+            "key_conf": 0.0,
+            "lufs": -70.0,
+            "rms": round(rms_all, 5),
+            "energy_db": round(20.0 * math.log10(max(rms_all, 1e-6)), 2),
+            "first_audio_sec": 0.0,
+            "first_kick_sec": 0.0,
+            "first_kick_sample": 0,
+            "drum_exit_sec": round(dur_sec, 3),
+            "mix_out_sec": round(max(0.0, dur_sec - 2.0), 3),
+            "mix_out_sample": max(0, n_samples - int(2.0 * sample_rate)),
+            "intro_type": "instant_full",
+            "outro_type": "abrupt_end",
+            "beats": [],
+            "downbeats": [],
+            "bars": [],
+            "intro_loop": None,
+            "outro_loop": None,
+            "mid_groove_loops": [],
+            "analysis_ms": round((time.monotonic() - t0) * 1000.0, 1),
+        }
+
+    decim = max(1, int(round(sample_rate / SR_AN)))
+    eff_sr = sample_rate / float(decim)
+    fps = eff_sr / float(HOP)
+    lufs = _approx_lufs(mono_11k)
+    energy_db = round(20.0 * math.log10(max(rms_all, 1e-6)), 2)
+
+    # 1) STFT + 单掩码分块 HPSS (低峰值内存)
+    mag = _compute_stft_mag(mono_11k)
+    n_frames = mag.shape[0]
+    m_perc = _chunked_hpss_mask(mag, k_time=13, k_freq=13)
+    mag_perc = mag * m_perc
+    del m_perc
+    mag_harm = mag - mag_perc
+
+    # 帧级 RMS 与 Mid/Side 比例
+    pad_len = max(0, N_FFT + (n_frames - 1) * HOP - len(mono_11k))
+    m_pad = np.pad(mono_11k, (0, pad_len)) if pad_len > 0 else mono_11k
+    s_pad = np.pad(side_11k, (0, pad_len)) if pad_len > 0 else side_11k
+    m_frames = np.lib.stride_tricks.sliding_window_view(m_pad, N_FFT)[::HOP][:n_frames]
+    s_frames = np.lib.stride_tricks.sliding_window_view(s_pad, N_FFT)[::HOP][:n_frames]
+    rms_frames = np.sqrt(np.mean(np.square(m_frames, dtype=np.float32), axis=1))
+    side_rms = np.sqrt(np.mean(np.square(s_frames, dtype=np.float32), axis=1))
+    center_weight = rms_frames / (rms_frames + side_rms + 1e-6)
+    del m_frames, s_frames, m_pad, s_pad, side_rms
+
+    audio_thr = 10.0 ** (-46.0 / 20.0)
+    nz = np.nonzero(rms_frames > audio_thr)[0]
+    first_audio_frame = int(nz[0]) if len(nz) else 0
+    first_audio_sec = float(first_audio_frame) / fps
+
+    # 2) 四条核心包络
+    kick_energy = np.sqrt(np.mean(np.square(mag_perc[:, _KICK_MASK]), axis=1))
+    sub_total = np.sqrt(np.mean(np.square(mag[:, _SUB_MASK]), axis=1)) + 1e-6
+    perc_energy = np.sqrt(np.mean(np.square(mag_perc[:, _PERC_MASK]), axis=1))
+    harm_energy = np.sqrt(np.mean(np.square(mag_harm[:, _PERC_MASK]), axis=1))
+    snare_flux = _positive_flux(mag_perc[:, _SNARE_MASK])
+    hat_energy = np.sqrt(np.mean(np.square(mag_perc[:, _HAT_MASK]), axis=1))
+    hat_flux = _positive_flux(mag_perc[:, _HAT_MASK])
+    kick_flux = _positive_flux(mag_perc[:, _KICK_MASK])
+    perc_flux = _positive_flux(mag_perc[:, _PERC_MASK])
+
+    perc_ratio = perc_energy / (perc_energy + harm_energy + 1e-6)
+    kick_raw_env = 0.65 * kick_flux + 0.35 * (kick_energy / (float(np.percentile(sub_total, 95)) + 1e-6))
+
+    voc_harm = np.sqrt(np.mean(np.square(mag_harm[:, _VOCAL_MASK]), axis=1))
+    voc_perc = np.sqrt(np.mean(np.square(mag_perc[:, _VOCAL_MASK]), axis=1))
+    voc_env_raw = voc_harm * np.clip((center_weight - 0.52) / 0.35, 0.0, 1.0) * (
+        voc_harm / (voc_harm + voc_perc + 1e-6)
+    )
+    voc_smooth = _moving_avg(voc_env_raw, max(3, int(round(0.18 * fps))))
+    voc_diff = np.abs(np.diff(voc_smooth, prepend=voc_smooth[0]))
+    voc_mod = _moving_avg(voc_diff, max(5, int(round(0.6 * fps))))
+    voc_ref = max(float(np.percentile(voc_smooth, 95)), 0.05)
+    voc_mod_ref = max(float(np.percentile(voc_mod, 95)), 0.008)
+    vocal_env = np.clip(0.62 * (voc_smooth / voc_ref) + 0.38 * (voc_mod / voc_mod_ref), 0.0, 1.5)
+
+    # 3) Chroma & 简化 MFCC，提取完立刻释放全部大频谱矩阵
+    chroma_frames = mag_harm @ _CHROMA_MAT.T
+    log_bands = np.log1p((mag @ _LOG_BAND_MAT.T) * 5.0)
+    mfcc_frames = log_bands @ _DCT_BASIS.T
+    del mag, mag_perc, mag_harm, log_bands, sub_total, voc_harm, voc_perc, voc_env_raw, voc_smooth, voc_diff, voc_mod
+
+    # 4) 节拍追踪 & BPM
+    onset_curve = 0.55 * kick_flux + 0.35 * perc_flux + 0.10 * hat_flux
+    bpm, pulse_clarity, beat_conf = _compute_onset_autocorr_bpm(onset_curve, fps=fps)
+    rhythmic = bool((not podcast_flag) and bpm >= MIN_BPM and beat_conf >= 0.30)
+
+    active_mask = rms_frames > audio_thr
+    global_perc_ratio = float(np.median(perc_ratio[active_mask])) if np.any(active_mask) else 0.0
+    if global_perc_ratio < 0.09 and pulse_clarity < 0.48:
+        rhythmic = False
+
+    beat_frames: list[int] = []
+    downbeat_frames: list[int] = []
+    if rhythmic:
+        beat_frames = _track_beats_dp(onset_curve, bpm, fps=fps)
+        # 用中位拍间隔精修 BPM
+        if len(beat_frames) >= 6:
+            diffs = np.diff(beat_frames)
+            med_d = float(np.median(diffs))
+            if med_d > 1.0:
+                refined_bpm = 60.0 * fps / med_d
+                if MIN_BPM <= refined_bpm <= MAX_BPM:
+                    bpm = round(float(refined_bpm), 2)
+        _, downbeat_frames = _estimate_downbeat_phase(
+            beat_frames, kick_raw_env, snare_flux, chroma_frames, rms_frames
+        )
+
+    # 5) 调性识别 (取活跃谐波帧加权平均)
+    if np.any(active_mask):
+        harm_weights = (rms_frames[active_mask] * (1.0 - np.clip(perc_ratio[active_mask], 0.0, 0.8)))[:, None]
+        ch_agg = np.sum(chroma_frames[active_mask] * harm_weights, axis=0)
+    else:
+        ch_agg = np.mean(chroma_frames, axis=0)
+    key_name, camelot_code, key_conf = estimate_key_from_chroma(ch_agg)
+
+    # 6) 逐小节 X 光特征表
+    bars: list[dict[str, Any]] = []
+    # 如果 beatless 前奏太长导致 DP 早期缺少锚点，在首拍前按周期补齐虚拟小节以便结构分类
+    bar_bounds = list(downbeat_frames)
+    if rhythmic and len(bar_bounds) >= 2:
+        bar_dur_f = float(np.median(np.diff(bar_bounds)))
+        # 向前补
+        while bar_bounds[0] - bar_dur_f >= -2:
+            prv = int(round(bar_bounds[0] - bar_dur_f))
+            if prv < 0:
+                break
+            bar_bounds.insert(0, prv)
+        # 向后补到结尾
+        while bar_bounds[-1] + bar_dur_f < n_frames - 4:
+            bar_bounds.append(int(round(bar_bounds[-1] + bar_dur_f)))
+    elif not rhythmic:
+        # 非节拍曲按 2s 切片仅供能量分析
+        step_f = max(8, int(round(2.0 * fps)))
+        bar_bounds = list(range(0, n_frames, step_f))
+
+    # 全曲底鼓瞬态和打击乐能量绝对参考 (基于最响的 15% 活跃帧，防无鼓曲误判)
+    kick_p90 = float(np.percentile(kick_energy[active_mask], 90)) if np.any(active_mask) else 1e-6
+    kick_flux_p92 = float(np.percentile(kick_flux[active_mask], 92)) if np.any(active_mask) else 1e-6
+    perc_flux_p92 = float(np.percentile(perc_flux[active_mask], 92)) if np.any(active_mask) else 1e-6
+    rms_p90 = float(np.percentile(rms_frames[active_mask], 90)) if np.any(active_mask) else 1e-6
+    bar_ref_k = max(kick_p90, rms_p90 * 0.25, 1e-5)
+
+    for bi in range(len(bar_bounds)):
+        f0 = max(0, int(bar_bounds[bi]))
+        f1 = int(bar_bounds[bi + 1]) if bi + 1 < len(bar_bounds) else n_frames
+        if f1 <= f0 + 2:
+            continue
+        t_start = f0 / fps
+        t_end = min(dur_sec, f1 / fps)
+        s_rms = float(np.mean(rms_frames[f0:f1]))
+        s_db = 20.0 * math.log10(max(s_rms, 1e-6))
+        s_k_energy = float(np.percentile(kick_energy[f0:f1], 88))
+        s_k_flux = float(np.percentile(kick_flux[f0:f1], 88))
+        s_p_flux = float(np.percentile(perc_flux[f0:f1], 88))
+        s_pr = float(np.mean(perc_ratio[f0:f1]))
+        s_hat = float(np.mean(hat_energy[f0:f1]))
+        s_snare = float(np.percentile(snare_flux[f0:f1], 85))
+
+        # 绝对 + 相对混合打分，明确区分“无鼓氛围前奏”和“真鼓点”
+        kick_score = max(0.0, min(1.0, 0.55 * (s_k_energy / bar_ref_k) + 0.45 * (s_k_flux / max(kick_flux_p92, 0.04))))
+        drum_score = max(
+            0.0,
+            min(
+                1.0,
+                0.42 * min(1.0, s_pr / 0.42)
+                + 0.34 * (s_p_flux / max(perc_flux_p92, 0.04))
+                + 0.24 * kick_score,
+            ),
+        )
+        # 若该小节低频底鼓几乎消失且打击乐通量极低，硬压低分
+        if s_pr < 0.14 and s_k_flux < 0.025:
+            drum_score *= 0.45
+            kick_score *= 0.45
+
+        s_voc = float(np.mean(vocal_env[f0:f1]))
+        s_voc_p = max(0.0, min(1.0, s_voc))
+        # 律动分: 底鼓 + 脉冲 + 反拍军鼓/踩镲均衡度
+        groove_score = max(
+            0.0,
+            min(
+                1.0,
+                0.40 * kick_score
+                + 0.30 * drum_score
+                + 0.15 * min(1.0, s_snare / max(float(np.percentile(snare_flux, 90)), 0.04))
+                + 0.15 * min(1.0, s_hat / max(float(np.percentile(hat_energy, 90)), 0.02)),
+            ),
+        )
+        # 旋律复杂度 (用于区分环境铺底和标志性旋律前奏)
+        ch_seg = chroma_frames[f0:f1]
+        ch_mean = np.mean(ch_seg, axis=0)
+        ch_var = float(np.mean(np.std(ch_seg / (np.linalg.norm(ch_seg, axis=1, keepdims=True) + 1e-6), axis=0)))
+        mf_mean = np.mean(mfcc_frames[f0:f1], axis=0)
+        bars.append({
+            "idx": len(bars),
+            "start_sec": round(t_start, 3),
+            "end_sec": round(t_end, 3),
+            "start_sample": int(round(t_start * sample_rate)),
+            "end_sample": min(n_samples, int(round(t_end * sample_rate))),
+            "energy_db": round(float(s_db), 2),
+            "drum_score": round(float(drum_score), 3),
+            "kick_score": round(float(kick_score), 3),
+            "vocal_score": round(float(s_voc_p), 3),
+            "groove_score": round(float(groove_score), 3),
+            "melodic_var": round(float(ch_var), 3),
+            "chroma": [round(float(x), 4) for x in ch_mean],
+            "mfcc": [round(float(x), 3) for x in mf_mean],
+        })
+
+    # 7) 第一下真底鼓 & Intro / Outro 分类
+    first_kick_bar = 0
+    first_kick_sec = first_audio_sec
+    drum_exit_bar = max(0, len(bars) - 1)
+    drum_exit_sec = dur_sec
+    intro_type = "instant_full"
+    outro_type = "abrupt_end"
+
+    if rhythmic and len(bars) >= 4:
+        found_fk = False
+        for i in range(len(bars) - 1):
+            b0, b1 = bars[i], bars[i + 1]
+            if b0["drum_score"] >= 0.42 and b0["kick_score"] >= 0.35 and b1["drum_score"] >= 0.38 and b1["kick_score"] >= 0.30:
+                first_kick_bar = i
+                first_kick_sec = b0["start_sec"]
+                found_fk = True
+                break
+        if not found_fk:
+            # 放宽重试 (处理无厚重底鼓的轻打击乐曲目)
+            for i in range(len(bars) - 1):
+                if bars[i]["drum_score"] >= 0.45 and bars[i + 1]["drum_score"] >= 0.40:
+                    first_kick_bar = i
+                    first_kick_sec = bars[i]["start_sec"]
+                    break
+
+        gap_intro = max(0.0, first_kick_sec - first_audio_sec)
+        if gap_intro >= 4.0 and first_kick_bar >= 1:
+            intro_bars = bars[:first_kick_bar]
+            mean_mv = float(np.mean([b["melodic_var"] for b in intro_bars]))
+            max_voc = float(np.max([b["vocal_score"] for b in intro_bars]))
+            if max_voc >= 0.50 or mean_mv >= 0.14:
+                intro_type = "beatless_melodic"
+            else:
+                intro_type = "beatless_ambient"
+        else:
+            lead_bars = bars[first_kick_bar:min(len(bars), first_kick_bar + 4)]
+            if lead_bars and float(np.mean([b["vocal_score"] for b in lead_bars])) < 0.38:
+                intro_type = "drum_intro"
+            else:
+                intro_type = "instant_full"
+
+        # 反向扫描鼓点退出点
+        found_ex = False
+        for i in range(len(bars) - 1, first_kick_bar, -1):
+            b = bars[i]
+            if b["drum_score"] >= 0.40 and b["kick_score"] >= 0.30:
+                drum_exit_bar = i
+                drum_exit_sec = b["end_sec"]
+                found_ex = True
+                break
+        if not found_ex:
+            drum_exit_bar = len(bars) - 1
+            drum_exit_sec = dur_sec
+
+        tail_gap = max(0.0, dur_sec - drum_exit_sec)
+        if tail_gap >= 4.5:
+            outro_type = "beatless_outro"
+        else:
+            tail_bars = bars[max(0, drum_exit_bar - 3):drum_exit_bar + 1]
+            if tail_bars and float(np.mean([b["vocal_score"] for b in tail_bars])) < 0.42:
+                outro_type = "drum_outro"
+            else:
+                outro_type = "abrupt_end"
+
+    # 8) 5 维无缝 Loop 评分: intro_loop / outro_loop / mid_groove_loops
+    def _score_loop_window(b_start: int, n_bars: int, is_mid: bool = False) -> dict[str, Any] | None:
+        b_end = b_start + n_bars
+        if b_start < 0 or b_end > len(bars):
+            return None
+        win = bars[b_start:b_end]
+        dur_l = win[-1]["end_sec"] - win[0]["start_sec"]
+        if dur_l < 1.8 or dur_l > 24.0:
+            return None
+
+        mean_drum = float(np.mean([b["drum_score"] for b in win]))
+        mean_kick = float(np.mean([b["kick_score"] for b in win]))
+        mean_groove = float(np.mean([b["groove_score"] for b in win]))
+        max_voc = float(np.max([b["vocal_score"] for b in win]))
+        mean_voc = float(np.mean([b["vocal_score"] for b in win]))
+
+        # 绝对禁止人声复读 (曲中自循环更严格)
+        if is_mid and (max_voc > 0.46 or mean_voc > 0.34):
+            return None
+        if not is_mid and mean_voc > 0.58:
+            return None
+        if mean_drum < 0.38 or mean_kick < 0.28:
+            return None
+
+        s_groove = max(0.0, min(1.0, 0.55 * mean_groove + 0.25 * pulse_clarity + 0.20 * mean_kick))
+        s_vocal_free = max(0.0, min(1.0, 1.0 - max(mean_voc * 1.15, max_voc * 0.85)))
+
+        # 和声闭环性: 若 b_end 存在则比较 bars[b_end] 与 bars[b_start]，同时看窗口内头尾稳定度
+        c_first = np.asarray(win[0]["chroma"], dtype=np.float64)
+        c_last = np.asarray(win[-1]["chroma"], dtype=np.float64)
+        if b_end < len(bars):
+            c_next = np.asarray(bars[b_end]["chroma"], dtype=np.float64)
+            s_harm = max(0.0, _cosine_sim(c_next, c_first))
+        else:
+            s_harm = max(0.0, _cosine_sim(c_last, c_first))
+
+        # 声学接缝相似度 (特征域: 出口音色/RMS vs 入口音色/RMS)
+        m_first = np.asarray(win[0]["mfcc"], dtype=np.float64)
+        m_last = np.asarray(win[-1]["mfcc"], dtype=np.float64)
+        s_mfcc = max(0.0, 0.5 + 0.5 * _cosine_sim(m_last, m_first))
+        db_diff = abs(win[-1]["energy_db"] - win[0]["energy_db"])
+        s_rms = max(0.0, min(1.0, 1.0 - db_diff / 14.0))
+        s_seam = 0.65 * s_mfcc + 0.35 * s_rms
+
+        # 曲中律动抽离加分 (位于 18%~80% 且比前后人声更干净)
+        s_contrast = 0.55
+        if is_mid:
+            pos_ratio = (win[0]["start_sec"] + 0.5 * dur_l) / max(dur_sec, 1.0)
+            if 0.18 <= pos_ratio <= 0.80:
+                nbr_l = bars[max(0, b_start - 4):b_start]
+                nbr_r = bars[b_end:min(len(bars), b_end + 4)]
+                nbr = nbr_l + nbr_r
+                nbr_voc = float(np.mean([b["vocal_score"] for b in nbr])) if nbr else mean_voc
+                voc_drop = max(0.0, nbr_voc - mean_voc)
+                s_contrast = max(0.0, min(1.0, 0.55 + voc_drop * 1.15))
+            else:
+                return None
+
+        score = (
+            0.30 * s_groove
+            + 0.25 * s_vocal_free
+            + 0.20 * s_harm
+            + 0.15 * s_seam
+            + 0.10 * s_contrast
+        )
+        return {
+            "bar_start": b_start,
+            "bar_end": b_end,
+            "bars": n_bars,
+            "start_sec": win[0]["start_sec"],
+            "end_sec": win[-1]["end_sec"],
+            "duration_sec": round(dur_l, 3),
+            "start_sample": win[0]["start_sample"],
+            "end_sample": win[-1]["end_sample"],
+            "score": round(float(score), 3),
+            "groove_score": round(float(s_groove), 3),
+            "vocal_free": round(float(s_vocal_free), 3),
+            "harmonic_closure": round(float(s_harm), 3),
+            "seam_score": round(float(s_seam), 3),
+            "recommended_repeats": 2 if score >= 0.80 else 1,
+        }
+
+    intro_loop: dict[str, Any] | None = None
+    outro_loop: dict[str, Any] | None = None
+    mid_groove_loops: list[dict[str, Any]] = []
+
+    if rhythmic and len(bars) >= 6:
+        # intro_loop: 从 first_kick_bar 起 4~8 小节
+        best_il = None
+        for nb in (4, 8):
+            cand = _score_loop_window(first_kick_bar, nb, is_mid=False)
+            if cand and (best_il is None or cand["score"] > best_il["score"]):
+                best_il = cand
+        if best_il and best_il["score"] >= 0.55:
+            s_r, e_r, ws = _refine_loop_seam(pcm_mono_reader, n_samples, best_il["start_sample"], best_il["end_sample"])
+            best_il["start_sample"] = s_r
+            best_il["end_sample"] = e_r
+            best_il["start_sec"] = round(s_r / float(sample_rate), 3)
+            best_il["end_sec"] = round(e_r / float(sample_rate), 3)
+            best_il["seam_wave_score"] = ws
+            intro_loop = best_il
+
+        # outro_loop: 靠近 drum_exit_bar 的 4 / 8 / 2 小节纯鼓跑道
+        best_ol = None
+        search_end = min(len(bars), drum_exit_bar + 1)
+        search_start = max(first_kick_bar, search_end - 16)
+        for nb in (4, 8, 2):
+            for bs in range(search_start, search_end - nb + 1):
+                cand = _score_loop_window(bs, nb, is_mid=False)
+                if cand:
+                    # 越靠近鼓点退出点越加分
+                    proximity = (bs + nb) / float(max(1, search_end))
+                    adj_score = cand["score"] + 0.08 * proximity
+                    if best_ol is None or adj_score > best_ol["_adj"]:
+                        cand["_adj"] = adj_score
+                        best_ol = cand
+        if best_ol and best_ol["score"] >= 0.50:
+            best_ol.pop("_adj", None)
+            s_r, e_r, ws = _refine_loop_seam(pcm_mono_reader, n_samples, best_ol["start_sample"], best_ol["end_sample"])
+            best_ol["start_sample"] = s_r
+            best_ol["end_sample"] = e_r
+            best_ol["start_sec"] = round(s_r / float(sample_rate), 3)
+            best_ol["end_sec"] = round(e_r / float(sample_rate), 3)
+            best_ol["seam_wave_score"] = ws
+            outro_loop = best_ol
+
+        # mid_groove_loops: 严格门槛 (>= 0.72), 最多保留 2 个不重叠的杀手级鼓点段
+        mid_cands: list[dict[str, Any]] = []
+        for nb in (4, 8):
+            for bs in range(max(first_kick_bar + 2, 1), len(bars) - nb):
+                cand = _score_loop_window(bs, nb, is_mid=True)
+                if cand and cand["score"] >= 0.72:
+                    mid_cands.append(cand)
+        mid_cands.sort(key=lambda x: x["score"], reverse=True)
+        for c in mid_cands:
+            if any(not (c["bar_end"] <= k["bar_start"] or c["bar_start"] >= k["bar_end"]) for k in mid_groove_loops):
+                continue
+            s_r, e_r, ws = _refine_loop_seam(pcm_mono_reader, n_samples, c["start_sample"], c["end_sample"])
+            c["start_sample"] = s_r
+            c["end_sample"] = e_r
+            c["start_sec"] = round(s_r / float(sample_rate), 3)
+            c["end_sec"] = round(e_r / float(sample_rate), 3)
+            c["seam_wave_score"] = ws
+            # 只有波形接缝也顺畅才入选
+            if ws >= 0.30:
+                mid_groove_loops.append(c)
+            if len(mid_groove_loops) >= 2:
+                break
+
+    # 推荐 mix_out_sec: 优先使用鼓点退出前 16~32 拍 (约 8~16s), 否则取末尾前 8s
+    if rhythmic and bpm > 30.0:
+        beat_sec = 60.0 / bpm
+        ideal_mix_out = max(first_kick_sec + 8.0 * beat_sec, drum_exit_sec - 16.0 * beat_sec)
+        # 吸附到最近小节首拍
+        if bars:
+            best_b = min(bars, key=lambda b: abs(b["start_sec"] - ideal_mix_out))
+            mix_out_sec = min(max(best_b["start_sec"], first_kick_sec + 4.0 * beat_sec), max(0.0, dur_sec - 4.0))
+        else:
+            mix_out_sec = max(0.0, dur_sec - 8.0)
+    else:
+        mix_out_sec = max(0.0, dur_sec - 5.0)
+    mix_out_sample = min(max(0, int(round(mix_out_sec * sample_rate))), max(0, n_samples - sample_rate))
+
+    # 精简序列化: bars 只保留轻量摘要字段 (去掉 mfcc, 保留紧凑 chroma)
+    compact_bars = [
+        {
+            "idx": b["idx"],
+            "s": b["start_sec"],
+            "e": b["end_sec"],
+            "db": b["energy_db"],
+            "d": b["drum_score"],
+            "k": b["kick_score"],
+            "v": b["vocal_score"],
+            "g": b["groove_score"],
+        }
+        for b in bars
+    ]
+
+    return {
+        "version": 1,
+        "track_key": track_key,
+        "source": source,
+        "ctx": ctx,
+        "title": title,
+        "duration_sec": round(dur_sec, 3),
+        "sample_rate": sample_rate,
+        "total_samples": n_samples,
+        "is_podcast": podcast_flag,
+        "rhythmic": rhythmic,
+        "bpm": bpm,
+        "beat_conf": beat_conf,
+        "pulse_clarity": pulse_clarity,
+        "key": key_name,
+        "camelot": camelot_code,
+        "key_conf": key_conf,
+        "lufs": lufs,
+        "rms": round(rms_all, 5),
+        "energy_db": energy_db,
+        "first_audio_sec": round(first_audio_sec, 3),
+        "first_kick_sec": round(first_kick_sec, 3),
+        "first_kick_bar": first_kick_bar,
+        "first_kick_sample": min(n_samples, max(0, int(round(first_kick_sec * sample_rate)))),
+        "drum_exit_sec": round(drum_exit_sec, 3),
+        "drum_exit_bar": drum_exit_bar,
+        "mix_out_sec": round(mix_out_sec, 3),
+        "mix_out_sample": mix_out_sample,
+        "intro_type": intro_type,
+        "outro_type": outro_type,
+        "beats": [round(float(f) / fps, 3) for f in beat_frames[:600]],
+        "downbeats": [round(float(f) / fps, 3) for f in downbeat_frames[:200]],
+        "bars": compact_bars,
+        "intro_loop": intro_loop,
+        "outro_loop": outro_loop,
+        "mid_groove_loops": mid_groove_loops,
+        "analysis_ms": round((time.monotonic() - t0) * 1000.0, 1),
+    }
+
+
+def analyze_pcm_array(
+    stereo: np.ndarray,
+    sample_rate: int = SAMPLE_RATE,
+    track_key: str = "",
+    source: str = "",
+    ctx: str = "",
+    title: str = "",
+    is_podcast: bool = False,
+) -> dict[str, Any]:
+    """对立体声 float32/int16 PCM 数组执行完整 MIR 分析，返回 TrackProfile dict。"""
+    t0 = time.monotonic()
+    arr = np.asarray(stereo)
+    if arr.dtype == np.int16:
+        arr_f = arr.astype(np.float32) * (1.0 / 32768.0)
+    else:
+        arr_f = arr.astype(np.float32, copy=False)
+    if arr_f.ndim == 1:
+        arr_f = np.column_stack((arr_f, arr_f))
+    n_samples = int(arr_f.shape[0])
+    mono_full = 0.5 * (arr_f[:, 0] + arr_f[:, 1])
+    side_full = 0.5 * (arr_f[:, 0] - arr_f[:, 1])
+    rms_all = float(np.sqrt(np.mean(np.square(mono_full, dtype=np.float64)))) if n_samples > 0 else 0.0
+    decim = max(1, int(round(sample_rate / SR_AN)))
+    usable = (n_samples // decim) * decim
+    mono_11k = mono_full[:usable].reshape(-1, decim).mean(axis=1).astype(np.float32) if usable > 0 else np.zeros(0, dtype=np.float32)
+    side_11k = side_full[:usable].reshape(-1, decim).mean(axis=1).astype(np.float32) if usable > 0 else np.zeros(0, dtype=np.float32)
+    del side_full
+
+    def _mem_reader(start_s: int, length: int) -> np.ndarray | None:
+        if start_s < 0 or length <= 0 or start_s >= n_samples:
+            return None
+        return mono_full[start_s:min(n_samples, start_s + length)]
+
+    return _analyze_decimated(
+        mono_11k, side_11k, n_samples, sample_rate, rms_all, _mem_reader, t0,
+        track_key=track_key, source=source, ctx=ctx, title=title, is_podcast=is_podcast,
+    )
+
+
+def analyze_pcm_file(
+    pcm_path: str | Path,
+    sample_rate: int = SAMPLE_RATE,
+    track_key: str = "",
+    source: str = "",
+    ctx: str = "",
+    title: str = "",
+    is_podcast: bool = False,
+    max_sec: float = 420.0,
+) -> dict[str, Any]:
+    """流式分块读取并实时 4x 抽取 s16le 立体声 PCM 文件 (240s 峰值 RSS < 130MB)。"""
+    t0 = time.monotonic()
+    p = Path(pcm_path)
+    max_bytes = int(round(max_sec * sample_rate * BYTES_PER_FRAME))
+    size = p.stat().st_size
+    read_bytes = min(size, max_bytes)
+    read_bytes -= read_bytes % BYTES_PER_FRAME
+    n_samples = read_bytes // BYTES_PER_FRAME
+
+    decim = max(1, int(round(sample_rate / SR_AN)))
+    chunk_frames = decim * 44100  # ~4s / 块 (~705KB raw int16)
+    chunk_bytes = chunk_frames * BYTES_PER_FRAME
+
+    n_11k_est = n_samples // decim
+    mono_11k = np.empty(n_11k_est, dtype=np.float32)
+    side_11k = np.empty(n_11k_est, dtype=np.float32)
+    out_pos = 0
+    rem_bytes = read_bytes
+    sum_sq = 0.0
+    total_mono_n = 0
+
+    with open(p, "rb") as f:
+        while rem_bytes > 0:
+            raw = f.read(min(chunk_bytes, rem_bytes))
+            if not raw:
+                break
+            rem_bytes -= len(raw)
+            usable_b = len(raw) - (len(raw) % BYTES_PER_FRAME)
+            if usable_b <= 0:
+                break
+            arr = np.frombuffer(raw[:usable_b], dtype="<i2").reshape((-1, CHANNELS))
+            l_ch = arr[:, 0].astype(np.float32) * (1.0 / 32768.0)
+            r_ch = arr[:, 1].astype(np.float32) * (1.0 / 32768.0)
+            m = 0.5 * (l_ch + r_ch)
+            s = 0.5 * (l_ch - r_ch)
+            sum_sq += float(np.sum(np.square(m, dtype=np.float64)))
+            total_mono_n += len(m)
+            d_usable = (len(m) // decim) * decim
+            if d_usable > 0 and out_pos < n_11k_est:
+                m_dec = m[:d_usable].reshape(-1, decim).mean(axis=1)
+                s_dec = s[:d_usable].reshape(-1, decim).mean(axis=1)
+                take = min(len(m_dec), n_11k_est - out_pos)
+                mono_11k[out_pos:out_pos + take] = m_dec[:take]
+                side_11k[out_pos:out_pos + take] = s_dec[:take]
+                out_pos += take
+
+    mono_11k = mono_11k[:out_pos]
+    side_11k = side_11k[:out_pos]
+    rms_all = math.sqrt(sum_sq / max(1, total_mono_n))
+
+    with open(p, "rb") as rf:
+        def _disk_reader(start_s: int, length: int) -> np.ndarray | None:
+            if start_s < 0 or length <= 0 or start_s >= n_samples:
+                return None
+            can = min(length, n_samples - start_s)
+            rf.seek(start_s * BYTES_PER_FRAME)
+            raw_seg = rf.read(can * BYTES_PER_FRAME)
+            got = len(raw_seg) // BYTES_PER_FRAME
+            if got <= 0:
+                return None
+            arr_s = np.frombuffer(raw_seg[:got * BYTES_PER_FRAME], dtype="<i2").reshape((got, CHANNELS))
+            return (0.5 * (arr_s[:, 0].astype(np.float32) + arr_s[:, 1].astype(np.float32))) * (1.0 / 32768.0)
+
+        prof = _analyze_decimated(
+            mono_11k, side_11k, n_samples, sample_rate, rms_all, _disk_reader, t0,
+            track_key=track_key, source=source, ctx=ctx, title=title, is_podcast=is_podcast,
+        )
+    if size > read_bytes:
+        prof["truncated_for_analysis"] = True
+        prof["spool_total_bytes"] = size
+    return prof
+
+
+def analyze_audio_file(
+    audio_path: str | Path,
+    track_key: str = "",
+    source: str = "",
+    ctx: str = "",
+    title: str = "",
+    is_podcast: bool = False,
+    max_sec: float = 420.0,
+) -> dict[str, Any]:
+    """通过 ffmpeg 将任意音频文件解码至内存管道执行 MIR 分析 (供离线/静默测试)。"""
+    cmd = [
+        "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-t", str(int(max_sec)),
+        "-i", str(audio_path),
+        "-vn", "-map", "0:a:0",
+        "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE), "-f", "s16le",
+        "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=True, timeout=60)
+    raw = res.stdout
+    usable = len(raw) - (len(raw) % BYTES_PER_FRAME)
+    arr = np.frombuffer(raw[:usable], dtype="<i2").reshape((-1, CHANNELS))
+    return analyze_pcm_array(
+        arr,
+        sample_rate=SAMPLE_RATE,
+        track_key=track_key or str(audio_path),
+        source=source or "file",
+        ctx=ctx,
+        title=title or Path(audio_path).name,
+        is_podcast=is_podcast,
+    )
+
+
+# ============================================================
+# 7. 过渡导演规划器 (Transition Director)
+# ============================================================
+def _snap_overlap_beats(target_sec: float, bpm: float) -> int:
+    if bpm < 30.0:
+        return 8
+    raw_beats = target_sec * bpm / 60.0
+    for choice in (8, 16, 32):
+        if raw_beats <= choice * 1.25:
+            return choice
+    return 32
+
+
+def plan_transition(
+    profile_a: dict[str, Any] | None,
+    profile_b: dict[str, Any] | None,
+    config: dict[str, Any] | None = None,
+    history: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """根据 A/B 曲目特征与策略，输出样本级精准 TransitionPlan JSON。"""
+    cfg = config or {}
+    hist = history or {}
+    intro_skip_mode = str(cfg.get("intro_skip") or "auto").strip().lower()
+    self_loop_mode = str(cfg.get("self_loop") or "auto").strip().lower()
+    beatmatch_on = bool(cfg.get("beatmatch", True))
+    target_dur = float(cfg.get("duration") or 8.0)
+    target_dur = max(1.0, min(16.0, target_dur))
+    consec_high_energy = int(hist.get("consec_beatmatched") or 0)
+
+    pa = profile_a or {}
+    pb = profile_b or {}
+    sr = int(pa.get("sample_rate") or pb.get("sample_rate") or SAMPLE_RATE)
+
+    def _base_plan(style: str, reason_text: str) -> dict[str, Any]:
+        dur_a = float(pa.get("duration_sec") or 0.0)
+        tot_a = int(pa.get("total_samples") or round(dur_a * sr))
+        ov = min(int(round(min(target_dur, 4.0 if style == "echo" else target_dur) * sr)), max(sr, tot_a // 3 if tot_a > 0 else int(target_dur * sr)))
+        out_cue = max(0, tot_a - ov) if tot_a > 0 else 0
+        return {
+            "style": style,
+            "intro_action": "normal",
+            "out_cue_sample": out_cue,
+            "in_cue_sample": int(round(float(pb.get("first_audio_sec") or 0.0) * sr)),
+            "overlap_samples": ov,
+            "overlap_beats": 0,
+            "target_bpm_start": float(pa.get("bpm") or 0.0),
+            "target_bpm_end": float(pb.get("bpm") or 0.0),
+            "stretch_ratio_b_start": 1.0,
+            "use_outro_loop_a": False,
+            "use_intro_loop_b": False,
+            "outro_loop_a": None,
+            "intro_loop_b": None,
+            "bass_swap_pos": 0.50,
+            "vocal_duck_a": False,
+            "vocal_duck_b": False,
+            "bpm_a": float(pa.get("bpm") or 0.0),
+            "bpm_b": float(pb.get("bpm") or 0.0),
+            "key_a": str(pa.get("camelot") or ""),
+            "key_b": str(pb.get("camelot") or ""),
+            "key_compat": camelot_score(pa.get("camelot"), pb.get("camelot")),
+            "reason_text": reason_text,
+        }
+
+    # 1) 播客保护: 清爽短淡 1.8s，禁用变速与 Loop
+    if pa.get("is_podcast") or pb.get("is_podcast") or is_podcast_source(pa.get("source", ""), pa.get("ctx", ""), pa.get("title", "")) or is_podcast_source(pb.get("source", ""), pb.get("ctx", ""), pb.get("title", "")):
+        p = _base_plan("crossfade", "播客防人声叠音，1.8s 短淡")
+        ov = int(round(min(target_dur, 1.8) * sr))
+        tot_a = int(pa.get("total_samples") or 0)
+        p["overlap_samples"] = ov
+        p["out_cue_sample"] = max(0, tot_a - ov) if tot_a > 0 else 0
+        return p
+
+    # 2) 非节拍曲或缺少分析 -> 安全 crossfade / echo
+    rhy_a = bool(pa.get("rhythmic"))
+    rhy_b = bool(pb.get("rhythmic"))
+    bpm_a = float(pa.get("bpm") or 0.0)
+    bpm_b = float(pb.get("bpm") or 0.0)
+    if not rhy_a or not rhy_b or bpm_a < 30.0 or bpm_b < 30.0:
+        if rhy_a and not rhy_b:
+            p = _base_plan("echo", f"B 非强节奏曲，A 走 {bpm_a:.0f} BPM 同步 Echo Out")
+            return p
+        return _base_plan("crossfade", "非节拍或置信度不足，安全等功率淡化")
+
+    # 3) 倍频归一化 BPM + 调性兼容度
+    eff_bpm_b, mult_b, bpm_diff = normalize_bpm_ratio(bpm_a, bpm_b)
+    k_compat = camelot_score(pa.get("camelot"), pb.get("camelot"))
+    intro_b = str(pb.get("intro_type") or "instant_full")
+    outro_a = str(pa.get("outro_type") or "abrupt_end")
+    fk_b_sec = float(pb.get("first_kick_sec") or 0.0)
+    fa_b_sec = float(pb.get("first_audio_sec") or 0.0)
+    beatless_dur_b = max(0.0, fk_b_sec - fa_b_sec)
+    tot_a = int(pa.get("total_samples") or 0)
+    dur_a = float(pa.get("duration_sec") or (tot_a / float(sr)))
+    beat_sec_a = 60.0 / bpm_a
+
+    # 判断 A 尾奏鼓点与人声干净度
+    out_loop_a = pa.get("outro_loop")
+    in_loop_b = pb.get("intro_loop")
+    tail_bars_a = (pa.get("bars") or [])[-4:]
+    tail_clean_a = bool(
+        outro_a == "drum_outro"
+        or out_loop_a is not None
+        or (tail_bars_a and float(np.mean([b.get("v", 0.0) for b in tail_bars_a])) < 0.44)
+    )
+
+    can_sync = bool(beatmatch_on and bpm_diff <= 0.075)
+    b_is_beatless_intro = intro_b in ("beatless_ambient", "beatless_melodic") and beatless_dur_b >= 4.0
+
+    # 选择过渡时长 (对齐 8 / 16 / 32 拍)
+    ov_beats = _snap_overlap_beats(target_dur, bpm_a)
+    ov_sec = ov_beats * beat_sec_a
+    ov_samples = int(round(ov_sec * sr))
+
+    # A 切出点优先吸附到推荐 mix_out_sample 或结尾前 ov_samples
+    mix_out_a = int(pa.get("mix_out_sample") or max(0, tot_a - ov_samples))
+    if mix_out_a + ov_samples > tot_a:
+        # 若 A 剩余时间不足以跑完整个过渡，启用 outro_loop_a 当跑道 (若开关允许)
+        use_outro_loop = bool(self_loop_mode != "off" and out_loop_a is not None)
+        if not use_outro_loop:
+            mix_out_a = max(0, tot_a - ov_samples)
+    else:
+        use_outro_loop = False
+
+    # 检测过渡窗口人声冲突
+    def _window_has_vocal(prof: dict[str, Any], s_sec: float, e_sec: float) -> bool:
+        bs = prof.get("bars") or []
+        hits = [b.get("v", 0.0) for b in bs if b.get("e", 0.0) > s_sec and b.get("s", 0.0) < e_sec]
+        return bool(hits and float(np.mean(hits)) >= 0.45)
+
+    # ------------------------------------------------------------
+    # 决策分支 1: B 有无鼓前奏
+    # ------------------------------------------------------------
+    if b_is_beatless_intro:
+        # 1a) 跨速/调性冲突: 保留无鼓前奏 + A 走 BPM 同步 Echo Out 自然重置节拍感
+        if not can_sync or (bpm_diff > 0.075 or k_compat < 0.35):
+            echo_beats = 8 if bpm_a >= 100 else 4
+            echo_ov = min(int(round(echo_beats * beat_sec_a * sr)), max(sr, int(target_dur * sr)))
+            p = _base_plan(
+                "echo",
+                f"跨速({bpm_a:.0f}→{bpm_b:.0f} BPM)/低谐和，保留无鼓前奏并用同步 Echo 过渡",
+            )
+            p["intro_action"] = "keep_intro"
+            p["overlap_samples"] = echo_ov
+            p["overlap_beats"] = echo_beats
+            p["out_cue_sample"] = max(0, tot_a - echo_ov) if tot_a > 0 else 0
+            p["in_cue_sample"] = int(round(fa_b_sec * sr))
+            return p
+
+        # 1b) 强制跳过模式 或 适合跳过无鼓前奏直奔第一下鼓点
+        should_skip = False
+        if intro_skip_mode == "always":
+            should_skip = True
+        elif intro_skip_mode == "auto":
+            # 能量呼吸保护: 连续 4 首高能对拍后给一次留白
+            give_breather = consec_high_energy >= 4
+            # 神仙叠轨优先条件: 无鼓前奏 <= 24s + 调性兼容 >= 0.75 + A 尾奏干净
+            can_layer = (beatless_dur_b <= 24.0) and (k_compat >= 0.75) and tail_clean_a
+            if give_breather and can_layer:
+                should_skip = False
+            elif intro_b == "beatless_melodic" and beatless_dur_b <= 14.0 and can_layer:
+                # 保护短标志性旋律前奏 -> 优先叠轨而非粗暴剪掉
+                should_skip = False
+            elif can_layer and beatless_dur_b <= 16.0:
+                should_skip = False
+            elif intro_b == "beatless_ambient" and beatless_dur_b >= 6.0:
+                should_skip = True
+            elif beatless_dur_b > 16.0:
+                should_skip = True
+
+        if should_skip:
+            in_cue = int(pb.get("first_kick_sample") or round(fk_b_sec * sr))
+            use_in_loop = bool(self_loop_mode != "off" and in_loop_b is not None and in_loop_b["duration_sec"] < ov_sec * 0.9)
+            if use_outro_loop and out_loop_a is not None:
+                mix_out_a = int(out_loop_a["start_sample"])
+            vocal_a = _window_has_vocal(pa, mix_out_a / float(sr), mix_out_a / float(sr) + ov_sec)
+            vocal_b = _window_has_vocal(pb, fk_b_sec, fk_b_sec + ov_sec)
+            return {
+                "style": "dj_beatmatch",
+                "intro_action": "skip_to_drum",
+                "out_cue_sample": mix_out_a,
+                "in_cue_sample": in_cue,
+                "overlap_samples": ov_samples,
+                "overlap_beats": ov_beats,
+                "target_bpm_start": round(bpm_a, 2),
+                "target_bpm_end": round(eff_bpm_b, 2),
+                "stretch_ratio_b_start": round(max(0.92, min(1.08, eff_bpm_b / bpm_a)), 4),
+                "use_outro_loop_a": use_outro_loop,
+                "use_intro_loop_b": use_in_loop,
+                "outro_loop_a": out_loop_a if use_outro_loop else None,
+                "intro_loop_b": in_loop_b if use_in_loop else None,
+                "bass_swap_pos": 0.50,
+                "vocal_duck_a": vocal_a and vocal_b,
+                "vocal_duck_b": vocal_a and vocal_b,
+                "bpm_a": round(bpm_a, 2),
+                "bpm_b": round(bpm_b, 2),
+                "bpm_b_mult": mult_b,
+                "key_a": str(pa.get("camelot") or ""),
+                "key_b": str(pb.get("camelot") or ""),
+                "key_compat": round(k_compat, 3),
+                "reason_text": f"跳过 {beatless_dur_b:.1f}s 无鼓前奏，直奔鼓点 {ov_beats} 拍对拍 ({bpm_a:.0f}→{eff_bpm_b:.0f} BPM)",
+            }
+
+        # 1c) 保留无鼓前奏叠轨 Drop-in on the One!
+        if intro_skip_mode != "off" or (k_compat >= 0.72 and tail_clean_a):
+            layer_sec = min(beatless_dur_b, max(target_dur, 12.0))
+            layer_samples = int(round(layer_sec * sr))
+            # 使 B 的 first_kick_sec 刚好落在重叠结束点 (Drop-in)
+            in_cue_layer = max(int(round(fa_b_sec * sr)), int(round((fk_b_sec - layer_sec) * sr)))
+            if use_outro_loop or (mix_out_a + layer_samples > tot_a):
+                if self_loop_mode != "off" and out_loop_a is not None:
+                    use_outro_loop = True
+                    mix_out_a = int(out_loop_a["start_sample"])
+                else:
+                    mix_out_a = max(0, tot_a - layer_samples)
+            return {
+                "style": "dj_beatmatch",
+                "intro_action": "layer_intro",
+                "out_cue_sample": mix_out_a,
+                "in_cue_sample": in_cue_layer,
+                "overlap_samples": layer_samples,
+                "overlap_beats": int(round(layer_sec / beat_sec_a)),
+                "target_bpm_start": round(bpm_a, 2),
+                "target_bpm_end": round(eff_bpm_b, 2),
+                "stretch_ratio_b_start": round(max(0.92, min(1.08, eff_bpm_b / bpm_a)), 4),
+                "use_outro_loop_a": use_outro_loop,
+                "use_intro_loop_b": False,
+                "outro_loop_a": out_loop_a if use_outro_loop else None,
+                "intro_loop_b": None,
+                "bass_swap_pos": 0.92,  # 叠前奏全程保 A 低频，B 第一下底鼓砸入瞬间切掉 A
+                "vocal_duck_a": True,
+                "vocal_duck_b": False,
+                "bpm_a": round(bpm_a, 2),
+                "bpm_b": round(bpm_b, 2),
+                "bpm_b_mult": mult_b,
+                "key_a": str(pa.get("camelot") or ""),
+                "key_b": str(pb.get("camelot") or ""),
+                "key_compat": round(k_compat, 3),
+                "reason_text": f"保留 {layer_sec:.1f}s 无鼓前奏叠轨，B 首鼓 Drop-in ({pa.get('camelot') or '?'}→{pb.get('camelot') or '?'})",
+            }
+
+        # intro_skip == off 且不适合叠轨 -> BPM 同步回声进前奏
+        p = _base_plan("echo", f"保留无鼓前奏，A 走 {bpm_a:.0f} BPM 同步 Echo")
+        p["intro_action"] = "keep_intro"
+        p["in_cue_sample"] = int(round(fa_b_sec * sr))
+        return p
+
+    # ------------------------------------------------------------
+    # 决策分支 2: B 正常带鼓开场
+    # ------------------------------------------------------------
+    if can_sync:
+        if use_outro_loop and out_loop_a is not None:
+            mix_out_a = int(out_loop_a["start_sample"])
+        use_in_loop = bool(
+            self_loop_mode != "off"
+            and in_loop_b is not None
+            and intro_b == "drum_intro"
+            and float(pb.get("first_kick_sec") or 0.0) + float(in_loop_b.get("duration_sec") or 0.0) < ov_sec
+        )
+        in_cue = int(pb.get("first_kick_sample") or round(fa_b_sec * sr)) if intro_skip_mode != "off" else int(round(fa_b_sec * sr))
+        vocal_a = _window_has_vocal(pa, mix_out_a / float(sr), mix_out_a / float(sr) + ov_sec)
+        vocal_b = _window_has_vocal(pb, in_cue / float(sr), in_cue / float(sr) + ov_sec)
+        tags = [f"{ov_beats} 拍对拍"]
+        if abs(bpm_a - eff_bpm_b) >= 0.4:
+            tags.append(f"{bpm_a:.0f}→{eff_bpm_b:.0f} BPM")
+        if mult_b != 1.0:
+            tags.append(f"{mult_b:g}x 倍频")
+        if use_outro_loop:
+            tags.append("A 尾奏 Loop 跑道")
+        if use_in_loop:
+            tags.append("B 前奏 Loop 跑道")
+        if vocal_a and vocal_b:
+            tags.append("中频避让人声")
+        return {
+            "style": "dj_beatmatch",
+            "intro_action": "normal",
+            "out_cue_sample": mix_out_a,
+            "in_cue_sample": in_cue,
+            "overlap_samples": ov_samples,
+            "overlap_beats": ov_beats,
+            "target_bpm_start": round(bpm_a, 2),
+            "target_bpm_end": round(eff_bpm_b, 2),
+            "stretch_ratio_b_start": round(max(0.92, min(1.08, eff_bpm_b / bpm_a)), 4),
+            "use_outro_loop_a": use_outro_loop,
+            "use_intro_loop_b": use_in_loop,
+            "outro_loop_a": out_loop_a if use_outro_loop else None,
+            "intro_loop_b": in_loop_b if use_in_loop else None,
+            "bass_swap_pos": 0.50,
+            "vocal_duck_a": vocal_a and vocal_b,
+            "vocal_duck_b": vocal_a and vocal_b,
+            "bpm_a": round(bpm_a, 2),
+            "bpm_b": round(bpm_b, 2),
+            "bpm_b_mult": mult_b,
+            "key_a": str(pa.get("camelot") or ""),
+            "key_b": str(pb.get("camelot") or ""),
+            "key_compat": round(k_compat, 3),
+            "reason_text": " · ".join(tags),
+        }
+
+    # BPM 跨度过大 (>7.5%): 绝不强扭变速，走 BPM 同步 Echo Out / 刹车切入
+    echo_beats = 8 if bpm_a >= 100 else 4
+    echo_ov = min(int(round(echo_beats * beat_sec_a * sr)), max(sr, int(min(target_dur, 5.0) * sr)))
+    p = _base_plan("echo", f"BPM 差 {bpm_diff * 100:.1f}% 过大 ({bpm_a:.0f}→{bpm_b:.0f})，走同步 Echo 切入")
+    p["overlap_samples"] = echo_ov
+    p["overlap_beats"] = echo_beats
+    p["out_cue_sample"] = max(0, tot_a - echo_ov) if tot_a > 0 else 0
+    return p
+
+
+# ============================================================
+# 8. SQLite 特征缓存与智能排歌 (dj_order)
+# ============================================================
+class DJCache:
+    def __init__(self, db_path: str | Path = DEFAULT_DB_PATH):
+        self.db_path = Path(db_path)
+        self._ensure_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=4000")
+        return conn
+
+    def _ensure_schema(self):
+        try:
+            with closing(self._connect()) as conn:
+                with conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS track_profiles (
+                            track_key TEXT PRIMARY KEY,
+                            profile_json TEXT NOT NULL,
+                            bpm REAL NOT NULL DEFAULT 0.0,
+                            camelot TEXT NOT NULL DEFAULT '',
+                            energy_db REAL NOT NULL DEFAULT -20.0,
+                            rhythmic INTEGER NOT NULL DEFAULT 0,
+                            updated_ts REAL NOT NULL
+                        )
+                        """
+                    )
+            for suffix in ("", "-wal", "-shm"):
+                fp = Path(str(self.db_path) + suffix)
+                if fp.exists():
+                    try:
+                        os.chmod(fp, 0o666)
+                    except OSError:
+                        pass
+        except Exception:
+            pass
+
+    def get(self, track_key: str) -> dict[str, Any] | None:
+        if not track_key:
+            return None
+        try:
+            with closing(self._connect()) as conn:
+                row = conn.execute(
+                    "SELECT profile_json FROM track_profiles WHERE track_key = ?",
+                    (track_key,),
+                ).fetchone()
+            if row and row[0]:
+                data = json.loads(row[0])
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return None
+
+    def put(self, track_key: str, profile: dict[str, Any]) -> bool:
+        if not track_key or not isinstance(profile, dict):
+            return False
+        try:
+            now = time.time()
+            # 去掉过大的非必要调试信息但保留完整规划/Loop字段
+            payload = json.dumps(profile, ensure_ascii=False, separators=(",", ":"))
+            with closing(self._connect()) as conn:
+                with conn:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO track_profiles
+                            (track_key, profile_json, bpm, camelot, energy_db, rhythmic, updated_ts)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            track_key,
+                            payload,
+                            float(profile.get("bpm") or 0.0),
+                            str(profile.get("camelot") or ""),
+                            float(profile.get("energy_db") or -20.0),
+                            1 if profile.get("rhythmic") else 0,
+                            now,
+                        ),
+                    )
+                    cnt = conn.execute("SELECT COUNT(*) FROM track_profiles").fetchone()[0]
+                    if cnt > MAX_CACHE_ROWS:
+                        conn.execute(
+                            """
+                            DELETE FROM track_profiles WHERE track_key IN (
+                                SELECT track_key FROM track_profiles
+                                ORDER BY updated_ts ASC LIMIT ?
+                            )
+                            """,
+                            (cnt - MAX_CACHE_ROWS,),
+                        )
+            return True
+        except Exception:
+            return False
+
+    def stats(self) -> dict[str, Any]:
+        try:
+            with closing(self._connect()) as conn:
+                total, rhy = conn.execute(
+                    "SELECT COUNT(*), SUM(CASE WHEN rhythmic = 1 THEN 1 ELSE 0 END) FROM track_profiles"
+                ).fetchone()
+            size_b = self.db_path.stat().st_size if self.db_path.exists() else 0
+            return {
+                "db_path": str(self.db_path),
+                "total": int(total or 0),
+                "rhythmic": int(rhy or 0),
+                "size_bytes": int(size_b),
+            }
+        except Exception as e:
+            return {"db_path": str(self.db_path), "total": 0, "error": str(e)}
+
+    def pick_next(
+        self,
+        current_key: str,
+        candidates: list[str],
+        current_bpm: float = 0.0,
+        current_camelot: str = "",
+        current_energy_db: float | None = None,
+    ) -> dict[str, Any]:
+        """从候选 track_key 列表中挑选与当前曲 BPM + Camelot + 能量最搭的一首。"""
+        if not candidates:
+            return {"index": 0, "score": 0.0, "matched": False, "reason": "empty"}
+        cur_prof = self.get(current_key) if current_key else None
+        if cur_prof:
+            if current_bpm <= 0:
+                current_bpm = float(cur_prof.get("bpm") or 0.0)
+            if not current_camelot:
+                current_camelot = str(cur_prof.get("camelot") or "")
+            if current_energy_db is None:
+                current_energy_db = float(cur_prof.get("energy_db") or -14.0)
+        if current_bpm <= 0:
+            return {"index": 0, "score": 0.0, "matched": False, "reason": "no_current_bpm"}
+        if current_energy_db is None:
+            current_energy_db = -14.0
+
+        # 一次性批量查询候选
+        rows_map: dict[str, tuple[float, str, float, int]] = {}
+        try:
+            with closing(self._connect()) as conn:
+                ph = ",".join("?" for _ in candidates)
+                rows = conn.execute(
+                    f"SELECT track_key, bpm, camelot, energy_db, rhythmic FROM track_profiles WHERE track_key IN ({ph})",
+                    candidates,
+                ).fetchall()
+            for tk, bpm, cam, edb, rhy in rows:
+                rows_map[str(tk)] = (float(bpm or 0.0), str(cam or ""), float(edb or -14.0), int(rhy or 0))
+        except Exception:
+            return {"index": 0, "score": 0.0, "matched": False, "reason": "db_error"}
+
+        if not rows_map:
+            return {"index": 0, "score": 0.0, "matched": False, "reason": "no_cached_candidates"}
+
+        best_idx = 0
+        best_score = -1.0
+        best_meta: dict[str, Any] = {}
+        for idx, tk in enumerate(candidates):
+            info = rows_map.get(tk)
+            if not info:
+                continue
+            bpm, cam, edb, rhy = info
+            if not rhy or bpm <= 0:
+                continue
+            eff_bpm, mult, diff_ratio = normalize_bpm_ratio(current_bpm, bpm)
+            bpm_s = max(0.0, 1.0 - diff_ratio / 0.14)
+            if diff_ratio <= 0.05:
+                bpm_s = min(1.0, bpm_s + 0.12)
+            key_s = camelot_score(current_camelot, cam)
+            en_diff = abs(edb - current_energy_db)
+            en_s = max(0.0, 1.0 - en_diff / 12.0)
+            native_bonus = 0.02 if mult == 1.0 else 0.0
+            total_s = 0.48 * bpm_s + 0.34 * key_s + 0.18 * en_s + native_bonus
+            if total_s > best_score:
+                best_score = total_s
+                best_idx = idx
+                best_meta = {
+                    "track_key": tk,
+                    "bpm": bpm,
+                    "eff_bpm": round(eff_bpm, 2),
+                    "camelot": cam,
+                    "key_compat": round(key_s, 3),
+                }
+
+        if best_score < 0:
+            return {"index": 0, "score": 0.0, "matched": False, "reason": "no_rhythmic_candidates"}
+        return {
+            "index": best_idx,
+            "score": round(float(best_score), 3),
+            "matched": True,
+            **best_meta,
+        }
+
+
+# ============================================================
+# 9. CLI 入口
+# ============================================================
+def _write_json_atomic(path: str | Path, data: dict[str, Any]):
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.parent / f".{p.name}.tmp.{os.getpid()}"
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o644)
+    except OSError:
+        pass
+    os.replace(tmp, p)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="radio-dj", description="VPS Radio MIR & DJ Transition Director")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_an = sub.add_parser("analyze", help="Analyze PCM or audio file into TrackProfile JSON")
+    p_an.add_argument("input", help="Input PCM (s16le 44.1k stereo) or audio file")
+    p_an.add_argument("--out", default="", help="Output JSON path (stdout if omitted)")
+    p_an.add_argument("--db", default=DEFAULT_DB_PATH, help="SQLite cache path")
+    p_an.add_argument("--track-key", default="", help="Stable cache key")
+    p_an.add_argument("--source", default="")
+    p_an.add_argument("--ctx", default="")
+    p_an.add_argument("--title", default="")
+    p_an.add_argument("--podcast", action="store_true")
+    p_an.add_argument("--raw-pcm", action="store_true", help="Treat input as raw s16le 44.1k stereo PCM")
+    p_an.add_argument("--skip-cache", action="store_true")
+    p_an.add_argument("--max-sec", type=float, default=420.0)
+
+    p_pl = sub.add_parser("plan", help="Plan DJ transition between two profile JSON files")
+    p_pl.add_argument("profile_a")
+    p_pl.add_argument("profile_b")
+    p_pl.add_argument("--config", default="{}", help="JSON string of bridge config")
+
+    p_pn = sub.add_parser("pick-next", help="Pick best next track index from SQLite cache")
+    p_pn.add_argument("db")
+    p_pn.add_argument("current_key")
+    p_pn.add_argument("candidates_file", help="One track_key per line")
+    p_pn.add_argument("--current-bpm", type=float, default=0.0)
+    p_pn.add_argument("--current-camelot", default="")
+
+    p_cs = sub.add_parser("cache-stats", help="Show SQLite cache statistics")
+    p_cs.add_argument("--db", default=DEFAULT_DB_PATH)
+
+    p_in = sub.add_parser("inspect", help="Analyze and print human-readable summary")
+    p_in.add_argument("input")
+    p_in.add_argument("--raw-pcm", action="store_true")
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "analyze":
+        cache = None if args.skip_cache else DJCache(args.db)
+        if cache and args.track_key:
+            hit = cache.get(args.track_key)
+            if hit:
+                if args.out:
+                    _write_json_atomic(args.out, hit)
+                else:
+                    print(json.dumps(hit, ensure_ascii=False))
+                return 0
+        if args.raw_pcm:
+            prof = analyze_pcm_file(
+                args.input,
+                track_key=args.track_key,
+                source=args.source,
+                ctx=args.ctx,
+                title=args.title,
+                is_podcast=args.podcast,
+                max_sec=args.max_sec,
+            )
+        else:
+            prof = analyze_audio_file(
+                args.input,
+                track_key=args.track_key,
+                source=args.source,
+                ctx=args.ctx,
+                title=args.title,
+                is_podcast=args.podcast,
+                max_sec=args.max_sec,
+            )
+        if cache and args.track_key:
+            cache.put(args.track_key, prof)
+        if args.out:
+            _write_json_atomic(args.out, prof)
+        else:
+            print(json.dumps(prof, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "plan":
+        pa = json.loads(Path(args.profile_a).read_text(encoding="utf-8"))
+        pb = json.loads(Path(args.profile_b).read_text(encoding="utf-8"))
+        cfg = json.loads(args.config) if args.config else {}
+        print(json.dumps(plan_transition(pa, pb, cfg), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "pick-next":
+        cache = DJCache(args.db)
+        cands = [ln.strip() for ln in Path(args.candidates_file).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        res = cache.pick_next(args.current_key, cands, args.current_bpm, args.current_camelot)
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "cache-stats":
+        print(json.dumps(DJCache(args.db).stats(), ensure_ascii=False, indent=2))
+        return 0
+
+    if args.cmd == "inspect":
+        if args.raw_pcm:
+            prof = analyze_pcm_file(args.input)
+        else:
+            prof = analyze_audio_file(args.input)
+        summary = {
+            "duration_sec": prof["duration_sec"],
+            "rhythmic": prof["rhythmic"],
+            "bpm": prof["bpm"],
+            "beat_conf": prof["beat_conf"],
+            "pulse_clarity": prof["pulse_clarity"],
+            "key": prof["key"],
+            "camelot": prof["camelot"],
+            "lufs": prof["lufs"],
+            "intro_type": prof["intro_type"],
+            "first_audio_sec": prof["first_audio_sec"],
+            "first_kick_sec": prof["first_kick_sec"],
+            "outro_type": prof["outro_type"],
+            "drum_exit_sec": prof["drum_exit_sec"],
+            "mix_out_sec": prof["mix_out_sec"],
+            "intro_loop": prof["intro_loop"],
+            "outro_loop": prof["outro_loop"],
+            "mid_groove_loops": prof["mid_groove_loops"],
+            "analysis_ms": prof["analysis_ms"],
+        }
+        print(json.dumps(summary, ensure_ascii=False, indent=2))
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

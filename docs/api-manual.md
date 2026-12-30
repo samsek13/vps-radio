@@ -231,7 +231,7 @@ curl -s -u admin:<密码> \
 
 | 方法与路径 | 说明 | 请求体 / 参数 | 返回示例 / 状态码 |
 |------------|------|---------------|-------------------|
-| `GET /np` | 获取当前播放信息并上报听众心跳 | Query: `cid`（客户端 UUID）、`listening=1\|0`、`leave=1` | `200 {source, listeners, paused, paused_sec, resumed, speed, bridge, progress, cover, preset, presets}` |
+| `GET /np` | 获取当前播放信息并上报听众心跳 | Query: `cid`（客户端 UUID）、`listening=1\|0`、`leave=1` | `200 {source, listeners, paused, paused_sec, resumed, speed, bridge, dj, progress, cover, preset, presets}` |
 | `GET` / `POST /np/leave` | 听众离开/关闭标签页时快速缩短心跳 TTL | Query: `cid` | `200 {"ok": true}` |
 | `POST /np/skip` | 听众切下一首（共享 15s 冷却） | Query `cid` 或 Header `X-Client-Id` 或 Body `{"cid","actor"}` | `200 {"ok": true, "sent": "skip"}` / `429` / `503` |
 | `POST /np/preset` | 听众切换公开预设频道（共享 15s 冷却） | JSON: `{"id": "daily"\|"fm"\|"library", "cid"?, "actor"?}` | `200 {"ok": true, "sent": "..."}` / `400` / `429` |
@@ -262,7 +262,7 @@ curl -s -u admin:<密码> \
 | `mode` | `[repeat\|loop\|seq\|shuffle]` | 切换当前列表播放模式（非 Spotify） |
 | `speed` | `[倍率]`（`0.5` ~ `3.0`） | 调整播放倍速并从当前位置无缝续播 |
 | `volume` | `[倍数]`（`0.1` ~ `10.0`） | 实时调整总线音量倍率 |
-| `bridge` | `[mode, duration?]` 或 `[duration\|spotify\|trim\|loudness, val]` | 热更新曲目桥接配置（`smart\|crossfade\|dj_eq\|echo\|vinyl\|off`） |
+| `bridge` | `[mode, duration?]` 或 `[duration\|intro_skip\|self_loop\|beatmatch\|dj_order\|spotify\|trim\|loudness, val]` | 热更新曲目桥接与 AI DJ 配置（`dj\|smart\|crossfade\|dj_eq\|echo\|vinyl\|off`） |
 | `spotify` | `[]` | 切换至 Spotify Connect 音源 |
 | `file` | `[绝对路径, 起始时点?]` | 循环播放 `/var/lib/radiod/media` 下单个文件 |
 | `folder` | `[目录路径, 模式?]` | 循环/随机播放媒体库目录 |
@@ -281,7 +281,7 @@ curl -s -u admin:<密码> \
 ### 4.3 `POST /api/volume`, `POST /api/speed` & `POST /api/bridge`
 - `POST /api/volume`：请求体 `{"volume": 1.25}`（`0.1 ~ 10.0`），通过 ZMQ 即时调节并持久化。
 - `POST /api/speed`：请求体 `{"speed": 1.25}`（`0.5 ~ 3.0`），持久化倍速并无缝 `seek` 续播。
-- `POST /api/bridge`：请求体支持任意子集 `{"mode": "smart|crossfade|dj_eq|echo|vinyl|off", "duration": 5.0, "spotify_bridge": true, "trim_silence": true, "loudness_match": true}`（`duration` 范围 `1.0 ~ 12.0`），持久化至 `/var/lib/radiod/bridge_config.json` 并经 `/run/radiod/bridge.sock` 与 `cmd.fifo` 实时热生效。
+- `POST /api/bridge`：请求体支持任意子集 `{"mode": "dj|smart|crossfade|dj_eq|echo|vinyl|off", "duration": 8.0, "intro_skip": "auto|always|off", "self_loop": "auto|runway|off", "beatmatch": true, "dj_order": false, "spotify_bridge": true, "trim_silence": true, "loudness_match": true}`（`duration` 范围 `1.0 ~ 16.0`），持久化至 `/var/lib/radiod/bridge_config.json` 并经 `/run/radiod/bridge.sock` 与 `cmd.fifo` 实时热生效。
 
 ---
 

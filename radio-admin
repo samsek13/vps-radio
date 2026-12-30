@@ -185,13 +185,19 @@ RUN_SPEED_FILE = Path("/run/radiod/play_speed")
 BRIDGE_CONFIG_FILE = Path("/var/lib/radiod/bridge_config.json")
 BRIDGE_STATE_FILE = Path("/run/radiod/bridge.state")
 BRIDGE_SOCK_PATH = "/run/radiod/bridge.sock"
-BRIDGE_VALID_MODES = ("smart", "crossfade", "dj_eq", "echo", "vinyl", "off")
+BRIDGE_VALID_MODES = ("dj", "smart", "crossfade", "dj_eq", "echo", "vinyl", "off")
+BRIDGE_VALID_INTRO_SKIP = ("auto", "always", "off")
+BRIDGE_VALID_SELF_LOOP = ("auto", "runway", "off")
 BRIDGE_DEFAULT_CONFIG = {
     "mode": "smart",
     "duration": 5.0,
     "spotify_bridge": True,
     "trim_silence": True,
     "loudness_match": True,
+    "intro_skip": "auto",
+    "self_loop": "auto",
+    "beatmatch": True,
+    "dj_order": False,
 }
 ZMQ_ADDR = "tcp://127.0.0.1:5555"
 
@@ -205,9 +211,15 @@ def get_bridge_config() -> dict:
                 cfg["mode"] = m
             if raw.get("duration") is not None:
                 d = float(raw["duration"])
-                if 1.0 <= d <= 12.0:
+                if 1.0 <= d <= 16.0:
                     cfg["duration"] = round(d, 2)
-            for bk in ("spotify_bridge", "trim_silence", "loudness_match"):
+            isk = str(raw.get("intro_skip") or "").strip().lower()
+            if isk in BRIDGE_VALID_INTRO_SKIP:
+                cfg["intro_skip"] = isk
+            slp = str(raw.get("self_loop") or "").strip().lower()
+            if slp in BRIDGE_VALID_SELF_LOOP:
+                cfg["self_loop"] = slp
+            for bk in ("spotify_bridge", "trim_silence", "loudness_match", "beatmatch", "dj_order"):
                 if bk in raw and isinstance(raw[bk], bool):
                     cfg[bk] = raw[bk]
     except Exception:
@@ -282,12 +294,24 @@ def execute_bridge(params: dict) -> tuple[bool, str, dict]:
         try:
             d = float(str(params["duration"]).strip().rstrip("s"))
         except (TypeError, ValueError):
-            return False, "桥接时长需为数字 (1.0 ~ 12.0 秒)", cfg
-        if d < 1.0 or d > 12.0:
-            return False, "桥接时长需在 1.0 ~ 12.0 秒之间", cfg
+            return False, "桥接时长需为数字 (1.0 ~ 16.0 秒)", cfg
+        if d < 1.0 or d > 16.0:
+            return False, "桥接时长需在 1.0 ~ 16.0 秒之间", cfg
         cfg["duration"] = round(d, 2)
         changed = True
-    for bk in ("spotify_bridge", "trim_silence", "loudness_match"):
+    if "intro_skip" in params and params["intro_skip"] is not None:
+        isk = str(params["intro_skip"]).strip().lower()
+        if isk not in BRIDGE_VALID_INTRO_SKIP:
+            return False, f"intro_skip 无效，仅支持: {' / '.join(BRIDGE_VALID_INTRO_SKIP)}", cfg
+        cfg["intro_skip"] = isk
+        changed = True
+    if "self_loop" in params and params["self_loop"] is not None:
+        slp = str(params["self_loop"]).strip().lower()
+        if slp not in BRIDGE_VALID_SELF_LOOP:
+            return False, f"self_loop 无效，仅支持: {' / '.join(BRIDGE_VALID_SELF_LOOP)}", cfg
+        cfg["self_loop"] = slp
+        changed = True
+    for bk in ("spotify_bridge", "trim_silence", "loudness_match", "beatmatch", "dj_order"):
         if bk in params and params[bk] is not None:
             try:
                 cfg[bk] = _parse_bridge_bool(params[bk], bk)
@@ -2332,6 +2356,14 @@ class Handler(BaseHTTPRequestHandler):
                     "duration": (st.get("bridge") or {}).get("duration", 5.0),
                     "bridging": bool((st.get("bridge") or {}).get("bridging", False)),
                 },
+                "dj": {
+                    "style": (st.get("bridge") or {}).get("bridge_style", ""),
+                    "active_bpm": (st.get("bridge") or {}).get("active_bpm", 0.0),
+                    "active_key": (st.get("bridge") or {}).get("active_key", ""),
+                    "dj_loop_active": bool((st.get("bridge") or {}).get("dj_loop_active", False)),
+                    "dj_loop_info": (st.get("bridge") or {}).get("dj_loop_info", ""),
+                    "dj_plan": (st.get("bridge") or {}).get("dj_plan"),
+                },
                 "progress": st.get("progress"),
                 "cover": np_cover(src) if src else None,
                 "preset": next((p for p, _, _ in PUBLIC_PRESETS if src and preset_active(p, src)), ""),
@@ -2924,7 +2956,7 @@ class Handler(BaseHTTPRequestHandler):
 
         elif cmd == "bridge":
             if not args:
-                return self._json(400, {"error": "bridge 需要参数 (如 ['dj_eq', '6'] 或 ['spotify', 'on'])"})
+                return self._json(400, {"error": "bridge 需要参数 (如 ['dj', '8'] 或 ['intro_skip', 'auto'])"})
             sub = str(args[0]).strip().lower()
             b_params = {}
             if sub in BRIDGE_VALID_MODES:
@@ -2933,6 +2965,10 @@ class Handler(BaseHTTPRequestHandler):
                     b_params["duration"] = args[1]
             elif sub == "duration" and len(args) > 1:
                 b_params["duration"] = args[1]
+            elif sub in ("intro_skip", "self_loop") and len(args) > 1:
+                b_params[sub] = args[1]
+            elif sub in ("beatmatch", "dj_order") and len(args) > 1:
+                b_params[sub] = args[1]
             elif sub in ("spotify", "spotify_bridge") and len(args) > 1:
                 b_params["spotify_bridge"] = args[1]
             elif sub in ("trim", "trim_silence") and len(args) > 1:
@@ -4437,6 +4473,28 @@ def compute_track_progress(src: dict | None, is_paused: bool, speed: float, now:
             "source_type": "paused",
         }
 
+    # 优先采信新鲜的 radio-bridge DeckSpool 真实逻辑游标 (精准反映跳过无鼓前奏与鼓点自循环)
+    b_state_dj = get_bridge_state()
+    if b_state_dj and b_state_dj.get("active_source_pos_sec") is not None:
+        try:
+            b_ts = float(b_state_dj.get("ts") or 0.0)
+            if (now - b_ts) <= 3.5:
+                sp_pos = base_sec + float(b_state_dj["active_source_pos_sec"]) * eff_speed
+                sp_dur = b_state_dj.get("active_source_dur_sec")
+                eff_dur = float(sp_dur) if (sp_dur and float(sp_dur) > 0) else duration_sec
+                if eff_dur and eff_dur > 0:
+                    sp_pos = min(sp_pos, eff_dur)
+                return {
+                    "pos_sec": round(max(0.0, sp_pos), 1),
+                    "duration_sec": round(eff_dur, 1) if eff_dur else None,
+                    "playing": True,
+                    "buffering": False,
+                    "speed": eff_speed,
+                    "source_type": "dj_spool",
+                }
+        except Exception:
+            pass
+
     # 读取 FFmpeg -stats_period 0.5 -progress 实时输出
     if FFMPEG_PROGRESS_FILE.exists():
         try:
@@ -4529,6 +4587,9 @@ def radio_status():
         for k in (
             "state", "bridging", "active_deck", "standby_deck",
             "active_buf_sec", "standby_buf_sec", "sp_prefill_active",
+            "active_source_pos_sec", "active_source_dur_sec", "active_rem_sec",
+            "rubberband_ok", "active_bpm", "active_key", "standby_bpm", "standby_key",
+            "dj_plan", "dj_loop_active", "dj_loop_info", "dj_last_event",
             "bridge_style", "bridge_progress", "bridges_count", "underruns", "last_bridge",
         ):
             if k in b_rt:

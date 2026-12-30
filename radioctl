@@ -1537,7 +1537,7 @@ print(f"播放倍速已调整为 {sp}x (从 {hms} 无缝续播)")
                 python3 -c '
 import json
 cfg_p, st_p = "/var/lib/radiod/bridge_config.json", "/run/radiod/bridge.state"
-cfg = {"mode": "smart", "duration": 5.0, "spotify_bridge": True, "trim_silence": True, "loudness_match": True}
+cfg = {"mode": "smart", "duration": 5.0, "spotify_bridge": True, "trim_silence": True, "loudness_match": True, "intro_skip": "auto", "self_loop": "auto", "beatmatch": True, "dj_order": False}
 try:
     cfg.update(json.load(open(cfg_p, encoding="utf-8")))
 except Exception:
@@ -1547,7 +1547,12 @@ cd = cfg.get("duration")
 cs = "on" if cfg.get("spotify_bridge") else "off"
 ct = "on" if cfg.get("trim_silence") else "off"
 cl = "on" if cfg.get("loudness_match") else "off"
+ci = cfg.get("intro_skip", "auto")
+csl = cfg.get("self_loop", "auto")
+cbm = "on" if cfg.get("beatmatch", True) else "off"
+cdo = "on" if cfg.get("dj_order", False) else "off"
 print(f"曲目桥接配置: mode={cm} duration={cd}s spotify={cs} trim={ct} loudness={cl}")
+print(f"AI DJ 参数: intro_skip={ci} self_loop={csl} beatmatch={cbm} dj_order={cdo}")
 try:
     st = json.load(open(st_p, encoding="utf-8"))
     ss = st.get("state")
@@ -1557,7 +1562,23 @@ try:
     sb = st.get("standby_buf_sec", 0)
     cnt = st.get("bridges_count", 0)
     ur = st.get("underruns", 0)
-    print(f"实时状态: state={ss} active={ad} (buf={ab:.2f}s) standby={sd} (buf={sb:.2f}s) count={cnt} underruns={ur}")
+    rb_ok = "ok" if st.get("rubberband_ok") else "wsola-fallback"
+    print(f"实时状态: state={ss} active={ad} (buf={ab:.2f}s) standby={sd} (buf={sb:.2f}s) count={cnt} underruns={ur} stretch={rb_ok}")
+    abpm, akey = st.get("active_bpm", 0), st.get("active_key", "")
+    sbpm, skey = st.get("standby_bpm", 0), st.get("standby_key", "")
+    if abpm or sbpm:
+        ak = akey or "?"
+        sk = skey or "?"
+        print(f"调性与节拍: A={abpm:.1f} BPM {ak} | B={sbpm:.1f} BPM {sk}")
+    if st.get("dj_loop_active"):
+        dli = st.get("dj_loop_info") or ""
+        print(f"当前循环: {dli}")
+    dp = st.get("dj_plan")
+    if isinstance(dp, dict):
+        dps = dp.get("style") or ""
+        dpi = dp.get("intro_action") or ""
+        dpr = dp.get("reason_text") or ""
+        print(f"计划过渡: [{dps}/{dpi}] {dpr}")
     lb = st.get("last_bridge")
     if isinstance(lb, dict):
         ls = lb.get("style")
@@ -1566,12 +1587,13 @@ try:
         lg = lb.get("gain")
         lf = lb.get("from_source")
         lt = lb.get("to_source")
-        print(f"最近桥接: [{ls}/{lr}] {ld}s gain={lg} {lf} -> {lt}")
+        rt = lb.get("reason_text", "")
+        print(f"最近桥接: [{ls}/{lr}] {ld}s gain={lg} {lf} -> {lt}" + (f" ({rt})" if rt else ""))
 except Exception:
     print("实时状态: radio-bridge 尚未写入状态 (offline)")
 '
                 ;;
-            smart|crossfade|dj_eq|echo|vinyl|off)
+            dj|smart|crossfade|dj_eq|echo|vinyl|off)
                 if [ $# -ge 3 ]; then
                     send "bridge $sub $3"
                     echo "已发送桥接设置命令: mode=$sub duration=${3}s"
@@ -1580,13 +1602,13 @@ except Exception:
                     echo "已发送桥接设置命令: mode=$sub"
                 fi
                 ;;
-            duration|spotify|spotify_bridge|trim|trim_silence|loudness|loudness_match)
+            duration|intro_skip|self_loop|beatmatch|dj_order|spotify|spotify_bridge|trim|trim_silence|loudness|loudness_match)
                 [ $# -ge 3 ] || { echo "用法: radioctl bridge $sub <值>" >&2; exit 2; }
                 send "bridge $sub $3"
                 echo "已发送桥接设置命令: $sub $3"
                 ;;
             *)
-                echo "用法: radioctl bridge [status | <smart|crossfade|dj_eq|echo|vinyl|off> [秒数] | duration <秒数> | spotify <on|off> | trim <on|off> | loudness <on|off>]" >&2
+                echo "用法: radioctl bridge [status | <dj|smart|crossfade|dj_eq|echo|vinyl|off> [秒数] | duration <秒数> | intro_skip <auto|always|off> | self_loop <auto|runway|off> | beatmatch <on|off> | dj_order <on|off> | spotify <on|off> | trim <on|off> | loudness <on|off>]" >&2
                 exit 2
                 ;;
         esac
