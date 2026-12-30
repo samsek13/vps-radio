@@ -1298,6 +1298,7 @@ class BridgeEngine:
         self._an_is_full: bool = False
         self.planned_transition: dict[str, Any] | None = None
         self.planned_pair: tuple[int, int] = (0, 0)
+        self.planned_full_flags: tuple[bool, bool] = (False, False)
         self.auto_promoted_deck: str = ""
         self.auto_promoted_gen: int = 0
         self.consec_beatmatched: int = 0
@@ -1631,7 +1632,13 @@ class BridgeEngine:
             da = self.decks[self.active_name]
             db = self.decks[self.standby_name]
             pair = (da.gen, db.gen)
-            if da.profile and db.profile and (self.planned_pair != pair or self.planned_transition is None):
+            full_flags = (bool(da.analyzed_full), bool(db.analyzed_full))
+            need_plan = (
+                self.planned_pair != pair
+                or self.planned_transition is None
+                or (self.state == "playing" and full_flags != self.planned_full_flags)
+            )
+            if da.profile and db.profile and need_plan:
                 try:
                     plan = _dj_mod.plan_transition(
                         da.profile, db.profile,
@@ -1644,8 +1651,22 @@ class BridgeEngine:
                         ov = int(plan.get("overlap_samples") or 0)
                         if not plan.get("use_outro_loop_a") and plan["out_cue_sample"] + ov > tot_a:
                             plan["out_cue_sample"] = max(0, tot_a - ov)
+                    # 晚到保护: 规划完成时切点已被播过 -> 前推到下一个小节首拍 / 立即干净过渡 (绝不继续放无鼓尾奏)
+                    if da.using_spool():
+                        cur_a = int(da.spool.read_cursor)
+                        if cur_a > int(plan.get("out_cue_sample") or 0) + BLOCK_SAMPLES * 2:
+                            drum_exit_a = int(round(float(da.profile.get("drum_exit_sec") or da.spool.duration_sec()) * SAMPLE_RATE))
+                            new_cue = cur_a
+                            if cur_a < drum_exit_a - SAMPLE_RATE * 4:
+                                for b in (da.profile.get("bars") or []):
+                                    bs = int(round(float(b.get("s", 0.0)) * SAMPLE_RATE))
+                                    if cur_a + BLOCK_SAMPLES <= bs < drum_exit_a:
+                                        new_cue = bs
+                                        break
+                            plan["out_cue_sample"] = new_cue
                     self.planned_transition = plan
                     self.planned_pair = pair
+                    self.planned_full_flags = full_flags
                     self.dj_last_event = str(plan.get("reason_text") or plan.get("style") or "")
                     log(f"DJ 规划 [{self.active_name.upper()}->{self.standby_name.upper()}]: {self.dj_last_event}")
                 except Exception as e:
@@ -2460,7 +2481,7 @@ class BridgeEngine:
         # 样本级相位零误差补偿: 消除 read_cursor 超过 out_cue 的 0..1023 样本偏移
         delta_a = max(0, da.spool.read_cursor - out_cue)
         plan_eff = dict(plan)
-        if plan_eff.get("style") == "dj_beatmatch" and delta_a > 0:
+        if plan_eff.get("style") == "dj_beatmatch" and 0 < delta_a <= BLOCK_SAMPLES * 2:
             ratio_s = max(0.88, min(1.12, float(plan_eff.get("stretch_ratio_b_start") or 1.0)))
             plan_eff["in_cue_sample"] = in_cue + int(round(delta_a / ratio_s))
 
@@ -2774,6 +2795,8 @@ class BridgeEngine:
         dj_loop_info = ""
 
         active_eof = False
+        active_mix_out_sec = None
+        active_to_mix_out_sec = None
         if self.active_name == "spotify":
             active_buf = round(len(self.sp_lookahead) * BLOCK_SEC, 3)
             if self.sp_wash_loop_blocks and self.state == "wash_wait":
@@ -2800,6 +2823,11 @@ class BridgeEngine:
             if act.profile:
                 active_bpm = float(act.profile.get("bpm") or 0.0)
                 active_key = str(act.profile.get("camelot") or "")
+                if act.using_spool() and act.analyzed_full and act.profile.get("rhythmic") and act.profile.get("mix_out_sec"):
+                    mo_s = float(act.profile["mix_out_sec"])
+                    if mo_s > 4.0:
+                        active_mix_out_sec = round(mo_s, 2)
+                        active_to_mix_out_sec = round(max(0.0, mo_s - act.spool.pos_sec()), 2)
             if act.loop_state is not None:
                 dj_loop_active = True
                 ls = act.loop_state
@@ -2855,6 +2883,8 @@ class BridgeEngine:
             "active_source_dur_sec": active_dur,
             "active_rem_sec": active_rem,
             "active_eof": active_eof,
+            "active_mix_out_sec": active_mix_out_sec,
+            "active_to_mix_out_sec": active_to_mix_out_sec,
             "active_eof_drained": active_eof_drained,
             "auto_promoted_deck": self.auto_promoted_deck,
             "auto_promoted_gen": self.auto_promoted_gen,

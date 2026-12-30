@@ -1029,23 +1029,28 @@ maybe_precue_next() {
     fi
     [ "$SRC_NAME" != "none" ] && [ "$SRC_NAME" != "spotify" ] || return 0
     [ -z "${NEXT_PID:-}" ] && [ "${NEXT_READY:-0}" = 0 ] || return 0
-    [ "${PRECUE_TRIED:-0}" -lt 3 ] || return 0
+    [ "${PRECUE_TRIED:-0}" -lt 6 ] || return 0
 
-    local dur_sec cur_pos rem_sec sp win_sec spool_rem=""
+    local dur_sec cur_pos rem_sec sp win_sec spool_rem="" spool_pair="" mix_rem="" trig_rem
     get_bridge_settings
     if [ "$BRIDGE_MODE" = "dj" ] && [ -s "$BRIDGE_STATE" ]; then
-        spool_rem="$(python3 -c '
+        spool_pair="$(python3 -c '
 import json, sys, time
 p, ag = sys.argv[1], int(sys.argv[2] or 0)
 try:
     st = json.load(open(p, encoding="utf-8"))
     if (time.time() - float(st.get("ts") or 0)) <= 3.5 and int(st.get("active_gen") or 0) == ag:
         r = st.get("active_rem_sec")
+        m = st.get("active_to_mix_out_sec")
         if r is not None:
-            print(f"{float(r):.1f}")
+            print(f"{float(r):.1f}|" + (f"{float(m):.1f}" if m is not None else ""))
 except Exception:
     pass
 ' "$BRIDGE_STATE" "$ACTIVE_GEN" 2>/dev/null || echo "")"
+        if [ -n "$spool_pair" ]; then
+            spool_rem="${spool_pair%%|*}"
+            mix_rem="${spool_pair#*|}"
+        fi
     fi
 
     if [ -n "$spool_rem" ]; then
@@ -1064,7 +1069,12 @@ except Exception:
     else
         win_sec="$(awk -v b="$BRIDGE_DUR" 'BEGIN { printf "%.1f", b + 9.5 }' 2>/dev/null || echo "14.5")"
     fi
-    awk -v r="$rem_sec" -v w="$win_sec" 'BEGIN { exit !(r <= w && r >= 1.5) }' 2>/dev/null || return 0
+    # DJ 模式: 距推荐混出点 (mix_out) 与距曲末取较小者触发，确保带长无鼓尾奏的曲目提前切出
+    trig_rem="$rem_sec"
+    if [ -n "$mix_rem" ]; then
+        trig_rem="$(awk -v r="$rem_sec" -v m="$mix_rem" 'BEGIN { printf "%.1f", (m < r ? m : r) }' 2>/dev/null || echo "$rem_sec")"
+    fi
+    awk -v r="$rem_sec" -v t="$trig_rem" -v w="$win_sec" 'BEGIN { exit !(t <= w && r >= 1.5) }' 2>/dev/null || return 0
 
     maybe_reorder_next_dj || true
     compute_next_candidate || return 0
@@ -1081,7 +1091,7 @@ except Exception:
         NEXT_ENTRY="$CAND_ENTRY"
         NEXT_READY=1
         NEXT_EOF=0
-        log "预载下一曲 -> Deck ${standby_dk^^} ($SRC_NAME #$((CAND_IDX + 1)): $cand_lbl, rem=${rem_sec}s, mode=${BRIDGE_MODE})"
+        log "预载下一曲 -> Deck ${standby_dk^^} ($SRC_NAME #$((CAND_IDX + 1)): $cand_lbl, rem=${rem_sec}s$([ -n "$mix_rem" ] && echo ", to_mix_out=${mix_rem}s"), mode=${BRIDGE_MODE})"
     fi
 }
 

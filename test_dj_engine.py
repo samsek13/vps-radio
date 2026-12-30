@@ -355,10 +355,86 @@ class TestRadioDJMIR(unittest.TestCase):
             cache = dj.DJCache(Path(td) / "dj.sqlite")
             cache.put("old:1", {"version": 1, "bpm": 123.05, "camelot": "7A", "rhythmic": True})
             self.assertIsNone(cache.get("old:1"))
+            cache.put("old:2", {"version": 2, "bpm": 166.67, "camelot": "4A", "rhythmic": True})
+            self.assertIsNone(cache.get("old:2"))
+            self.assertEqual(dj.PROFILE_VERSION, 3)
             cache.put("new:2", {"version": dj.PROFILE_VERSION, "bpm": 124.73, "camelot": "8A", "rhythmic": True})
             hit = cache.get("new:2")
             self.assertIsNotNone(hit)
             self.assertEqual(hit["bpm"], 124.73)
+
+    def test_beatless_outro_skipped_in_echo_fallback(self):
+        # 复现线上 Jukebox: A 有 30s 无鼓尾奏, B 跨速 -> Echo 切点必须落在鼓点退出前，绝不放完尾奏
+        sr = SR
+        bars = [{"s": 4.0 * i * 0.484, "e": 4.0 * (i + 1) * 0.484, "v": 0.1, "db": -12.0 if i < 15 else -50.0} for i in range(30)]
+        pa = {
+            "source": "netease", "duration_sec": 60.0, "sample_rate": sr, "total_samples": 60 * sr,
+            "is_podcast": False, "rhythmic": True, "bpm": 123.0, "camelot": "6A",
+            "intro_type": "drum_intro", "outro_type": "beatless_outro",
+            "first_audio_sec": 0.0, "first_kick_sec": 0.0, "first_kick_sample": 0,
+            "drum_exit_sec": 30.0, "mix_out_sec": 22.0, "mix_out_sample": 22 * sr,
+            "outro_loop": None, "bars": bars,
+        }
+        pb = dict(
+            pa, bpm=160.0, camelot="8B", intro_type="beatless_ambient",
+            first_audio_sec=0.0, first_kick_sec=20.0, first_kick_sample=20 * sr, outro_type="drum_outro",
+        )
+        plan = dj.plan_transition(pa, pb, {"mode": "dj", "duration": 8.0, "intro_skip": "auto", "beatmatch": True})
+        self.assertEqual(plan["style"], "echo")
+        self.assertLessEqual(plan["out_cue_sample"] / sr, 29.0, plan)
+        self.assertGreaterEqual(plan["out_cue_sample"] / sr, 20.0, plan)
+        self.assertIn("无鼓尾奏", plan["reason_text"])
+        # B 自带 20s 无鼓前奏 + 跨速: 保留前奏走 Echo (设计内行为), 但 A 的尾奏已被跳过
+        self.assertEqual(plan["intro_action"], "keep_intro")
+
+        # A 尾部有静音: 即使是 drum_outro 也不在静音里做 Echo; B 带鼓开场直接落在首个鼓点
+        pa2 = dict(pa, outro_type="drum_outro", drum_exit_sec=54.0, mix_out_sec=46.0, mix_out_sample=46 * sr)
+        pb2 = dict(pb, intro_type="drum_intro", first_audio_sec=0.0, first_kick_sec=0.3, first_kick_sample=int(0.3 * sr))
+        plan2 = dj.plan_transition(pa2, pb2, {"mode": "dj", "duration": 8.0, "beatmatch": True})
+        self.assertEqual(plan2["style"], "echo")
+        self.assertLessEqual(plan2["out_cue_sample"] / sr, 54.0)
+        self.assertEqual(plan2["in_cue_sample"], int(0.3 * sr))
+
+    def _make_pattern_track(self, bpm: float, dur_sec: float, kick_steps, snare_steps, hat_every: int = 2) -> np.ndarray:
+        rng = np.random.default_rng(7)
+        n = int(dur_sec * SR)
+        sig = np.zeros((n, 2), dtype=np.float32)
+        step_sec = 60.0 / bpm / 4.0
+        kick_w = _synth_kick(int(0.20 * SR))
+        snare_w = _synth_snare(int(0.15 * SR), rng)
+        hat_w = _synth_hat(int(0.05 * SR), rng)
+        n_steps = int(dur_sec / step_sec)
+        for si in range(n_steps):
+            pos = int(round(si * step_sec * SR))
+            s16 = si % 16
+            if s16 in kick_steps:
+                kl = min(len(kick_w), n - pos)
+                if kl > 0:
+                    sig[pos:pos + kl] += kick_w[:kl, None]
+            if s16 in snare_steps:
+                sl = min(len(snare_w), n - pos)
+                if sl > 0:
+                    sig[pos:pos + sl] += snare_w[:sl, None]
+            if hat_every > 0 and si % hat_every == 0:
+                hl = min(len(hat_w), n - pos)
+                if hl > 0:
+                    sig[pos:pos + hl] += hat_w[:hl, None]
+        return np.clip(sig, -0.95, 0.95)
+
+    def test_broken_beat_332_125bpm_and_real_170bpm_dnb(self):
+        # 3-3-2 破碎节拍 125 BPM 不得被误判成 166.67 / 83.33
+        pcm_bb = self._make_pattern_track(125.0, 40.0, kick_steps={0, 3, 6, 10, 12}, snare_steps={4, 12}, hat_every=2)
+        prof_bb = dj.analyze_pcm_array(pcm_bb, SR, track_key="test:bb125")
+        self.assertTrue(prof_bb["rhythmic"])
+        self.assertAlmostEqual(prof_bb["bpm"], 125.0, delta=0.8, msg=f"broken-beat misdetected as {prof_bb['bpm']}")
+        # 真实 170 BPM DnB: 4/3 防护不得把它误纠正到 127.5 (或 ~125); 仅允许真速度及其谐波 (170 / 113.33 / 85)
+        pcm_dnb = self._make_pattern_track(170.0, 40.0, kick_steps={0, 10}, snare_steps={4, 12}, hat_every=2)
+        prof_dnb = dj.analyze_pcm_array(pcm_dnb, SR, track_key="test:dnb170")
+        self.assertTrue(prof_dnb["rhythmic"])
+        self.assertTrue(
+            any(abs(prof_dnb["bpm"] - c) <= 1.2 for c in (170.0, 113.33, 85.0)),
+            f"DnB misdetected as {prof_dnb['bpm']}",
+        )
 
 
 class TestBridgeDJComponents(unittest.TestCase):
@@ -507,6 +583,88 @@ class TestBridgeDJComponents(unittest.TestCase):
                 eng.render_block()
             self.assertEqual(eng.bridges_count, 1)
             self.assertEqual(eng.last_bridge["intro_action"], "skip_to_drum")
+            da.reset()
+            db.reset()
+
+    def test_replan_on_full_analysis_mix_out_state_and_late_cue_guard(self):
+        def fill(deck, name, gen, sec, td):
+            deck.gen = gen
+            deck.spool = rb.DeckSpool(name, gen, max_bytes=20 * 1024 * 1024, spool_dir=td)
+            deck.spool.open_file()
+            t = np.arange(sec * SR, dtype=np.float64) / SR
+            w = (0.2 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32)
+            st = np.column_stack((w, w))
+            for i in range(0, len(st) - rb.BLOCK_SAMPLES, rb.BLOCK_SAMPLES):
+                deck.spool.append_block(st[i:i + rb.BLOCK_SAMPLES])
+            deck.eof = True
+            deck.analysis_attempts = 2
+
+        pa = {
+            "source": "netease", "duration_sec": 30.0, "sample_rate": SR, "total_samples": 30 * SR,
+            "is_podcast": False, "rhythmic": True, "bpm": 124.0, "camelot": "8A", "lufs": -14.0,
+            "intro_type": "drum_intro", "outro_type": "drum_outro",
+            "first_audio_sec": 0.0, "first_kick_sec": 0.0, "first_kick_sample": 0,
+            "drum_exit_sec": 29.0, "mix_out_sec": 10.0, "mix_out_sample": 10 * SR,
+            "outro_loop": None,
+            "bars": [{"s": 18.0, "e": 22.0, "v": 0.1, "db": -12.0}, {"s": 22.0, "e": 26.0, "v": 0.1, "db": -12.0}, {"s": 26.0, "e": 30.0, "v": 0.1, "db": -12.0}],
+        }
+        pb = dict(pa, bpm=125.0, camelot="9A", mix_out_sec=20.0, mix_out_sample=20 * SR)
+        with tempfile.TemporaryDirectory(prefix="dj_replan_") as td:
+            eng = rb.BridgeEngine({"mode": "dj", "duration": 6.0, "beatmatch": True, "loudness_match": False})
+            da, db = eng.decks["a"], eng.decks["b"]
+            fill(da, "a", 31, 30, td)
+            fill(db, "b", 32, 30, td)
+            da.meta = {"source": "netease", "ctx": "playlist", "track": "31 A"}
+            db.meta = {"source": "netease", "ctx": "playlist", "track": "32 B"}
+            da.profile = dict(pa)
+            db.profile = dict(pb)
+            da.analyzed_full = False
+            db.analyzed_full = True
+            eng.active_name, eng.standby_name, eng.state = "a", "b", "playing"
+
+            # mix_out 遥测: 未全曲分析时不暴露
+            self.assertIsNone(eng.get_state_dict()["active_to_mix_out_sec"])
+
+            # 首次规划 + 全曲分析升级后重规划
+            eng._tick_dj_analysis()
+            self.assertEqual(eng.planned_pair, (31, 32))
+            self.assertEqual(eng.planned_full_flags, (False, True))
+            self.assertEqual(eng.planned_transition["out_cue_sample"], 10 * SR)
+            eng.planned_transition = {"style": "stale", "out_cue_sample": 10 * SR}
+            eng._tick_dj_analysis()
+            self.assertEqual(eng.planned_transition["style"], "stale")  # 无状态变化不重规划
+            da.analyzed_full = True
+            eng._tick_dj_analysis()
+            self.assertEqual(eng.planned_full_flags, (True, True))
+            self.assertEqual(eng.planned_transition["style"], "dj_beatmatch")
+
+            st0 = eng.get_state_dict()
+            self.assertAlmostEqual(st0["active_mix_out_sec"], 10.0, delta=0.01)
+            self.assertAlmostEqual(st0["active_to_mix_out_sec"], 10.0, delta=0.05)
+
+            # 晚到保护 1: 游标已过 out_cue (20s) 但仍在鼓点段 -> 前推到下一小节首拍 (22s)
+            da.spool.seek_sample(20 * SR)
+            eng.planned_pair = (0, 0)
+            eng._tick_dj_analysis()
+            self.assertEqual(eng.planned_transition["out_cue_sample"], 22 * SR)
+            # 晚到保护 2: 游标已进入鼓点退出区 (27s >= 29s-4s=25s) -> 立即干净过渡
+            da.spool.seek_sample(27 * SR)
+            eng.planned_pair = (0, 0)
+            eng._tick_dj_analysis()
+            self.assertEqual(eng.planned_transition["out_cue_sample"], da.spool.read_cursor)
+
+            # delta_a 补偿仅限亚块级: 游标晚于 out_cue 5s 时绝不把 B 入点平移 5s
+            eng.planned_transition = {
+                "style": "dj_beatmatch", "intro_action": "normal",
+                "out_cue_sample": 22 * SR, "in_cue_sample": 3 * SR,
+                "overlap_samples": int(2.0 * SR), "overlap_beats": 4,
+                "stretch_ratio_b_start": 1.0, "bass_swap_pos": 0.5,
+                "vocal_duck_a": False, "vocal_duck_b": False,
+                "bpm_a": 124.0, "bpm_b": 124.0, "reason_text": "late delta guard",
+            }
+            eng.planned_pair = (31, 32)
+            self.assertTrue(eng._maybe_trigger_auto_promote())
+            self.assertEqual(eng.bridge_plan["in_cue_sample"], 3 * SR)
             da.reset()
             db.reset()
 

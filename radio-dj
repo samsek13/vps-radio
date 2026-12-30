@@ -40,7 +40,7 @@ FREQ_BINS = np.fft.rfftfreq(N_FFT, d=1.0 / SR_AN).astype(np.float32)
 
 MIN_BPM = 65.0
 MAX_BPM = 175.0
-PROFILE_VERSION = 2
+PROFILE_VERSION = 3
 MAX_CACHE_ROWS = 5000
 DEFAULT_DB_PATH = os.environ.get("DJ_CACHE_DB", "/var/lib/radiod/dj_cache.sqlite")
 
@@ -435,8 +435,16 @@ def _compute_onset_autocorr_bpm(onset: np.ndarray, fps: float = FPS) -> tuple[fl
             e1 = _phase_aligned_onset_mean(onset_pos, best_lag)
             e15 = _phase_aligned_onset_mean(onset_pos, lag_15)
             in_dance_band = 105.0 <= bpm_cand * 1.5 <= 145.0
-            if in_dance_band and c15 >= 0.55 * c1_raw and e15 >= 0.85 * e1:
-                best_lag = _refine_lag_parabolic(ac, lag_15, radius=2)
+            # 3-3-2 破碎节拍 (Broken-beat/Afro House): 2/3 次谐波脉冲强，但 4 拍小节闭合只出现在真 BPM
+            c4_cur = _interp_ac(ac, best_lag * 4.0) if best_lag * 4.0 + 4 < len(ac) else 0.0
+            c4_15 = _interp_ac(ac, lag_15 * 4.0) if lag_15 * 4.0 + 4 < len(ac) else 0.0
+            straight_ok = c15 >= 0.55 * c1_raw and e15 >= 0.85 * e1
+            bar_ok = c4_15 >= max(0.42, max(0.0, c4_cur) * 1.8) and e15 >= 0.78 * e1
+            if in_dance_band and (straight_ok or bar_ok):
+                if bar_ok and not straight_ok and lag_15 * 4.0 + 4 < len(ac):
+                    best_lag = _refine_lag_parabolic(ac, lag_15 * 4.0, radius=4) / 4.0
+                else:
+                    best_lag = _refine_lag_parabolic(ac, lag_15, radius=2)
                 bpm_cand = 60.0 * fps / max(best_lag, 1.0)
     if bpm_cand < 90.0 and bpm_cand * 2.0 <= 155.0:
         lag_20 = best_lag / 2.0
@@ -447,14 +455,27 @@ def _compute_onset_autocorr_bpm(onset: np.ndarray, fps: float = FPS) -> tuple[fl
             if c20 >= 0.65 * c1_raw and e20 >= 0.90 * e1:
                 best_lag = _refine_lag_parabolic(ac, lag_20, radius=2)
                 bpm_cand = 60.0 * fps / max(best_lag, 1.0)
+    # 4/3 超次谐波纠偏: 3-3-2 切分 (如 125 BPM) 被误判为 166.67 BPM
+    if 142.0 <= bpm_cand <= 198.0 and 105.0 <= bpm_cand * 0.75 <= 145.0:
+        lag_075 = best_lag * 4.0 / 3.0
+        if lag_075 <= lag_max and lag_075 * 4.0 + 4 < len(ac):
+            c4_cur2 = _interp_ac(ac, best_lag * 4.0) if best_lag * 4.0 + 4 < len(ac) else 0.0
+            c4_075 = _interp_ac(ac, lag_075 * 4.0)
+            e_cur = _phase_aligned_onset_mean(onset_pos, best_lag)
+            e_075 = _phase_aligned_onset_mean(onset_pos, lag_075)
+            if c4_075 >= max(0.42, max(0.0, c4_cur2) * 1.65) and e_075 >= 0.92 * e_cur:
+                best_lag = _refine_lag_parabolic(ac, lag_075 * 4.0, radius=4) / 4.0
+                bpm_cand = 60.0 * fps / max(best_lag, 1.0)
 
     # 多倍周期 (m = 1, 2, 4, 8) 抛物线插值精修初始分数 lag
     est_lags = [(best_lag, 1.0)]
-    for mult, w in ((2, 1.6), (4, 2.2), (8, 2.8)):
+    c4_ref = _interp_ac(ac, best_lag * 4.0) if best_lag * 4.0 + 4 < len(ac) else 0.0
+    c_ref = max(0.15, _interp_ac(ac, best_lag), c4_ref * 0.40)
+    for mult, w in ((2, 1.5), (4, 2.6), (8, 3.2)):
         ml = best_lag * mult
         if ml + 3 < len(ac):
             rm = _refine_lag_parabolic(ac, ml, radius=max(2, mult))
-            if abs(rm - ml) <= 0.12 * ml and _interp_ac(ac, rm) > 0.15 * c1_raw:
+            if abs(rm - ml) <= 0.12 * ml and _interp_ac(ac, rm) > 0.15 * c_ref:
                 est_lags.append((rm / float(mult), w))
     w_sum = sum(w for _, w in est_lags)
     best_lag = sum(l * w for l, w in est_lags) / max(w_sum, 1e-6)
@@ -462,7 +483,11 @@ def _compute_onset_autocorr_bpm(onset: np.ndarray, fps: float = FPS) -> tuple[fl
     bpm = 60.0 * fps / max(best_lag, 1.0)
     c1 = _interp_ac(ac, best_lag)
     c2 = _interp_ac(ac, best_lag * 2.0) if best_lag * 2.0 < len(ac) else c1 * 0.5
-    pulse_clarity = max(0.0, min(1.0, 0.65 * max(0.0, c1) + 0.35 * max(0.0, c2)))
+    c4 = _interp_ac(ac, best_lag * 4.0) if best_lag * 4.0 + 4 < len(ac) else c2 * 0.5
+    pulse_clarity = max(
+        0.0,
+        min(1.0, max(0.65 * max(0.0, c1) + 0.35 * max(0.0, c2), 0.35 * max(0.0, c1) + 0.65 * max(0.0, c4))),
+    )
     med_ac = float(np.median(raw_corr))
     snr = max(0.0, c1 - med_ac)
     beat_conf = max(0.0, min(1.0, pulse_clarity * 0.72 + min(1.0, snr / 0.35) * 0.28))
@@ -517,7 +542,8 @@ def _refine_beats_and_bpm(beat_frames: list[int], onset: np.ndarray, fps: float,
                 med_period = slope_fit
 
     refined_bpm = 60.0 * fps / med_period
-    if MIN_BPM <= refined_bpm <= MAX_BPM:
+    # 仅做分数精修，绝不允许跨谐波/倍频跳变 (限制在 ±8% 内)
+    if MIN_BPM <= refined_bpm <= MAX_BPM and 0.92 * fallback_bpm <= refined_bpm <= 1.08 * fallback_bpm:
         return sub_beats, round(float(refined_bpm), 2)
     return sub_beats, fallback_bpm
 
@@ -1567,6 +1593,15 @@ def plan_transition(
         tot_a = int(pa.get("total_samples") or round(dur_a * sr))
         ov = min(int(round(min(target_dur, 4.0 if style == "echo" else target_dur) * sr)), max(sr, tot_a // 3 if tot_a > 0 else int(target_dur * sr)))
         out_cue = max(0, tot_a - ov) if tot_a > 0 else 0
+        # 尾部死寂 (逐小节能量 < -38 dB) 不参与过渡: 切点前移到静音起点之前，绝不在静音里淡化
+        sil_start: float | None = None
+        for _b in reversed(pa.get("bars") or []):
+            if float(_b.get("db", 0.0)) < -38.0:
+                sil_start = float(_b.get("s", 0.0))
+            else:
+                break
+        if sil_start is not None and sil_start > 8.0 and tot_a > 0:
+            out_cue = min(out_cue, max(0, int(round(sil_start * sr)) - ov))
         return {
             "style": style,
             "intro_action": "normal",
@@ -1606,9 +1641,49 @@ def plan_transition(
     rhy_b = bool(pb.get("rhythmic"))
     bpm_a = float(pa.get("bpm") or 0.0)
     bpm_b = float(pb.get("bpm") or 0.0)
+
+    def _choose_echo_out_cue(echo_ov_samples: int) -> tuple[int, float]:
+        """Echo 类过渡的 A 切出点: 长无鼓尾奏/尾部静音时回退到鼓点退出点附近(小节首拍), 绝不放完无鼓尾奏。
+        返回 (out_cue_sample, 被跳过的无鼓尾奏秒数)。
+        """
+        tot = int(pa.get("total_samples") or 0)
+        dur = float(pa.get("duration_sec") or (tot / float(sr) if sr else 0.0))
+        fallback = max(0, tot - echo_ov_samples) if tot > 0 else 0
+        if not pa.get("rhythmic") or tot <= 0:
+            return fallback, 0.0
+        ov_s = echo_ov_samples / float(sr)
+        exit_sec = float(pa.get("drum_exit_sec") or dur)
+        exit_smp = min(tot, max(0, int(round(exit_sec * sr))))
+        fk_sec = float(pa.get("first_kick_sec") or 0.0)
+        tail_gap = max(0.0, dur - exit_sec)
+        outro = str(pa.get("outro_type") or "")
+        if exit_smp > int(round((fk_sec + 10.0) * sr)):
+            if outro == "beatless_outro" or tail_gap >= 4.5:
+                want_sec = max(fk_sec + 8.0, exit_sec - ov_s)
+                mix_out_s = float(pa.get("mix_out_sec") or 0.0)
+                lo = max(fk_sec + 4.0, mix_out_s - 4.0)
+                hi = exit_sec - 0.5 * ov_s
+                cue_sec = want_sec
+                cands = [float(b.get("s", 0.0)) for b in (pa.get("bars") or []) if lo <= float(b.get("s", 0.0)) <= hi]
+                if cands:
+                    cue_sec = min(cands, key=lambda s: abs(s - want_sec))
+                elif mix_out_s > fk_sec + 4.0:
+                    cue_sec = min(want_sec, mix_out_s)
+                cue = min(fallback, max(0, int(round(cue_sec * sr))))
+                return cue, tail_gap
+            if exit_smp < tot - sr:
+                return min(fallback, max(0, exit_smp - echo_ov_samples)), 0.0
+        return fallback, 0.0
+
+    def _outro_tag(gap_sec: float) -> str:
+        return f" · 跳过 {gap_sec:.0f}s 无鼓尾奏" if gap_sec >= 6.0 else ""
+
     if not rhy_a or not rhy_b or bpm_a < 30.0 or bpm_b < 30.0:
         if rhy_a and not rhy_b:
             p = _base_plan("echo", f"B 非强节奏曲，A 走 {bpm_a:.0f} BPM 同步 Echo Out")
+            cue_e, gap_e = _choose_echo_out_cue(int(p["overlap_samples"]))
+            p["out_cue_sample"] = cue_e
+            p["reason_text"] += _outro_tag(gap_e)
             return p
         return _base_plan("crossfade", "非节拍或置信度不足，安全等功率淡化")
 
@@ -1673,7 +1748,9 @@ def plan_transition(
             p["intro_action"] = "keep_intro"
             p["overlap_samples"] = echo_ov
             p["overlap_beats"] = echo_beats
-            p["out_cue_sample"] = max(0, tot_a - echo_ov) if tot_a > 0 else 0
+            cue_1a, gap_1a = _choose_echo_out_cue(echo_ov)
+            p["out_cue_sample"] = cue_1a
+            p["reason_text"] += _outro_tag(gap_1a)
             p["in_cue_sample"] = int(round(fa_b_sec * sr))
             return p
 
@@ -1772,6 +1849,9 @@ def plan_transition(
         # intro_skip == off 且不适合叠轨 -> BPM 同步回声进前奏
         p = _base_plan("echo", f"保留无鼓前奏，A 走 {bpm_a:.0f} BPM 同步 Echo")
         p["intro_action"] = "keep_intro"
+        cue_1d, gap_1d = _choose_echo_out_cue(int(p["overlap_samples"]))
+        p["out_cue_sample"] = cue_1d
+        p["reason_text"] += _outro_tag(gap_1d)
         p["in_cue_sample"] = int(round(fa_b_sec * sr))
         return p
 
@@ -1833,7 +1913,17 @@ def plan_transition(
     p = _base_plan("echo", f"BPM 差 {bpm_diff * 100:.1f}% 过大 ({bpm_a:.0f}→{bpm_b:.0f})，走同步 Echo 切入")
     p["overlap_samples"] = echo_ov
     p["overlap_beats"] = echo_beats
-    p["out_cue_sample"] = max(0, tot_a - echo_ov) if tot_a > 0 else 0
+    cue_2, gap_2 = _choose_echo_out_cue(echo_ov)
+    p["out_cue_sample"] = cue_2
+    p["reason_text"] += _outro_tag(gap_2)
+    # B 无鼓长前奏 / 带鼓开场: Echo 切入时直接落在 B 第一下鼓点 (不放无鼓前奏)
+    if intro_skip_mode != "off":
+        fk_b_sample = int(pb.get("first_kick_sample") or round(fk_b_sec * sr))
+        if b_is_beatless_intro and (intro_skip_mode == "always" or intro_b == "beatless_ambient" or beatless_dur_b > 14.0):
+            p["in_cue_sample"] = fk_b_sample
+            p["intro_action"] = "skip_to_drum"
+        elif intro_b == "drum_intro":
+            p["in_cue_sample"] = int(pb.get("first_kick_sample") or round(fa_b_sec * sr))
     return p
 
 
