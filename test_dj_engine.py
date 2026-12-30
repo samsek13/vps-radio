@@ -258,10 +258,10 @@ class TestRadioDJMIR(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="dj_cache_test_") as td:
             db = Path(td) / "dj.sqlite"
             cache = dj.DJCache(db)
-            cache.put("a:1", {"bpm": 124.0, "camelot": "8A", "energy_db": -10.0, "rhythmic": True})
-            cache.put("b:far", {"bpm": 90.0, "camelot": "2B", "energy_db": -18.0, "rhythmic": True})
-            cache.put("b:best", {"bpm": 125.0, "camelot": "9A", "energy_db": -10.5, "rhythmic": True})
-            cache.put("b:half", {"bpm": 63.5, "camelot": "10A", "energy_db": -11.0, "rhythmic": True})
+            cache.put("a:1", {"version": dj.PROFILE_VERSION, "bpm": 124.0, "camelot": "8A", "energy_db": -10.0, "rhythmic": True})
+            cache.put("b:far", {"version": dj.PROFILE_VERSION, "bpm": 90.0, "camelot": "2B", "energy_db": -18.0, "rhythmic": True})
+            cache.put("b:best", {"version": dj.PROFILE_VERSION, "bpm": 125.0, "camelot": "9A", "energy_db": -10.5, "rhythmic": True})
+            cache.put("b:half", {"version": dj.PROFILE_VERSION, "bpm": 63.5, "camelot": "10A", "energy_db": -11.0, "rhythmic": True})
             self.assertEqual(cache.stats()["total"], 4)
 
             pick = cache.pick_next("a:1", ["b:far", "b:best", "b:half"])
@@ -271,6 +271,94 @@ class TestRadioDJMIR(unittest.TestCase):
             # 只含半速曲仍可倍频匹配
             pick2 = cache.pick_next("a:1", ["b:far", "b:half"])
             self.assertEqual(pick2["index"], 1)
+
+    def test_fractional_bpm_accuracy_no_123_quantization(self):
+        # 根治旧版整数帧中位数把 120.2~126 BPM 全量化成 123.05 BPM 的问题
+        for true_bpm in (121.3, 124.7, 126.4):
+            pcm = make_house_track_pcm(bpm=true_bpm, intro_beatless_sec=0.0, drum_bars=12, vocal_bars=4, break_bars=8, outro_bars=4)
+            prof = dj.analyze_pcm_array(pcm, SR, track_key=f"test:bpm_{true_bpm}", source="netease")
+            self.assertTrue(prof["rhythmic"])
+            self.assertAlmostEqual(prof["bpm"], true_bpm, delta=0.25, msg=f"expected {true_bpm}, got {prof['bpm']}")
+
+    def test_two_thirds_subharmonic_correction(self):
+        # 构造 121 BPM 带强反拍与 3 拍切分律动，验证不被误判成 ~80.7 BPM
+        true_bpm = 121.0
+        beat_sec = 60.0 / true_bpm
+        dur_sec = 32.0
+        n = int(dur_sec * SR)
+        sig = np.zeros((n, 2), dtype=np.float32)
+        kick_w = _synth_kick(int(0.22 * SR))
+        rng = np.random.default_rng(99)
+        hat_w = _synth_hat(int(0.06 * SR), rng)
+        n_beats = int(dur_sec / beat_sec)
+        for bi in range(n_beats):
+            pos = int(round(bi * beat_sec * SR))
+            kl = min(len(kick_w), n - pos)
+            if kl > 0:
+                # 强调 3 拍分组诱发 2/3 次谐波陷阱
+                g = 1.0 if (bi % 3 == 0) else 0.72
+                sig[pos:pos + kl, 0] += kick_w[:kl] * g
+                sig[pos:pos + kl, 1] += kick_w[:kl] * g
+            hpos = pos + int(round(0.5 * beat_sec * SR))
+            hl = min(len(hat_w), n - hpos)
+            if hl > 0:
+                sig[hpos:hpos + hl, 0] += hat_w[:hl]
+                sig[hpos:hpos + hl, 1] += hat_w[:hl]
+        prof = dj.analyze_pcm_array(np.clip(sig, -0.95, 0.95), SR, track_key="test:subharm")
+        self.assertTrue(prof["rhythmic"])
+        self.assertAlmostEqual(prof["bpm"], true_bpm, delta=0.5, msg=f"got subharmonic bpm={prof['bpm']}")
+
+    def test_long_track_dual_window_head_tail_analysis(self):
+        # 构造 315s PCM 文件: 前 295s 124.2 BPM 强鼓，最后 20s 静音氛围尾奏
+        with tempfile.TemporaryDirectory(prefix="dj_dual_win_") as td:
+            pcm_path = Path(td) / "long_mix.pcm"
+            bpm = 124.2
+            beat_sec = 60.0 / bpm
+            kick_w = _synth_kick(int(0.24 * SR))
+            # 分块写入 315s s16le 立体声 (控制测试自身内存)
+            total_sec = 315
+            drum_end_sec = 295
+            with open(pcm_path, "wb") as f:
+                beat_period_s = int(round(beat_sec * SR))
+                cursor = 0
+                for sec in range(total_sec):
+                    blk = np.zeros((SR, 2), dtype=np.float32)
+                    if sec < drum_end_sec:
+                        local_p = (-cursor) % beat_period_s
+                        while local_p < SR:
+                            kl = min(len(kick_w), SR - local_p)
+                            blk[local_p:local_p + kl, 0] += kick_w[:kl]
+                            blk[local_p:local_p + kl, 1] += kick_w[:kl]
+                            local_p += beat_period_s
+                    else:
+                        t = np.arange(SR, dtype=np.float32) / SR
+                        pad = 0.06 * np.sin(2 * np.pi * 220.0 * (sec + t))
+                        blk[:, 0] = pad
+                        blk[:, 1] = pad
+                    pcm_i16 = (np.clip(blk, -0.99, 0.99) * 32767.0).astype("<i2")
+                    f.write(pcm_i16.tobytes())
+                    cursor += SR
+
+            prof = dj.analyze_pcm_file(pcm_path, track_key="test:long315")
+            self.assertTrue(prof.get("dual_window"))
+            self.assertEqual(prof["version"], dj.PROFILE_VERSION)
+            self.assertAlmostEqual(prof["duration_sec"], 315.0, delta=0.5)
+            self.assertAlmostEqual(prof["bpm"], 124.2, delta=0.4)
+            # 尾部鼓点退出应在 ~295s 附近
+            self.assertGreater(prof["drum_exit_sec"], 288.0)
+            self.assertLess(prof["drum_exit_sec"], 302.0)
+            self.assertGreater(prof["mix_out_sec"], 275.0)
+            self.assertLess(prof["mix_out_sec"], 298.0)
+
+    def test_old_profile_version_cache_invalidated(self):
+        with tempfile.TemporaryDirectory(prefix="dj_ver_test_") as td:
+            cache = dj.DJCache(Path(td) / "dj.sqlite")
+            cache.put("old:1", {"version": 1, "bpm": 123.05, "camelot": "7A", "rhythmic": True})
+            self.assertIsNone(cache.get("old:1"))
+            cache.put("new:2", {"version": dj.PROFILE_VERSION, "bpm": 124.73, "camelot": "8A", "rhythmic": True})
+            hit = cache.get("new:2")
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit["bpm"], 124.73)
 
 
 class TestBridgeDJComponents(unittest.TestCase):
@@ -419,6 +507,109 @@ class TestBridgeDJComponents(unittest.TestCase):
                 eng.render_block()
             self.assertEqual(eng.bridges_count, 1)
             self.assertEqual(eng.last_bridge["intro_action"], "skip_to_drum")
+            da.reset()
+            db.reset()
+
+    def test_spool_capped_zero_frame_drop(self):
+        # 模拟超过 max_bytes 上限的长曲: capped=True 后绝不丢弃/破坏中间帧
+        with tempfile.TemporaryDirectory(prefix="spool_cap_") as td:
+            eng = rb.BridgeEngine({"mode": "dj", "duration": 8.0, "loudness_match": False})
+            dk = eng.decks["a"]
+            dk.gen = 5
+            # 上限 200KB (~50 blocks)
+            dk.spool = rb.DeckSpool("a", 5, max_bytes=200 * 1024, spool_dir=td)
+            dk.spool.open_file()
+            n_blocks = 140
+            expected = []
+            for bi in range(n_blocks):
+                # 每块填入单调递增特征值便于逐块核验连续性
+                val = float((bi + 1) / (n_blocks + 10)) * 0.5
+                blk = np.full((rb.BLOCK_SAMPLES, 2), val, dtype=np.float32)
+                expected.append(val)
+                raw = rb.block_to_pcm_bytes(blk)
+                if dk.spool.capped or not dk.spool.append_pcm_bytes(raw):
+                    dk.blocks.append(rb.pcm_bytes_to_block(raw))
+            self.assertTrue(dk.spool.capped)
+            self.assertTrue(dk.using_spool())
+            self.assertGreater(len(dk.blocks), 0)
+            dk.eof = True
+            got = []
+            while True:
+                b = dk.pop_block()
+                if b is None:
+                    break
+                got.append(float(np.mean(b)))
+            self.assertEqual(len(got), n_blocks)
+            for idx, (g, e) in enumerate(zip(got, expected)):
+                self.assertAlmostEqual(g, e, delta=1e-3, msg=f"drop/mismatch at block {idx}")
+            dk.reset()
+
+    def test_dj_beatmatch_phase_lock_and_lufs_clamp(self):
+        # 合成 122.0 BPM (A, 左声道脉冲) 与 125.0 BPM (B, 右声道脉冲)，验证混音段内相位锁与 LUFS 限幅
+        def make_pulse_track(bpm: float, dur_sec: float, amp: float, ch_idx: int) -> np.ndarray:
+            n = int(round(dur_sec * SR))
+            arr = np.zeros((n, 2), dtype=np.float32)
+            beat_s = 60.0 / bpm
+            pw = int(0.015 * SR)
+            t = np.arange(pw, dtype=np.float32) / SR
+            pulse = amp * np.sin(2 * np.pi * 80.0 * t) * np.exp(-t * 100.0)
+            bi = 0
+            while True:
+                p = int(round(bi * beat_s * SR))
+                if p + pw >= n:
+                    break
+                arr[p:p + pw, ch_idx] = pulse
+                bi += 1
+            return arr
+
+        with tempfile.TemporaryDirectory(prefix="dj_phase_") as td:
+            eng = rb.BridgeEngine({"mode": "dj", "duration": 6.0, "beatmatch": True, "loudness_match": True})
+            wa = make_pulse_track(122.0, 12.0, 0.7, 0)
+            wb = make_pulse_track(125.0, 12.0, 0.25, 1)  # 故意大幅不同音量测 LUFS [0.78, 1.28] 限幅
+            da, db = eng.decks["a"], eng.decks["b"]
+            da.gen, db.gen = 21, 22
+            da.spool = rb.DeckSpool("a", 21, max_bytes=10 * 1024 * 1024, spool_dir=td)
+            db.spool = rb.DeckSpool("b", 22, max_bytes=10 * 1024 * 1024, spool_dir=td)
+            da.spool.open_file()
+            db.spool.open_file()
+            for i in range(0, len(wa) - rb.BLOCK_SAMPLES, rb.BLOCK_SAMPLES):
+                da.spool.append_block(wa[i:i + rb.BLOCK_SAMPLES])
+                db.spool.append_block(wb[i:i + rb.BLOCK_SAMPLES])
+            da.eof = True
+            db.eof = True
+            # 构造相差 12 dB 的 LUFS -> 应安全钳制至 1.28 (+2.2dB)，绝不爆冲
+            da.profile = {"rhythmic": True, "is_podcast": False, "lufs": -10.0, "bpm": 122.0, "duration_sec": 12.0}
+            db.profile = {"rhythmic": True, "is_podcast": False, "lufs": -22.0, "bpm": 125.0, "duration_sec": 12.0}
+            # 选 A 第 4 拍与 B 第 2 拍作为精确对齐锚点
+            out_cue = int(round(4 * (60.0 / 122.0) * SR))
+            in_cue = int(round(2 * (60.0 / 125.0) * SR))
+            eng.active_name = "a"
+            eng.standby_name = "b"
+            eng.state = "playing"
+            eng.planned_pair = (21, 22)
+            eng.planned_transition = {
+                "style": "dj_beatmatch", "intro_action": "normal",
+                "out_cue_sample": out_cue, "in_cue_sample": in_cue,
+                "overlap_samples": int(4.0 * SR), "overlap_beats": 8,
+                "stretch_ratio_b_start": round(125.0 / 122.0, 4),
+                "bass_swap_pos": 0.50, "vocal_duck_a": False, "vocal_duck_b": False,
+                "bpm_a": 122.0, "bpm_b": 125.0, "reason_text": "phase test",
+            }
+            while eng.state == "playing":
+                eng.render_block()
+            self.assertEqual(eng.state, "bridging")
+            self.assertAlmostEqual(eng.current_gain, 1.28, delta=0.005)
+            mix_blocks = []
+            while eng.state == "bridging":
+                mix_blocks.append(eng.render_block())
+            mix = np.vstack(mix_blocks)
+            self.assertFalse(np.isnan(mix).any())
+            # 检验第 1 个拍点窗 (0.45s~0.55s) 左右声道底鼓峰值时间差 <= 15ms
+            s0, s1 = int(0.42 * SR), int(0.58 * SR)
+            pk_l = int(np.argmax(np.abs(mix[s0:s1, 0])))
+            pk_r = int(np.argmax(np.abs(mix[s0:s1, 1])))
+            err_ms = abs(pk_l - pk_r) * 1000.0 / SR
+            self.assertLessEqual(err_ms, 15.0, f"beatmatch phase error too large: {err_ms:.2f}ms (L={pk_l}, R={pk_r})")
             da.reset()
             db.reset()
 

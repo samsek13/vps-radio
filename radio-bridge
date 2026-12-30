@@ -98,8 +98,8 @@ if os.path.isfile(RADIO_DJ_BIN):
     except Exception:
         _dj_mod = None
 
-# Spool 磁盘安全上限 (64MB ≈ 6.34 min @ 44.1k s16le stereo)
-SPOOL_MAX_BYTES = 64 * 1024 * 1024
+# Spool 磁盘安全上限 (180MB ≈ 17.5 min @ 44.1k s16le stereo，覆盖全部 House/Techno 12" 混音)
+SPOOL_MAX_BYTES = 180 * 1024 * 1024
 SPOOL_SLIDING_MAX_BLOCKS = int(round(45.0 / BLOCK_SEC))
 SPOOL_DIR = os.environ.get("BRIDGE_SPOOL_DIR", "/tmp")
 
@@ -281,6 +281,13 @@ def _load_librubberband():
             lib.rubberband_available.restype = ctypes.c_int
             lib.rubberband_retrieve.argtypes = [ctypes.c_void_p, c_float_pp, ctypes.c_uint]
             lib.rubberband_retrieve.restype = ctypes.c_uint
+            try:
+                lib.rubberband_get_preferred_start_pad.argtypes = [ctypes.c_void_p]
+                lib.rubberband_get_preferred_start_pad.restype = ctypes.c_uint
+                lib.rubberband_get_start_delay.argtypes = [ctypes.c_void_p]
+                lib.rubberband_get_start_delay.restype = ctypes.c_uint
+            except AttributeError:
+                pass
             # 验证真实创建与销毁无 ABI 问题
             probe = lib.rubberband_new(SAMPLE_RATE, CHANNELS, _RB_DJ_OPTIONS, 1.0, 1.0)
             if probe:
@@ -315,6 +322,7 @@ class RubberBandStretcher:
         )
         self._cur_ratio = 1.0
         self._flushed = False
+        self._pending_skip = 0
 
     def reset(self):
         if self._state:
@@ -323,6 +331,39 @@ class RubberBandStretcher:
             _LIB_RB.rubberband_set_pitch_scale(self._state, 1.0)
         self._cur_ratio = 1.0
         self._flushed = False
+        self._pending_skip = 0
+
+    def prime_for_beatmatch(self, pre_audio: np.ndarray | None, time_ratio: float = 1.0):
+        """喂入 preferred_start_pad 前导音频并标记精确扣除 start_delay，使首帧严格锚定 in_cue_sample。"""
+        self.reset()
+        ratio = float(max(0.88, min(1.12, time_ratio)))
+        _LIB_RB.rubberband_set_time_ratio(self._state, ratio)
+        self._cur_ratio = ratio
+        pad_n = 0
+        delay_n = 0
+        if hasattr(_LIB_RB, "rubberband_get_preferred_start_pad"):
+            try:
+                pad_n = int(_LIB_RB.rubberband_get_preferred_start_pad(self._state))
+            except Exception:
+                pad_n = 0
+        if hasattr(_LIB_RB, "rubberband_get_start_delay"):
+            try:
+                delay_n = int(_LIB_RB.rubberband_get_start_delay(self._state))
+            except Exception:
+                delay_n = 0
+        if pad_n > 0:
+            pad_buf = np.zeros((pad_n, CHANNELS), dtype=np.float32)
+            if pre_audio is not None and pre_audio.shape[0] > 0:
+                take = min(pad_n, pre_audio.shape[0])
+                pad_buf[-take:] = pre_audio[-take:]
+            in_l = np.ascontiguousarray(pad_buf[:, 0], dtype=np.float32)
+            in_r = np.ascontiguousarray(pad_buf[:, 1], dtype=np.float32)
+            ptrs = (ctypes.POINTER(ctypes.c_float) * 2)(
+                in_l.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                in_r.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            )
+            _LIB_RB.rubberband_process(self._state, ptrs, pad_n, 0)
+        self._pending_skip = max(0, delay_n)
 
     def close(self):
         if self._state:
@@ -335,6 +376,17 @@ class RubberBandStretcher:
         except Exception:
             pass
 
+    def _discard_pending(self):
+        while self._pending_skip > 0:
+            avail = int(_LIB_RB.rubberband_available(self._state))
+            if avail <= 0:
+                break
+            drop = min(self.block_size, avail, self._pending_skip)
+            got = int(_LIB_RB.rubberband_retrieve(self._state, self._out_ptrs, drop))
+            if got <= 0:
+                break
+            self._pending_skip -= got
+
     def pull_block(self, feed_fn, time_ratio: float = 1.0) -> np.ndarray:
         """按 time_ratio (输出时长/输入时长, e.g. 126/124=1.016 放慢) 合成一个 BLOCK_SAMPLES 输出块。"""
         ratio = float(max(0.88, min(1.12, time_ratio)))
@@ -342,10 +394,11 @@ class RubberBandStretcher:
             _LIB_RB.rubberband_set_time_ratio(self._state, ratio)
             self._cur_ratio = ratio
 
-        # 防止死循环: 最多喂入 16 块填补初始延迟
-        for _ in range(16):
+        # 防止死循环: 最多喂入 24 块 (覆盖 start_delay 丢弃 + block_size)
+        for _ in range(24):
+            self._discard_pending()
             avail = int(_LIB_RB.rubberband_available(self._state))
-            if avail >= self.block_size:
+            if self._pending_skip <= 0 and avail >= self.block_size:
                 break
             if self._flushed:
                 break
@@ -368,6 +421,7 @@ class RubberBandStretcher:
                 )
                 _LIB_RB.rubberband_process(self._state, ptrs, int(in_l.shape[0]), 0)
 
+        self._discard_pending()
         avail = int(_LIB_RB.rubberband_available(self._state))
         if avail <= 0:
             return ZERO_BLOCK.copy()
@@ -409,6 +463,12 @@ class NumpyWSOLAStretcher:
 
     def close(self):
         pass
+
+    def prime_for_beatmatch(self, pre_audio: np.ndarray | None, time_ratio: float = 1.0):
+        self.reset()
+        if pre_audio is not None and pre_audio.shape[0] > 0:
+            take = min(self.win_len, pre_audio.shape[0])
+            self._prev_tail = pre_audio[-self.syn_hop:, 0].copy() if pre_audio.shape[0] >= self.syn_hop else None
 
     def pull_block(self, feed_fn, time_ratio: float = 1.0) -> np.ndarray:
         ratio = float(max(0.88, min(1.12, time_ratio)))
@@ -875,6 +935,7 @@ class DeckSpool:
         self._rfd: Any = None
         self.written_bytes: int = 0
         self.read_cursor: int = 0  # 以立体声样本帧为单位 (1 frame = 4 bytes)
+        self.capped: bool = False  # 达磁盘上限后不再写盘，但绝不丢弃/销毁已有卷轴，由 deck.blocks 无缝续播
         self.overflow: bool = False
         self.closed: bool = False
 
@@ -914,8 +975,8 @@ class DeckSpool:
         return self.read_cursor / float(SAMPLE_RATE)
 
     def append_pcm_bytes(self, raw: bytes) -> bool:
-        """追加 s16le 字节；超出上限则标记 overflow=True 停止落盘。"""
-        if self.overflow or self.closed:
+        """追加 s16le 字节；达到上限后标记 capped=True 停止写盘，绝不销毁已有数据 (由调用方无缝转入 deck.blocks)。"""
+        if self.capped or self.overflow or self.closed:
             return False
         if not self._wfd and not self.open_file():
             return False
@@ -923,14 +984,14 @@ class DeckSpool:
         if usable <= 0:
             return True
         if self.written_bytes + usable > self.max_bytes:
-            self.overflow = True
+            self.capped = True
             return False
         try:
             self._wfd.write(raw[:usable])
             self.written_bytes += usable
             return True
         except OSError:
-            self.overflow = True
+            self.capped = True
             return False
 
     def append_block(self, block: np.ndarray) -> bool:
@@ -1115,31 +1176,33 @@ class DeckState:
         return self.spool is not None and self.spool.active
 
     def buf_sec(self) -> float:
-        if self.using_spool():
-            return round(self.spool.available_sec(), 3)
-        return round(len(self.blocks) * BLOCK_SEC, 3)
+        sp_s = self.spool.available_sec() if self.using_spool() else 0.0
+        return round(sp_s + len(self.blocks) * BLOCK_SEC, 3)
 
     def has_playable_blocks(self, min_blocks: int = 1) -> bool:
-        if self.using_spool():
-            return self.spool.available_samples() >= min_blocks * BLOCK_SAMPLES
-        return len(self.blocks) >= min_blocks
+        sp_n = self.spool.available_samples() if self.using_spool() else 0
+        return (sp_n + len(self.blocks) * BLOCK_SAMPLES) >= min_blocks * BLOCK_SAMPLES
 
     def peek_blocks(self, count: int) -> list[np.ndarray]:
+        out: list[np.ndarray] = []
         if self.using_spool():
-            out = []
             cur = self.spool.read_cursor
             for i in range(count):
                 if cur + i * BLOCK_SAMPLES + BLOCK_SAMPLES > self.spool.total_samples():
                     break
                 out.append(self.spool.read_at(cur + i * BLOCK_SAMPLES, BLOCK_SAMPLES))
-            return out
-        return list(self.blocks)[:count]
+        if len(out) < count and self.blocks:
+            out.extend(list(self.blocks)[:count - len(out)])
+        return out
 
     def pop_block(self) -> np.ndarray | None:
         if self.using_spool():
-            if self.eof:
-                return self.spool.read_next_block_allow_partial()
-            return self.spool.read_next_block()
+            if self.eof or self.spool.capped:
+                blk = self.spool.read_next_block_allow_partial()
+            else:
+                blk = self.spool.read_next_block()
+            if blk is not None:
+                return blk
         if self.blocks:
             return self.blocks.popleft()
         return None
@@ -1341,19 +1404,9 @@ class BridgeEngine:
                 deck.leading_trimmed = True
 
             if deck.using_spool():
-                if not deck.spool.append_pcm_bytes(blk_bytes):
-                    # 溢出转入内存滑动窗: 先把已读未播末尾 (最多 45s) 保留并继续线性推进
-                    tail_keep = min(SPOOL_SLIDING_MAX_BLOCKS, deck.spool.available_samples() // BLOCK_SAMPLES)
-                    if tail_keep > 0:
-                        start_s = deck.spool.read_cursor
-                        for i in range(tail_keep):
-                            deck.blocks.append(deck.spool.read_at(start_s + i * BLOCK_SAMPLES, BLOCK_SAMPLES))
+                if deck.spool.capped or not deck.spool.append_pcm_bytes(blk_bytes):
+                    # 达上限后绝不关闭/销毁 spool，无缝将后续块追加到 deck.blocks，零丢帧!
                     deck.blocks.append(blk)
-                    deck.close_spool()
-                    # 标记永久溢出 (防止下次重开新 spool)
-                    dummy = DeckSpool(deck.name, deck.gen, max_bytes=0)
-                    dummy.overflow = True
-                    deck.spool = dummy
             else:
                 deck.blocks.append(blk)
 
@@ -1413,8 +1466,12 @@ class BridgeEngine:
 
         if self.active_name in ("a", "b"):
             act = self.decks[self.active_name]
-            if is_dj and act.using_spool() and not act.eof:
+            if is_dj and act.using_spool() and not act.spool.capped and not act.eof:
                 self._read_deck_once(act, max_pull)
+            elif is_dj and act.using_spool() and act.spool.capped and not act.eof:
+                # 已达 180MB 上限的超长 DJ Set: 切换为 1:1 节流续拉，保持 35s 缓冲零丢段
+                if act.buf_sec() < 35.0:
+                    self._read_deck_once(act, 4)
             else:
                 target = self._target_active_blocks()
                 need = target - len(act.blocks)
@@ -1423,8 +1480,11 @@ class BridgeEngine:
 
         if self.standby_name in ("a", "b"):
             stb = self.decks[self.standby_name]
-            if is_dj and stb.using_spool() and not stb.eof:
+            if is_dj and stb.using_spool() and not stb.spool.capped and not stb.eof:
                 self._read_deck_once(stb, max_pull)
+            elif is_dj and stb.using_spool() and stb.spool.capped and not stb.eof:
+                if stb.buf_sec() < 35.0:
+                    self._read_deck_once(stb, 4)
             else:
                 target = self._target_standby_blocks()
                 need = target - len(stb.blocks)
@@ -1652,10 +1712,19 @@ class BridgeEngine:
                 self.outgoing_loop_cfg = dict(dj_plan["outro_loop_a"])
             if dj_plan.get("use_intro_loop_b") and isinstance(dj_plan.get("intro_loop_b"), dict):
                 self.incoming_loop_cfg = dict(dj_plan["intro_loop_b"])
+            # B 轨若需跳过无鼓前奏或定位叠轨起播点，直接 Sample-Accurate Seek
+            in_cue = int(dj_plan.get("in_cue_sample") or 0)
+            if inc_deck is not None and inc_deck.using_spool() and in_cue > 0:
+                inc_deck.spool.seek_sample(in_cue)
             if style == "dj_beatmatch":
                 ratio = float(dj_plan.get("stretch_ratio_b_start") or 1.0)
-                if bool(self.config.get("beatmatch", True)) and abs(ratio - 1.0) >= 0.004:
-                    self._get_stretcher().reset()
+                if bool(self.config.get("beatmatch", True)) and abs(ratio - 1.0) >= 0.0015:
+                    st = self._get_stretcher()
+                    pre_audio = None
+                    if inc_deck is not None and inc_deck.using_spool() and in_cue > 0:
+                        pre_len = min(in_cue, 4096)
+                        pre_audio = inc_deck.spool.read_at(in_cue - pre_len, pre_len)
+                    st.prime_for_beatmatch(pre_audio, ratio)
                     self.bridge_stretch_b = True
                 self.consec_beatmatched += 1
             else:
@@ -1664,10 +1733,6 @@ class BridgeEngine:
             bpm_a = float(dj_plan.get("bpm_a") or 0.0)
             if bpm_a >= 45.0:
                 self.echo.set_bpm(bpm_a)
-            # B 轨若需跳过无鼓前奏或定位叠轨起播点，直接 Sample-Accurate Seek
-            in_cue = int(dj_plan.get("in_cue_sample") or 0)
-            if inc_deck is not None and inc_deck.using_spool() and in_cue > 0:
-                inc_deck.spool.seek_sample(in_cue)
         elif mode == "smart" or (mode == "dj" and dj_plan is None):
             style, eff_dur = choose_smart_style(
                 outgoing_meta, inc_meta, outgoing_blocks, outgoing_rms,
@@ -1782,20 +1847,45 @@ class BridgeEngine:
         if self.bridge_style in ("dj_eq", "dj_beatmatch") and not self.preroll_blocks and not self._dj_eq_primed:
             first_a = self._pop_outgoing_block()
             self.xo_a.prime(first_a)
+            if self.bridge_style == "dj_beatmatch":
+                # 对称预热 xo_b，彻底消除 1 块 (23.2ms) 相对群延迟!
+                r0 = float((self.bridge_plan or {}).get("stretch_ratio_b_start") or 1.0)
+                first_b_raw = self._pop_incoming_block(stretch_ratio=r0 if self.bridge_stretch_b else None)
+                first_b = ZERO_BLOCK if first_b_raw is None else (first_b_raw * float(self.current_gain))
+                self.xo_b.prime(first_b)
             self._dj_eq_primed = True
 
     def _enter_bridging_with_loudness(self, inc_deck: DeckState | None, incoming_is_sp: bool):
         if self.config["loudness_match"]:
-            inc_rms = self.sp_body_rms_ema if incoming_is_sp else (inc_deck.body_rms_ema if inc_deck else 0.0)
-            if inc_rms < 1e-3:
-                sample_blks = list(self.sp_lookahead)[:24] if incoming_is_sp else (inc_deck.peek_blocks(24) if inc_deck else [])
-                nonzero = [block_rms_linear(b) for b in sample_blks if block_rms_linear(b) >= 0.008]
-                if nonzero:
-                    inc_rms = float(np.mean(nonzero))
-            self.current_gain = compute_loudness_gain(self.outgoing_rms, inc_rms)
+            # DJ 模式下优先使用全曲综合 LUFS 匹配，并收紧安全钳制 [0.78, 1.28] (±2.2dB) 避免音量骤降
+            lufs_a = None
+            lufs_b = None
+            if self.outgoing_spool_deck is not None and self.outgoing_spool_deck.profile:
+                la = self.outgoing_spool_deck.profile.get("lufs")
+                if la is not None and -45.0 < float(la) < 0.0:
+                    lufs_a = float(la)
+            if not incoming_is_sp and inc_deck is not None and inc_deck.profile:
+                lb = inc_deck.profile.get("lufs")
+                if lb is not None and -45.0 < float(lb) < 0.0:
+                    lufs_b = float(lb)
+            if lufs_a is not None and lufs_b is not None:
+                ratio = math.pow(10.0, (lufs_a - lufs_b) / 20.0)
+                self.current_gain = round(max(0.78, min(1.28, ratio)), 4)
+            else:
+                inc_rms = self.sp_body_rms_ema if incoming_is_sp else (inc_deck.body_rms_ema if inc_deck else 0.0)
+                if inc_rms < 1e-3:
+                    sample_blks = list(self.sp_lookahead)[:24] if incoming_is_sp else (inc_deck.peek_blocks(24) if inc_deck else [])
+                    nonzero = [block_rms_linear(b) for b in sample_blks if block_rms_linear(b) >= 0.008]
+                    if nonzero:
+                        inc_rms = float(np.mean(nonzero))
+                g = compute_loudness_gain(self.outgoing_rms, inc_rms)
+                if self.config["mode"] == "dj":
+                    g = round(max(0.75, min(1.35, g)), 4)
+                self.current_gain = g
         else:
             self.current_gain = 1.0
-        rel_blocks = max(1, int(round(LOUDNESS_RELEASE_SEC / BLOCK_SEC)))
+        rel_sec = 6.0 if self.config["mode"] == "dj" else LOUDNESS_RELEASE_SEC
+        rel_blocks = max(1, int(round(rel_sec / BLOCK_SEC)))
         self.gain_target_release_step = (1.0 - self.current_gain) / rel_blocks
         self._prime_dj_eq_if_needed()
         self.state = "bridging"
@@ -2310,7 +2400,7 @@ class BridgeEngine:
         return d.pop_block()
 
     def _pop_incoming_block(self, stretch_ratio: float | None = None) -> np.ndarray | None:
-        if stretch_ratio is not None and self.bridge_stretch_b and abs(stretch_ratio - 1.0) >= 0.004:
+        if stretch_ratio is not None and self.bridge_stretch_b and abs(stretch_ratio - 1.0) >= 0.0015:
             st = self._get_stretcher()
             return st.pull_block(self._pop_incoming_raw_block, stretch_ratio)
         return self._pop_incoming_raw_block()
@@ -2367,6 +2457,13 @@ class BridgeEngine:
         if not db.eof and b_has < min_ready_samples:
             return False
 
+        # 样本级相位零误差补偿: 消除 read_cursor 超过 out_cue 的 0..1023 样本偏移
+        delta_a = max(0, da.spool.read_cursor - out_cue)
+        plan_eff = dict(plan)
+        if plan_eff.get("style") == "dj_beatmatch" and delta_a > 0:
+            ratio_s = max(0.88, min(1.12, float(plan_eff.get("stretch_ratio_b_start") or 1.0)))
+            plan_eff["in_cue_sample"] = in_cue + int(round(delta_a / ratio_s))
+
         # 若正处于曲中自循环则优雅退出
         da.loop_state = None
         old_name = self.active_name
@@ -2379,12 +2476,12 @@ class BridgeEngine:
         self.auto_promoted_gen = db.gen
         self.planned_transition = None
         self.planned_pair = (0, 0)
-        self.dj_last_event = str(plan.get("reason_text") or plan.get("style") or "")
-        log(f"样本级精准提升 [{old_name.upper()}->{new_name.upper()}] @ {da.spool.pos_sec():.2f}s: {self.dj_last_event}")
+        self.dj_last_event = str(plan_eff.get("reason_text") or plan_eff.get("style") or "")
+        log(f"样本级精准提升 [{old_name.upper()}->{new_name.upper()}] @ {da.spool.pos_sec():.2f}s (Δ={delta_a}smp): {self.dj_last_event}")
         self._start_bridge_transition(
             deque(), out_meta, out_rms,
             incoming_name=new_name, incoming_is_sp=False, reason="natural",
-            dj_plan=plan, outgoing_spool_deck=da,
+            dj_plan=plan_eff, outgoing_spool_deck=da,
         )
         return True
 
@@ -2536,9 +2633,9 @@ class BridgeEngine:
                 proc_a = self.xo_a.process_weighted(out_a, low_gain=a_lo, mid_gain=a_mid, high_gain=a_hi, hpf_cutoff_hz=hpf_a, resonance=0.12)
                 proc_b = self.xo_b.process_weighted(in_b, low_gain=b_lo, mid_gain=b_mid, high_gain=b_hi)
             else:
-                # 经典 3 段 Isolator 混音: 高频踩镲先行 -> 中点 Downbeat 干净 Bass Swap -> A 共振 LPF/HPF 退场
-                sw_lo = max(0.05, swap - 0.06)
-                sw_hi = min(0.95, swap + 0.06)
+                # 经典俱乐部 3 段 Isolator 混音: B 高中频自然滑入 -> 中点 Downbeat 利落 1 拍 Bass Swap -> A 温和暖低通收尾
+                sw_lo = max(0.05, swap - 0.03)
+                sw_hi = min(0.95, swap + 0.03)
                 if p < sw_lo:
                     a_lo, b_lo = 1.0, 0.0
                 elif p > sw_hi:
@@ -2547,13 +2644,13 @@ class BridgeEngine:
                     sp = (p - sw_lo) / max(0.01, sw_hi - sw_lo)
                     a_lo = math.cos(sp * math.pi * 0.5)
                     b_lo = math.sin(sp * math.pi * 0.5)
-                a_hi = math.cos(p * math.pi * 0.5)
-                b_hi = math.sin(min(1.0, p / 0.62) * math.pi * 0.5)
-                # 中频人声避让: 避免双方中频人声打架
-                a_mid = math.cos(p * math.pi * 0.5) * (0.58 if (duck_a and p > 0.25) else 1.0)
-                b_mid = math.sin(min(1.0, p / 0.78) * math.pi * 0.5) * (0.68 if (duck_b and p < 0.55) else 1.0)
-                lpf_hz = 16000.0 * math.pow(520.0 / 16000.0, p)
-                proc_a = self.xo_a.process_weighted(out_a, low_gain=a_lo, mid_gain=a_mid, high_gain=a_hi, lpf_cutoff_hz=lpf_hz, resonance=0.14)
+                a_hi = 1.0 if p < 0.42 else math.cos(((p - 0.42) / 0.58) * math.pi * 0.5)
+                b_hi = math.sin(min(1.0, p / 0.52) * math.pi * 0.5)
+                # 中频人声避让: 仅在双方确有人声重叠时柔和让位
+                a_mid = a_hi * (0.70 if (duck_a and p > 0.35) else 1.0)
+                b_mid = b_hi * (0.76 if (duck_b and p < 0.52) else 1.0)
+                lpf_hz = 16000.0 * math.pow(1200.0 / 16000.0, p)
+                proc_a = self.xo_a.process_weighted(out_a, low_gain=a_lo, mid_gain=a_mid, high_gain=a_hi, lpf_cutoff_hz=lpf_hz, resonance=0.06)
                 proc_b = self.xo_b.process_weighted(in_b, low_gain=b_lo, mid_gain=b_mid, high_gain=b_hi)
             if self.bridge_pos >= n_tot - 1:
                 proc_a = proc_a * np.linspace(1.0, 0.0, BLOCK_SAMPLES, dtype=np.float32)[:, None]
@@ -2676,6 +2773,7 @@ class BridgeEngine:
         dj_loop_active = False
         dj_loop_info = ""
 
+        active_eof = False
         if self.active_name == "spotify":
             active_buf = round(len(self.sp_lookahead) * BLOCK_SEC, 3)
             if self.sp_wash_loop_blocks and self.state == "wash_wait":
@@ -2683,16 +2781,20 @@ class BridgeEngine:
                 dj_loop_info = f"Spotify 尾奏 Loop ({self.echo.bpm:.0f} BPM)"
         elif self.active_name in ("a", "b"):
             act = self.decks[self.active_name]
+            active_eof = bool(act.eof)
             active_buf = act.buf_sec()
             active_gen = act.gen
             if act.using_spool():
                 active_pos = round(act.spool.pos_sec(), 2)
-                if act.eof:
+                active_rem = round(act.buf_sec(), 2)
+                if act.eof and not act.spool.capped:
                     active_dur = round(act.spool.duration_sec(), 2)
-                    active_rem = round(act.spool.available_sec(), 2)
-                    active_eof_drained = (act.spool.available_samples() < BLOCK_SAMPLES and self.state != "bridging")
+                    active_eof_drained = (act.spool.available_samples() < BLOCK_SAMPLES and len(act.blocks) == 0 and self.state != "bridging")
+                elif act.eof and act.spool.capped:
+                    active_dur = round(act.spool.duration_sec() + len(act.blocks) * BLOCK_SEC, 2)
+                    active_eof_drained = (act.spool.available_samples() < BLOCK_SAMPLES and len(act.blocks) == 0 and self.state != "bridging")
                 elif act.profile and act.profile.get("duration_sec"):
-                    active_dur = round(float(act.profile["duration_sec"]), 2)
+                    active_dur = round(max(float(act.profile["duration_sec"]), act.spool.duration_sec()), 2)
             elif act.eof and len(act.blocks) == 0:
                 active_eof_drained = True
             if act.profile:
@@ -2752,6 +2854,7 @@ class BridgeEngine:
             "active_source_pos_sec": active_pos,
             "active_source_dur_sec": active_dur,
             "active_rem_sec": active_rem,
+            "active_eof": active_eof,
             "active_eof_drained": active_eof_drained,
             "auto_promoted_deck": self.auto_promoted_deck,
             "auto_promoted_gen": self.auto_promoted_gen,
@@ -2874,6 +2977,7 @@ def run_daemon():
 
     try:
         while not shutting_down:
+            force_flush_state = False
             for _ in range(32):
                 try:
                     raw_msg = sock.recv(65536)
@@ -2889,6 +2993,8 @@ def run_daemon():
                         new_cfg = normalize_config(msg.get("config") or msg, engine.config)
                         save_config_file(new_cfg, BRIDGE_CONFIG_PATH)
                     engine.handle_command(msg)
+                    if isinstance(msg, dict) and str(msg.get("cmd") or "").strip() in ("eof", "load", "promote", "promote_ack", "cancel", "config"):
+                        force_flush_state = True
                 except Exception as e:
                     log(f"控制消息处理异常: {e}")
 
@@ -2927,12 +3033,14 @@ def run_daemon():
                 except (OSError, ValueError):
                     pass
 
+            act_eof = engine.decks[engine.active_name].eof if engine.active_name in ("a", "b") else False
+            act_sp = engine.decks[engine.active_name].using_spool() if engine.active_name in ("a", "b") else False
             sig = (
                 f"{engine.state}|{engine.active_name}|{engine.standby_name}|"
                 f"{engine.bridges_count}|{engine.config['mode']}|{engine.config['duration']}|"
-                f"{engine.auto_promoted_gen}|{engine.dj_last_event}"
+                f"{engine.auto_promoted_gen}|{engine.dj_last_event}|{int(act_eof)}|{int(act_sp)}"
             )
-            if sig != last_state_sig or (now_wall - last_state_write) >= 0.5:
+            if force_flush_state or sig != last_state_sig or (now_wall - last_state_write) >= 0.5:
                 _write_state_atomic(engine.get_state_dict(), BRIDGE_STATE_PATH)
                 last_state_write = now_wall
                 last_state_sig = sig

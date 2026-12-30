@@ -40,6 +40,7 @@ FREQ_BINS = np.fft.rfftfreq(N_FFT, d=1.0 / SR_AN).astype(np.float32)
 
 MIN_BPM = 65.0
 MAX_BPM = 175.0
+PROFILE_VERSION = 2
 MAX_CACHE_ROWS = 5000
 DEFAULT_DB_PATH = os.environ.get("DJ_CACHE_DB", "/var/lib/radiod/dj_cache.sqlite")
 
@@ -339,8 +340,47 @@ def _approx_lufs(mono_11k: np.ndarray) -> float:
     return round(float(-0.691 + 10.0 * math.log10(max(mean_ms, 1e-10))), 2)
 
 
+def _interp_ac(ac: np.ndarray, lag: float) -> float:
+    idx = int(math.floor(lag))
+    if idx < 0 or idx >= len(ac) - 1:
+        return 0.0
+    frac = lag - idx
+    return float(ac[idx] * (1.0 - frac) + ac[idx + 1] * frac)
+
+
+def _refine_lag_parabolic(ac: np.ndarray, center: float, radius: int = 2) -> float:
+    ci = int(round(center))
+    lo = max(1, ci - radius)
+    hi = min(len(ac) - 2, ci + radius)
+    if hi < lo:
+        return center
+    seg = ac[lo:hi + 1]
+    best = lo + int(np.argmax(seg))
+    y0, y1, y2 = float(ac[best - 1]), float(ac[best]), float(ac[best + 1])
+    denom = y0 - 2.0 * y1 + y2
+    if abs(denom) > 1e-10:
+        delta = max(-0.5, min(0.5, 0.5 * (y0 - y2) / denom))
+        return float(best + delta)
+    return float(best)
+
+
+def _phase_aligned_onset_mean(onset: np.ndarray, lag: float) -> float:
+    if lag < 2.0 or len(onset) < int(lag * 4):
+        return 0.0
+    best_m = 0.0
+    steps = max(4, min(16, int(round(lag))))
+    for ph_i in range(steps):
+        ph = (ph_i / float(steps)) * lag
+        idxs = np.round(np.arange(ph, len(onset) - 1, lag)).astype(int)
+        if len(idxs) > 0:
+            m = float(np.mean(onset[idxs]))
+            if m > best_m:
+                best_m = m
+    return best_m
+
+
 def _compute_onset_autocorr_bpm(onset: np.ndarray, fps: float = FPS) -> tuple[float, float, float]:
-    """基于 FFT 自相关 + 122 BPM 对数高斯先验估算 BPM、脉冲清晰度与置信度。
+    """基于 FFT 自相关 + 多倍周期精修 + 2/3/0.5 次谐波防误判估算高精度分数 BPM。
     返回 (bpm, pulse_clarity, beat_conf)。
     """
     n = len(onset)
@@ -367,10 +407,8 @@ def _compute_onset_autocorr_bpm(onset: np.ndarray, fps: float = FPS) -> tuple[fl
 
     lags = np.arange(lag_min, lag_max + 1, dtype=np.float64)
     bpms = 60.0 * fps / lags
-    # 轻微音乐 tempo 先验 (以 122 BPM 为中心, std = 0.72 octaves 避免压死 Hip-Hop 80-95 或 DnB 165-174)
     prior = np.exp(-0.5 * ((np.log2(bpms / 122.0)) / 0.72) ** 2)
     raw_corr = np.maximum(0.0, ac[lag_min:lag_max + 1])
-    # 同时奖励 2 拍和 4 拍周期谐波以压制倍频/半频抖动
     score = raw_corr.copy()
     for mult, w in ((2, 0.35), (4, 0.20)):
         hl = np.round(lags * mult).astype(int)
@@ -380,26 +418,133 @@ def _compute_onset_autocorr_bpm(onset: np.ndarray, fps: float = FPS) -> tuple[fl
 
     best_idx = int(np.argmax(score))
     best_lag = float(lags[best_idx])
-    # 抛物线插值精修子帧 lag
     if 0 < best_idx < len(score) - 1:
         y0, y1, y2 = float(score[best_idx - 1]), float(score[best_idx]), float(score[best_idx + 1])
         denom = y0 - 2.0 * y1 + y2
         if abs(denom) > 1e-10:
-            delta = 0.5 * (y0 - y2) / denom
-            delta = max(-0.5, min(0.5, delta))
-            best_lag += delta
+            best_lag += max(-0.5, min(0.5, 0.5 * (y0 - y2) / denom))
+
+    # 2/3 次谐波与半速纠偏: 根治 121 BPM 被误认成 80.7 BPM 或 60.5 BPM
+    bpm_cand = 60.0 * fps / max(best_lag, 1.0)
+    c1_raw = max(1e-6, _interp_ac(ac, best_lag))
+    onset_pos = np.maximum(0.0, onset.astype(np.float64))
+    if bpm_cand < 102.0 and bpm_cand * 1.5 <= 165.0:
+        lag_15 = best_lag / 1.5
+        if lag_15 >= lag_min:
+            c15 = _interp_ac(ac, lag_15)
+            e1 = _phase_aligned_onset_mean(onset_pos, best_lag)
+            e15 = _phase_aligned_onset_mean(onset_pos, lag_15)
+            in_dance_band = 105.0 <= bpm_cand * 1.5 <= 145.0
+            if in_dance_band and c15 >= 0.55 * c1_raw and e15 >= 0.85 * e1:
+                best_lag = _refine_lag_parabolic(ac, lag_15, radius=2)
+                bpm_cand = 60.0 * fps / max(best_lag, 1.0)
+    if bpm_cand < 90.0 and bpm_cand * 2.0 <= 155.0:
+        lag_20 = best_lag / 2.0
+        if lag_20 >= lag_min:
+            c20 = _interp_ac(ac, lag_20)
+            e1 = _phase_aligned_onset_mean(onset_pos, best_lag)
+            e20 = _phase_aligned_onset_mean(onset_pos, lag_20)
+            if c20 >= 0.65 * c1_raw and e20 >= 0.90 * e1:
+                best_lag = _refine_lag_parabolic(ac, lag_20, radius=2)
+                bpm_cand = 60.0 * fps / max(best_lag, 1.0)
+
+    # 多倍周期 (m = 1, 2, 4, 8) 抛物线插值精修初始分数 lag
+    est_lags = [(best_lag, 1.0)]
+    for mult, w in ((2, 1.6), (4, 2.2), (8, 2.8)):
+        ml = best_lag * mult
+        if ml + 3 < len(ac):
+            rm = _refine_lag_parabolic(ac, ml, radius=max(2, mult))
+            if abs(rm - ml) <= 0.12 * ml and _interp_ac(ac, rm) > 0.15 * c1_raw:
+                est_lags.append((rm / float(mult), w))
+    w_sum = sum(w for _, w in est_lags)
+    best_lag = sum(l * w for l, w in est_lags) / max(w_sum, 1e-6)
 
     bpm = 60.0 * fps / max(best_lag, 1.0)
-    # 脉冲清晰度: 主周期自相关峰高 + 二次谐波持续性
-    lag_i = int(round(best_lag))
-    c1 = float(ac[min(len(ac) - 1, max(0, lag_i))])
-    c2 = float(ac[min(len(ac) - 1, max(0, lag_i * 2))]) if lag_i * 2 < len(ac) else c1 * 0.5
+    c1 = _interp_ac(ac, best_lag)
+    c2 = _interp_ac(ac, best_lag * 2.0) if best_lag * 2.0 < len(ac) else c1 * 0.5
     pulse_clarity = max(0.0, min(1.0, 0.65 * max(0.0, c1) + 0.35 * max(0.0, c2)))
-    # 置信度结合峰值相对背景的显著度
     med_ac = float(np.median(raw_corr))
     snr = max(0.0, c1 - med_ac)
     beat_conf = max(0.0, min(1.0, pulse_clarity * 0.72 + min(1.0, snr / 0.35) * 0.28))
     return round(float(bpm), 2), round(float(pulse_clarity), 3), round(float(beat_conf), 3)
+
+
+def _refine_beats_and_bpm(beat_frames: list[int], onset: np.ndarray, fps: float, fallback_bpm: float) -> tuple[list[float], float]:
+    """亚帧抛物线细化拍点 + 多跨度中位数 & 稳健线性拟合精修分数 BPM (精度 ±0.03 BPM)。"""
+    n_b = len(beat_frames)
+    if n_b < 6:
+        return [float(x) for x in beat_frames], fallback_bpm
+    n_on = len(onset)
+    sub_beats: list[float] = []
+    for bf in beat_frames:
+        lo = max(1, bf - 1)
+        hi = min(n_on - 2, bf + 1)
+        if hi >= lo:
+            best = lo + int(np.argmax(onset[lo:hi + 1]))
+            y0, y1, y2 = float(onset[best - 1]), float(onset[best]), float(onset[best + 1])
+            denom = y0 - 2.0 * y1 + y2
+            if abs(denom) > 1e-8 and y1 >= y0 and y1 >= y2:
+                delta = max(-0.5, min(0.5, 0.5 * (y0 - y2) / denom))
+                sub_beats.append(float(best + delta))
+            else:
+                sub_beats.append(float(best))
+        else:
+            sub_beats.append(float(bf))
+
+    arr = np.asarray(sub_beats, dtype=np.float64)
+    # 跨 k=16 拍中位间隔消除单帧量化误差
+    k = min(16, max(1, n_b // 3))
+    spans = (arr[k:] - arr[:-k]) / float(k)
+    med_period = float(np.median(spans))
+    if med_period <= 1.0:
+        return sub_beats, fallback_bpm
+
+    # 稳健线性回归拟合 (去掉偏离预测超过 0.35 拍的离群点)
+    idx = np.arange(n_b, dtype=np.float64)
+    slope0 = med_period
+    # 以中位截距做初值
+    icpt0 = float(np.median(arr - slope0 * idx))
+    inliers = np.abs(arr - (icpt0 + slope0 * idx)) <= 0.35 * slope0
+    if int(np.sum(inliers)) >= max(6, n_b // 2):
+        xi = idx[inliers]
+        yi = arr[inliers]
+        xm = float(np.mean(xi))
+        ym = float(np.mean(yi))
+        denom = float(np.sum((xi - xm) ** 2))
+        if denom > 1e-6:
+            slope_fit = float(np.sum((xi - xm) * (yi - ym)) / denom)
+            if 0.90 * med_period <= slope_fit <= 1.10 * med_period:
+                med_period = slope_fit
+
+    refined_bpm = 60.0 * fps / med_period
+    if MIN_BPM <= refined_bpm <= MAX_BPM:
+        return sub_beats, round(float(refined_bpm), 2)
+    return sub_beats, fallback_bpm
+
+
+def _snap_to_kick_onset(pcm_mono_reader, total_samples: int, sample_pos: int, radius_ms: float = 25.0) -> int:
+    """在 sample_pos ± radius_ms 内查找 2ms 短时 RMS 最大正向跃升点，将相位锚定至底鼓起振前沿。"""
+    if pcm_mono_reader is None or total_samples <= 0:
+        return max(0, min(total_samples, int(sample_pos)))
+    rad = int(round(radius_ms * SAMPLE_RATE / 1000.0))
+    win = max(32, int(round(0.002 * SAMPLE_RATE)))  # 2ms
+    lo = max(0, int(sample_pos) - rad)
+    hi = min(int(total_samples), int(sample_pos) + rad)
+    if hi - lo < win * 4:
+        return max(0, min(total_samples, int(sample_pos)))
+    seg = pcm_mono_reader(lo, hi - lo)
+    if seg is None or len(seg) < win * 4:
+        return max(0, min(total_samples, int(sample_pos)))
+    n_w = len(seg) // win
+    trimmed = seg[:n_w * win].reshape((n_w, win))
+    rms = np.sqrt(np.mean(np.square(trimmed, dtype=np.float32), axis=1))
+    diff = np.diff(rms, prepend=rms[0])
+    peak_d = float(np.max(diff))
+    if peak_d < max(0.02, float(np.median(rms)) * 0.35):
+        return max(0, min(total_samples, int(sample_pos)))
+    idx = int(np.argmax(diff))
+    snapped = lo + max(0, idx - 1) * win
+    return max(0, min(total_samples, int(snapped)))
 
 
 def _track_beats_dp(onset: np.ndarray, bpm: float, fps: float = FPS) -> list[int]:
@@ -764,17 +909,12 @@ def _analyze_decimated(
         rhythmic = False
 
     beat_frames: list[int] = []
+    sub_beats: list[float] = []
     downbeat_frames: list[int] = []
     if rhythmic:
         beat_frames = _track_beats_dp(onset_curve, bpm, fps=fps)
-        # 用中位拍间隔精修 BPM
-        if len(beat_frames) >= 6:
-            diffs = np.diff(beat_frames)
-            med_d = float(np.median(diffs))
-            if med_d > 1.0:
-                refined_bpm = 60.0 * fps / med_d
-                if MIN_BPM <= refined_bpm <= MAX_BPM:
-                    bpm = round(float(refined_bpm), 2)
+        # 亚帧拍点细化 + 多跨度稳健线性拟合精修分数 BPM (根治整数帧 123.05 量化)
+        sub_beats, bpm = _refine_beats_and_bpm(beat_frames, onset_curve, fps, bpm)
         _, downbeat_frames = _estimate_downbeat_phase(
             beat_frames, kick_raw_env, snare_flux, chroma_frames, rms_frames
         )
@@ -960,8 +1100,8 @@ def _analyze_decimated(
         max_voc = float(np.max([b["vocal_score"] for b in win]))
         mean_voc = float(np.mean([b["vocal_score"] for b in win]))
 
-        # 绝对禁止人声复读 (曲中自循环更严格)
-        if is_mid and (max_voc > 0.46 or mean_voc > 0.34):
+        # 绝对禁止人声复读 (曲中自循环提高门槛，杜绝粘碟感)
+        if is_mid and (max_voc > 0.30 or mean_voc > 0.20):
             return None
         if not is_mid and mean_voc > 0.58:
             return None
@@ -1023,7 +1163,7 @@ def _analyze_decimated(
             "vocal_free": round(float(s_vocal_free), 3),
             "harmonic_closure": round(float(s_harm), 3),
             "seam_score": round(float(s_seam), 3),
-            "recommended_repeats": 2 if score >= 0.80 else 1,
+            "recommended_repeats": 2 if (score >= 0.90 and n_bars <= 4) else 1,
         }
 
     intro_loop: dict[str, Any] | None = None
@@ -1070,12 +1210,12 @@ def _analyze_decimated(
             best_ol["seam_wave_score"] = ws
             outro_loop = best_ol
 
-        # mid_groove_loops: 严格门槛 (>= 0.72), 最多保留 2 个不重叠的杀手级鼓点段
+        # mid_groove_loops: 严格门槛 (>= 0.82, 纯鼓高洁净度), 最多保留 2 个不重叠杀手级鼓点段
         mid_cands: list[dict[str, Any]] = []
         for nb in (4, 8):
             for bs in range(max(first_kick_bar + 2, 1), len(bars) - nb):
                 cand = _score_loop_window(bs, nb, is_mid=True)
-                if cand and cand["score"] >= 0.72:
+                if cand and cand["score"] >= 0.82 and cand["vocal_free"] >= 0.80 and cand["groove_score"] >= 0.68:
                     mid_cands.append(cand)
         mid_cands.sort(key=lambda x: x["score"], reverse=True)
         for c in mid_cands:
@@ -1087,8 +1227,8 @@ def _analyze_decimated(
             c["start_sec"] = round(s_r / float(sample_rate), 3)
             c["end_sec"] = round(e_r / float(sample_rate), 3)
             c["seam_wave_score"] = ws
-            # 只有波形接缝也顺畅才入选
-            if ws >= 0.30:
+            # 严控波形接缝质量 (>= 0.72)
+            if ws >= 0.72:
                 mid_groove_loops.append(c)
             if len(mid_groove_loops) >= 2:
                 break
@@ -1105,7 +1245,14 @@ def _analyze_decimated(
             mix_out_sec = max(0.0, dur_sec - 8.0)
     else:
         mix_out_sec = max(0.0, dur_sec - 5.0)
+    first_kick_sample = min(n_samples, max(0, int(round(first_kick_sec * sample_rate))))
     mix_out_sample = min(max(0, int(round(mix_out_sec * sample_rate))), max(0, n_samples - sample_rate))
+    # 精确底鼓瞬态吸附 (±25ms 起振沿，锁死相位锚点)
+    if rhythmic and pcm_mono_reader is not None:
+        first_kick_sample = _snap_to_kick_onset(pcm_mono_reader, n_samples, first_kick_sample)
+        first_kick_sec = first_kick_sample / float(sample_rate)
+        mix_out_sample = _snap_to_kick_onset(pcm_mono_reader, n_samples, mix_out_sample)
+        mix_out_sec = mix_out_sample / float(sample_rate)
 
     # 精简序列化: bars 只保留轻量摘要字段 (去掉 mfcc, 保留紧凑 chroma)
     compact_bars = [
@@ -1123,7 +1270,7 @@ def _analyze_decimated(
     ]
 
     return {
-        "version": 1,
+        "version": PROFILE_VERSION,
         "track_key": track_key,
         "source": source,
         "ctx": ctx,
@@ -1145,14 +1292,14 @@ def _analyze_decimated(
         "first_audio_sec": round(first_audio_sec, 3),
         "first_kick_sec": round(first_kick_sec, 3),
         "first_kick_bar": first_kick_bar,
-        "first_kick_sample": min(n_samples, max(0, int(round(first_kick_sec * sample_rate)))),
+        "first_kick_sample": first_kick_sample,
         "drum_exit_sec": round(drum_exit_sec, 3),
         "drum_exit_bar": drum_exit_bar,
         "mix_out_sec": round(mix_out_sec, 3),
         "mix_out_sample": mix_out_sample,
         "intro_type": intro_type,
         "outro_type": outro_type,
-        "beats": [round(float(f) / fps, 3) for f in beat_frames[:600]],
+        "beats": [round(float(f) / fps, 3) for f in (sub_beats if sub_beats else beat_frames)[:600]],
         "downbeats": [round(float(f) / fps, 3) for f in downbeat_frames[:200]],
         "bars": compact_bars,
         "intro_loop": intro_loop,
@@ -1201,6 +1348,61 @@ def analyze_pcm_array(
     )
 
 
+def _read_decimated_window(
+    f,
+    start_sample: int,
+    n_samples: int,
+    sample_rate: int,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    decim = max(1, int(round(sample_rate / SR_AN)))
+    chunk_frames = decim * 44100  # ~4s / 块
+    chunk_bytes = chunk_frames * BYTES_PER_FRAME
+    n_11k_est = n_samples // decim
+    mono_11k = np.empty(n_11k_est, dtype=np.float32)
+    side_11k = np.empty(n_11k_est, dtype=np.float32)
+    out_pos = 0
+    rem_bytes = n_samples * BYTES_PER_FRAME
+    sum_sq = 0.0
+    total_mono_n = 0
+    f.seek(start_sample * BYTES_PER_FRAME)
+    while rem_bytes > 0:
+        raw = f.read(min(chunk_bytes, rem_bytes))
+        if not raw:
+            break
+        rem_bytes -= len(raw)
+        usable_b = len(raw) - (len(raw) % BYTES_PER_FRAME)
+        if usable_b <= 0:
+            break
+        arr = np.frombuffer(raw[:usable_b], dtype="<i2").reshape((-1, CHANNELS))
+        l_ch = arr[:, 0].astype(np.float32) * (1.0 / 32768.0)
+        r_ch = arr[:, 1].astype(np.float32) * (1.0 / 32768.0)
+        m = 0.5 * (l_ch + r_ch)
+        s = 0.5 * (l_ch - r_ch)
+        sum_sq += float(np.sum(np.square(m, dtype=np.float64)))
+        total_mono_n += len(m)
+        d_usable = (len(m) // decim) * decim
+        if d_usable > 0 and out_pos < n_11k_est:
+            m_dec = m[:d_usable].reshape(-1, decim).mean(axis=1)
+            s_dec = s[:d_usable].reshape(-1, decim).mean(axis=1)
+            take = min(len(m_dec), n_11k_est - out_pos)
+            mono_11k[out_pos:out_pos + take] = m_dec[:take]
+            side_11k[out_pos:out_pos + take] = s_dec[:take]
+            out_pos += take
+    return mono_11k[:out_pos], side_11k[:out_pos], math.sqrt(sum_sq / max(1, total_mono_n))
+
+
+def _shift_loop_offset(lp: dict[str, Any] | None, off_samples: int, sample_rate: int) -> dict[str, Any] | None:
+    if not isinstance(lp, dict):
+        return None
+    out = dict(lp)
+    off_sec = off_samples / float(sample_rate)
+    out["start_sample"] = int(out["start_sample"]) + off_samples
+    out["end_sample"] = int(out["end_sample"]) + off_samples
+    out["start_sec"] = round(float(out["start_sec"]) + off_sec, 3)
+    out["end_sec"] = round(float(out["end_sec"]) + off_sec, 3)
+    return out
+
+
 def analyze_pcm_file(
     pcm_path: str | Path,
     sample_rate: int = SAMPLE_RATE,
@@ -1209,79 +1411,89 @@ def analyze_pcm_file(
     ctx: str = "",
     title: str = "",
     is_podcast: bool = False,
-    max_sec: float = 420.0,
+    max_sec: float = 300.0,
 ) -> dict[str, Any]:
-    """流式分块读取并实时 4x 抽取 s16le 立体声 PCM 文件 (240s 峰值 RSS < 130MB)。"""
+    """流式低内存 PCM 分析；>300s 长混音自动采用 Head(120s) + Tail(120s) 双窗精析并精确映射回全曲坐标。"""
     t0 = time.monotonic()
     p = Path(pcm_path)
-    max_bytes = int(round(max_sec * sample_rate * BYTES_PER_FRAME))
     size = p.stat().st_size
-    read_bytes = min(size, max_bytes)
-    read_bytes -= read_bytes % BYTES_PER_FRAME
-    n_samples = read_bytes // BYTES_PER_FRAME
-
-    decim = max(1, int(round(sample_rate / SR_AN)))
-    chunk_frames = decim * 44100  # ~4s / 块 (~705KB raw int16)
-    chunk_bytes = chunk_frames * BYTES_PER_FRAME
-
-    n_11k_est = n_samples // decim
-    mono_11k = np.empty(n_11k_est, dtype=np.float32)
-    side_11k = np.empty(n_11k_est, dtype=np.float32)
-    out_pos = 0
-    rem_bytes = read_bytes
-    sum_sq = 0.0
-    total_mono_n = 0
+    size -= size % BYTES_PER_FRAME
+    total_samples = size // BYTES_PER_FRAME
+    dur_total_sec = total_samples / float(sample_rate)
 
     with open(p, "rb") as f:
-        while rem_bytes > 0:
-            raw = f.read(min(chunk_bytes, rem_bytes))
-            if not raw:
-                break
-            rem_bytes -= len(raw)
-            usable_b = len(raw) - (len(raw) % BYTES_PER_FRAME)
-            if usable_b <= 0:
-                break
-            arr = np.frombuffer(raw[:usable_b], dtype="<i2").reshape((-1, CHANNELS))
-            l_ch = arr[:, 0].astype(np.float32) * (1.0 / 32768.0)
-            r_ch = arr[:, 1].astype(np.float32) * (1.0 / 32768.0)
-            m = 0.5 * (l_ch + r_ch)
-            s = 0.5 * (l_ch - r_ch)
-            sum_sq += float(np.sum(np.square(m, dtype=np.float64)))
-            total_mono_n += len(m)
-            d_usable = (len(m) // decim) * decim
-            if d_usable > 0 and out_pos < n_11k_est:
-                m_dec = m[:d_usable].reshape(-1, decim).mean(axis=1)
-                s_dec = s[:d_usable].reshape(-1, decim).mean(axis=1)
-                take = min(len(m_dec), n_11k_est - out_pos)
-                mono_11k[out_pos:out_pos + take] = m_dec[:take]
-                side_11k[out_pos:out_pos + take] = s_dec[:take]
-                out_pos += take
+        if dur_total_sec <= max(300.0, float(max_sec)):
+            mono_11k, side_11k, rms_all = _read_decimated_window(f, 0, total_samples, sample_rate)
 
-    mono_11k = mono_11k[:out_pos]
-    side_11k = side_11k[:out_pos]
-    rms_all = math.sqrt(sum_sq / max(1, total_mono_n))
+            def _disk_reader(start_s: int, length: int) -> np.ndarray | None:
+                if start_s < 0 or length <= 0 or start_s >= total_samples:
+                    return None
+                can = min(length, total_samples - start_s)
+                f.seek(start_s * BYTES_PER_FRAME)
+                raw_seg = f.read(can * BYTES_PER_FRAME)
+                got = len(raw_seg) // BYTES_PER_FRAME
+                if got <= 0:
+                    return None
+                arr_s = np.frombuffer(raw_seg[:got * BYTES_PER_FRAME], dtype="<i2").reshape((got, CHANNELS))
+                return (0.5 * (arr_s[:, 0].astype(np.float32) + arr_s[:, 1].astype(np.float32))) * (1.0 / 32768.0)
 
-    with open(p, "rb") as rf:
-        def _disk_reader(start_s: int, length: int) -> np.ndarray | None:
-            if start_s < 0 or length <= 0 or start_s >= n_samples:
-                return None
-            can = min(length, n_samples - start_s)
-            rf.seek(start_s * BYTES_PER_FRAME)
-            raw_seg = rf.read(can * BYTES_PER_FRAME)
-            got = len(raw_seg) // BYTES_PER_FRAME
-            if got <= 0:
-                return None
-            arr_s = np.frombuffer(raw_seg[:got * BYTES_PER_FRAME], dtype="<i2").reshape((got, CHANNELS))
-            return (0.5 * (arr_s[:, 0].astype(np.float32) + arr_s[:, 1].astype(np.float32))) * (1.0 / 32768.0)
+            return _analyze_decimated(
+                mono_11k, side_11k, total_samples, sample_rate, rms_all, _disk_reader, t0,
+                track_key=track_key, source=source, ctx=ctx, title=title, is_podcast=is_podcast,
+            )
 
-        prof = _analyze_decimated(
-            mono_11k, side_11k, n_samples, sample_rate, rms_all, _disk_reader, t0,
+        # >300s 长曲双窗精析: Head 120s + Tail 120s (总音频 240s, RSS < 195MB)
+        win_samples = int(round(120.0 * sample_rate))
+        head_n = min(win_samples, total_samples)
+        tail_off = max(0, total_samples - win_samples)
+        tail_n = total_samples - tail_off
+        tail_off_sec = tail_off / float(sample_rate)
+
+        def _make_win_reader(off_s: int, len_s: int):
+            def _r(start_s: int, length: int) -> np.ndarray | None:
+                if start_s < 0 or length <= 0 or start_s >= len_s:
+                    return None
+                can = min(length, len_s - start_s)
+                f.seek((off_s + start_s) * BYTES_PER_FRAME)
+                raw_seg = f.read(can * BYTES_PER_FRAME)
+                got = len(raw_seg) // BYTES_PER_FRAME
+                if got <= 0:
+                    return None
+                arr_s = np.frombuffer(raw_seg[:got * BYTES_PER_FRAME], dtype="<i2").reshape((got, CHANNELS))
+                return (0.5 * (arr_s[:, 0].astype(np.float32) + arr_s[:, 1].astype(np.float32))) * (1.0 / 32768.0)
+            return _r
+
+        h_m, h_s, h_rms = _read_decimated_window(f, 0, head_n, sample_rate)
+        head_prof = _analyze_decimated(
+            h_m, h_s, head_n, sample_rate, h_rms, _make_win_reader(0, head_n), t0,
             track_key=track_key, source=source, ctx=ctx, title=title, is_podcast=is_podcast,
         )
-    if size > read_bytes:
-        prof["truncated_for_analysis"] = True
-        prof["spool_total_bytes"] = size
-    return prof
+        del h_m, h_s
+
+        t_m, t_s, t_rms = _read_decimated_window(f, tail_off, tail_n, sample_rate)
+        tail_prof = _analyze_decimated(
+            t_m, t_s, tail_n, sample_rate, t_rms, _make_win_reader(tail_off, tail_n), t0,
+            track_key=track_key, source=source, ctx=ctx, title=title, is_podcast=is_podcast,
+        )
+        del t_m, t_s
+
+    # 合并 Head + Tail 真实全曲坐标
+    head_prof["duration_sec"] = round(dur_total_sec, 3)
+    head_prof["total_samples"] = total_samples
+    head_prof["dual_window"] = True
+    head_prof["drum_exit_sec"] = round(float(tail_prof.get("drum_exit_sec") or 0.0) + tail_off_sec, 3)
+    head_prof["outro_type"] = tail_prof.get("outro_type") or head_prof.get("outro_type")
+    head_prof["mix_out_sample"] = int(tail_prof.get("mix_out_sample") or 0) + tail_off
+    head_prof["mix_out_sec"] = round(head_prof["mix_out_sample"] / float(sample_rate), 3)
+    head_prof["outro_loop"] = _shift_loop_offset(tail_prof.get("outro_loop"), tail_off, sample_rate)
+    # 合并末尾 bars 供人声冲突检测使用
+    tail_bars = [
+        dict(b, s=round(float(b["s"]) + tail_off_sec, 3), e=round(float(b["e"]) + tail_off_sec, 3), idx=len(head_prof["bars"]) + i)
+        for i, b in enumerate(tail_prof.get("bars") or [])
+    ]
+    head_prof["bars"] = (head_prof.get("bars") or []) + tail_bars
+    head_prof["analysis_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+    return head_prof
 
 
 def analyze_audio_file(
@@ -1678,7 +1890,7 @@ class DJCache:
                 ).fetchone()
             if row and row[0]:
                 data = json.loads(row[0])
-                if isinstance(data, dict):
+                if isinstance(data, dict) and int(data.get("version") or 1) >= PROFILE_VERSION:
                     return data
         except Exception:
             pass

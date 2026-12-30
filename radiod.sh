@@ -3833,8 +3833,11 @@ except Exception:
         if [ "$BRIDGE_ENABLED" = 1 ]; then
             bridge_json_send "cmd=eof" "deck=$ACTIVE_DECK" "gen=$ACTIVE_GEN" "reason=$([ "$SKIP_PENDING" = 1 ] && echo skip || echo natural)"
             if [ "$rc" -eq 0 ] && [ "$SKIP_PENDING" = 0 ] && [ "$BRIDGE_MODE" = "dj" ] && [ "${PAUSED_BY_IDLE:-0}" = 0 ]; then
-                sleep 0.12
-                _sp_hold="$(python3 -c '
+                _sp_try=0
+                _sp_hold="0"
+                while [ "$_sp_try" -lt 5 ]; do
+                    sleep 0.08
+                    _sp_hold="$(python3 -c '
 import json, sys, time
 p, ag = sys.argv[1], int(sys.argv[2] or 0)
 try:
@@ -3844,10 +3847,21 @@ try:
     if st.get("active_eof_drained"):
         print("0"); sys.exit(0)
     rem = st.get("active_rem_sec")
-    print("1" if (rem is not None and float(rem) > 3.5) else "0")
+    buf = st.get("active_buf_sec")
+    rem_v = float(rem) if rem is not None else 0.0
+    buf_v = float(buf) if buf is not None else 0.0
+    if rem_v > 2.0 or buf_v > 2.0:
+        print("1")
+    elif not st.get("active_eof"):
+        print("WAIT")
+    else:
+        print("0")
 except Exception:
-    print("0")
+    print("WAIT")
 ' "$BRIDGE_STATE" "$ACTIVE_GEN" 2>/dev/null || echo 0)"
+                    [ "$_sp_hold" != "WAIT" ] && break
+                    _sp_try=$((_sp_try + 1))
+                done
                 if [ "$_sp_hold" = "1" ]; then
                     ACTIVE_SPOOL_PLAYING=1
                     FAIL_COUNT=0
