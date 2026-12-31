@@ -26,7 +26,9 @@ usage() {
     cat >&2 <<'EOF'
 用法: netease-helper <子命令>
   login                扫码登录 (二维码打终端, 手机网易云 App 扫)
+  login-cookie '<Cookie>' 导入网页 Cookie 登录
   login-status         登录态检查 (昵称/VIP)
+  logout               退出登录并清空 Cookie
   resolve <歌曲id>      解析歌曲 CDN URL (打到 stdout, 调试/预检用)
   stream <歌曲id> <fifo>  解析并拉流转 s16le 写 fifo (radiod 音源进程)
   list playlist <歌单id>  歌单 → 每行 "<歌曲id> <歌名>"
@@ -34,11 +36,13 @@ usage() {
   list podcast <播客id>   播客 (支持数字 ID 或网易云链接)
   list program <节目id>   播客单集 (支持数字 ID 或网易云链接)
   list song <歌曲id>      单曲 (支持数字 ID 或网易云链接)
+  list playlists         我的歌单 (创建与收藏歌单)
   list podcasts        已订阅播客列表
   list fm                私人FM
   list daily             每日推荐
   list search-cache      输出 radioctl search 的缓存
   list podcast-search-cache 输出 radioctl podcast-search 的缓存
+  playlists              查看已登录账号创建与收藏的歌单
   search <关键词...>      单曲搜索, 编号列表 + 写缓存
   search-podcast <关键词...> 播客搜索, 编号列表 + 写缓存
 EOF
@@ -129,33 +133,61 @@ cmd_login_check() {
     esac
 }
 
+clean_cookie_str() {
+    python3 - "$1" <<'PYEOF'
+import re, sys
+raw = sys.argv[1].replace("\r", " ").replace("\n", " ")
+pairs, seen = [], set()
+for chunk in re.split(r";;", raw):
+    for part in chunk.split(";"):
+        kv = part.strip()
+        if not kv or "=" not in kv:
+            continue
+        k, v = kv.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if not k or k in ("Path", "Max-Age", "Expires", "Domain", "Secure", "HttpOnly", "SameSite", "path", "expires", "domain") or k in seen:
+            continue
+        seen.add(k)
+        pairs.append(f"{k}={v}")
+print("; ".join(pairs))
+PYEOF
+}
+
 save_login_cookie() {  # save_login_cookie <803 响应 JSON> — 清洗容器 cookie 串 (含 Path/Max-Age 属性) 存文件
     local resp="$1" cookie
     cookie=$(jq -r '.cookie // empty' <<<"$resp" 2>/dev/null)
     grep -q 'MUSIC_U=' <<<"$cookie" 2>/dev/null || die "803 但 cookie 里无 MUSIC_U"
-    # 容器的 cookie 是全部 Set-Cookie join: 字段值后跟 "; Max-Age=...; Path=/x;;" 之类的属性行。
-    # 只取每段第一对 k=v, 丢属性, 去重保序 (python 精确处理, bash 管道在 ;; 分隔上易碎, 实测踩过)
-    cookie=$(python3 - "$cookie" <<'PYEOF'
-import re, sys
-raw = sys.argv[1]
-pairs, seen = [], set()
-for part in re.split(r";;", raw):
-    kv = part.strip().rstrip(";").strip().split(";")[0].strip()
-    if not kv or "=" not in kv:
-        continue
-    k = kv.split("=", 1)[0]
-    if k in ("Path", "Max-Age", "Expires", "Domain", "Secure", "HttpOnly", "SameSite") or k in seen:
-        continue
-    seen.add(k); pairs.append(kv)
-print("; ".join(pairs))
-PYEOF
-) || die "cookie 清洗失败 (python3 异常)"
+    cookie=$(clean_cookie_str "$cookie") || die "cookie 清洗失败 (python3 异常)"
     grep -q 'MUSIC_U=' <<<"$cookie" 2>/dev/null || die "清洗后丢失 MUSIC_U (字段形态异常)"
     printf '%s\n' "$cookie" > "$COOKIE_FILE" \
         || die "写 $COOKIE_FILE 失败 (文件被删? 重建: sudo install -o radiod -g radiod -m 666 /dev/null $COOKIE_FILE)"
     echo "登录成功! cookie 已写入 $COOKIE_FILE"
     cmd_login_status || true
     echo "提示: MUSIC_U 约 15 天过期, 届时 radioctl netease status 显示未登录, 重新 login 扫码即可"
+}
+
+cmd_login_cookie() {
+    local raw="${*:-}" cleaned j nick
+    [ -n "$raw" ] || die "用法: netease-helper login-cookie '<Cookie串>'" 24
+    cleaned=$(clean_cookie_str "$raw") || die "Cookie 解析失败" 24
+    grep -q 'MUSIC_U=' <<<"$cleaned" 2>/dev/null || die "Cookie 必须包含 MUSIC_U 字段" 24
+    j=$(curl -sS -g --max-time "$T" -H "X-Real-IP: $XIP" -H "User-Agent: $UA" \
+        -H "Cookie: $cleaned; os=pc; appver=8.10.35" "$API/api/nuser/account/get") \
+        || die "校验 Cookie 网络请求失败" 23
+    nick=$(jq -r '.profile.nickname // empty' <<<"$j" 2>/dev/null)
+    [ -n "$nick" ] || die "提供的 Cookie 无效或已过期 (未能通过网易云账号校验)" 24
+    printf '%s\n' "$cleaned" > "$COOKIE_FILE" \
+        || die "写 $COOKIE_FILE 失败" 23
+    chmod 666 "$COOKIE_FILE" 2>/dev/null || true
+    cmd_login_status || true
+}
+
+cmd_logout() {
+    if [ -e "$COOKIE_FILE" ]; then
+        : > "$COOKIE_FILE" || die "清空 $COOKIE_FILE 失败" 23
+    fi
+    echo "已退出网易云登录并清空 Cookie"
 }
 
 cmd_login_status() {
@@ -369,18 +401,51 @@ list_program() {
 }
 
 list_podcast_sub() {
-    ncm_up || { ncm_login_error_hint; exit 24; }
     local cookie; cookie=$(cookie_str)
     [ -n "$cookie" ] || die "未登录 (需先 radioctl netease login 扫码登录查看已订阅播客)" 24
-    local j
-    j=$(curl -s --max-time "$T" "$NCM_API/dj/sublist?cookie=$(jq -rn --arg c "$cookie" '$c|@uri')&realIP=$XIP")
-    [ "$(jq -r '.code // -1' <<<"$j" 2>/dev/null)" = 200 ] || die "获取订阅播客失败" 23
-    local count
+    local j count=""
+    j=$(napi "/api/djradio/get/subed?limit=100&offset=0" 2>/dev/null || true)
+    if [ "$(jq -r '.code // -1' <<<"$j" 2>/dev/null)" != 200 ]; then
+        ncm_up || { ncm_login_error_hint; exit 24; }
+        j=$(curl -s --max-time "$T" "$NCM_API/dj/sublist?cookie=$(jq -rn --arg c "$cookie" '$c|@uri')&realIP=$XIP")
+        [ "$(jq -r '.code // -1' <<<"$j" 2>/dev/null)" = 200 ] || die "获取订阅播客失败" 23
+    fi
     count=$(jq -r '.djRadios // [] | length' <<<"$j" 2>/dev/null)
     [ "${count:-0}" -gt 0 ] || die "暂无订阅播客" 24
     echo "已订阅播客 (共 $count 个):"
     jq -r '.djRadios[] | "\(.id)|\(.name)|\(.dj.nickname // "?")|\(.programCount // 0)"' <<<"$j" \
         | awk -F'|' '{printf "%2d. %s (共 %d 期) — id: %s (主播: %s)\n", NR, $2, $4, $1, $3}'
+}
+
+list_user_playlists() {
+    local cookie; cookie=$(cookie_str)
+    grep -q 'MUSIC_U=' <<<"$cookie" 2>/dev/null || die "未登录 (需先 radioctl netease login 扫码或配置 Cookie)" 24
+    local acc uid nick pj
+    acc=$(napi "/api/nuser/account/get")
+    uid=$(jq -r '.account.id // .profile.userId // empty' <<<"$acc" 2>/dev/null)
+    nick=$(jq -r '.profile.nickname // empty' <<<"$acc" 2>/dev/null)
+    [ -n "$uid" ] && [ -n "$nick" ] || die "Cookie 已失效，请重新登录" 24
+    pj=$(napi "/api/user/playlist?uid=$uid&limit=1000&offset=0")
+    [ "$(jq -r '.code // -1' <<<"$pj" 2>/dev/null)" = 200 ] || die "获取个人歌单失败" 23
+    python3 - "$pj" "$nick" <<'PYEOF'
+import json, sys
+j = json.loads(sys.argv[1])
+nick = sys.argv[2]
+pls = j.get("playlist") or []
+created = [p for p in pls if not p.get("subscribed")]
+subbed = [p for p in pls if p.get("subscribed")]
+print(f"网易云个人歌单 ({nick} · 创建 {len(created)} · 收藏 {len(subbed)}):")
+if created:
+    print("== 我创建的歌单 / 我喜欢 ==")
+    for i, p in enumerate(created, 1):
+        tag = " [我喜欢]" if p.get("specialType") == 5 else ""
+        print(f"{i:3d}. {p.get('name')}{tag} ({p.get('trackCount', 0)}首) — id: {p.get('id')}")
+if subbed:
+    print("== 我收藏的歌单 ==")
+    for i, p in enumerate(subbed, 1):
+        cr = ((p.get("creator") or {}).get("nickname")) or "?"
+        print(f"{i:3d}. {p.get('name')} ({p.get('trackCount', 0)}首, by {cr}) — id: {p.get('id')}")
+PYEOF
 }
 
 list_fm() {
@@ -480,7 +545,9 @@ cmd_search_podcast() {
 # ---------- 分发 ----------
 case "${1:-}" in
     login)              cmd_login ;;
+    login-cookie)       shift; cmd_login_cookie "$@" ;;
     login-status)       cmd_login_status ;;
+    logout)             cmd_logout ;;
     login-qr-url)       cmd_login_qr_url ;;
     login-check)        [ -n "${2:-}" ] || usage; cmd_login_check "$2" ;;
     resolve)      [ -n "${2:-}" ] || usage; cmd_resolve "$2" ;;
@@ -492,6 +559,7 @@ case "${1:-}" in
             podcast)      [ -n "${3:-}" ] || usage; list_podcast "$3" ;;
             program)      [ -n "${3:-}" ] || usage; list_program "$3" ;;
             song)         [ -n "${3:-}" ] || usage; list_song "$3" ;;
+            playlists)    list_user_playlists ;;
             podcasts|podcast-sub) list_podcast_sub ;;
             fm)           list_fm ;;
             daily)        list_daily ;;
@@ -502,6 +570,7 @@ case "${1:-}" in
         ;;
     search)               shift; [ $# -ge 1 ] || usage; cmd_search "$@" ;;
     search-podcast|podcast-search) shift; [ $# -ge 1 ] || usage; cmd_search_podcast "$@" ;;
+    playlists)            list_user_playlists ;;
     podcasts)             list_podcast_sub ;;
     *)            usage ;;
 esac

@@ -13,6 +13,7 @@ spotify-helper — VPS Radio Spotify Web API 辅助工具
   24 参数错误或未配置凭据
 """
 import os
+import re
 import sys
 import json
 import time
@@ -41,7 +42,7 @@ PAUSE_SETTLE_SEC = float(os.environ.get("SPOTIFY_PAUSE_SETTLE_SEC", "4.0"))
 PLAY_VERIFY_SEC = float(os.environ.get("SPOTIFY_PLAY_VERIFY_SEC", "2.5"))
 TARGET_DEVICE_NAME = os.environ.get("SPOTIFY_DEVICE_NAME", "VPS Radio")
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:3000/api/spotify/callback"
-DEFAULT_SCOPES = "user-modify-playback-state user-read-playback-state"
+DEFAULT_SCOPES = "user-modify-playback-state user-read-playback-state playlist-read-private playlist-read-collaborative user-library-read"
 HTTP_TIMEOUT = 10
 
 
@@ -83,12 +84,14 @@ def save_config(cfg: dict):
         pass
 
 
-def refresh_access_token(cfg: dict) -> str:
+def refresh_access_token(cfg: dict, raise_on_auth_error: bool = False) -> str:
     client_id = cfg.get("client_id")
     client_secret = cfg.get("client_secret")
     refresh_token = cfg.get("refresh_token")
 
     if not client_id or not client_secret or not refresh_token:
+        if raise_on_auth_error:
+            raise SpotifyAPIError(401, "凭据缺失 (需 client_id, client_secret, refresh_token)")
         log_err("凭据缺失 (需 client_id, client_secret, refresh_token)。请运行: radioctl spotify auth")
         sys.exit(24)
 
@@ -117,14 +120,20 @@ def refresh_access_token(cfg: dict) -> str:
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         err_msg = e.read().decode("utf-8", errors="replace")
+        if raise_on_auth_error:
+            raise SpotifyAPIError(401 if e.code in (400, 401) else e.code, err_msg)
         log_err(f"刷新 Token 失败 (HTTP {e.code}): {err_msg}")
         sys.exit(23)
     except Exception as e:
+        if raise_on_auth_error:
+            raise SpotifyAPIError(None, f"连接 Spotify 认证服务失败: {e}")
         log_err(f"连接 Spotify 认证服务失败: {e}")
         sys.exit(23)
 
     access_token = body.get("access_token")
     if not access_token:
+        if raise_on_auth_error:
+            raise SpotifyAPIError(401, "刷新 Token 返回未包含 access_token")
         log_err("刷新 Token 返回未包含 access_token")
         sys.exit(23)
 
@@ -138,9 +147,11 @@ def refresh_access_token(cfg: dict) -> str:
     return access_token
 
 
-def get_access_token(force_refresh: bool = False) -> str:
+def get_access_token(force_refresh: bool = False, raise_on_auth_error: bool = False) -> str:
     cfg = load_config()
     if not cfg:
+        if raise_on_auth_error:
+            raise SpotifyAPIError(401, f"未配置 Spotify Web API 凭据 ({CONFIG_PATH})")
         log_err(f"未配置 Spotify Web API 凭据 ({CONFIG_PATH})。请运行: radioctl spotify auth")
         sys.exit(24)
 
@@ -149,12 +160,18 @@ def get_access_token(force_refresh: bool = False) -> str:
 
     # 预留 60 秒缓冲区提前刷新
     if force_refresh or not access_token or time.time() >= (expires_at - 60):
-        return refresh_access_token(cfg)
+        return refresh_access_token(cfg, raise_on_auth_error=raise_on_auth_error)
     return access_token
 
 
-def _spotify_request(method: str, path: str, params: dict = None, body: dict = None) -> dict:
-    token = get_access_token()
+def _spotify_request(
+    method: str,
+    path: str,
+    params: dict = None,
+    body: dict = None,
+    raise_on_auth_error: bool = False,
+) -> dict:
+    token = get_access_token(raise_on_auth_error=raise_on_auth_error)
     base_url = "https://api.spotify.com/v1"
     url = f"{base_url}{path}"
     if params:
@@ -186,7 +203,7 @@ def _spotify_request(method: str, path: str, params: dict = None, body: dict = N
     except urllib.error.HTTPError as e:
         # 如果是 401 可能是 token 临时失效，强制刷新一次重试
         if e.code == 401:
-            token = get_access_token(force_refresh=True)
+            token = get_access_token(force_refresh=True, raise_on_auth_error=raise_on_auth_error)
             headers["Authorization"] = f"Bearer {token}"
             retry_req = urllib.request.Request(url, data=payload, headers=headers, method=method)
             try:
@@ -917,6 +934,384 @@ def cmd_auth_set(client_id: str, client_secret: str, refresh_token: str):
         sys.exit(23)
 
 
+def _spotify_not_logged_in(msg: str):
+    print(json.dumps({
+        "ok": False,
+        "logged_in": False,
+        "platform": "spotify",
+        "code": "not_logged_in",
+        "error": msg,
+    }, ensure_ascii=False))
+    sys.exit(22)
+
+
+def _spotify_ensure_configured() -> dict:
+    cfg = load_config()
+    if not (cfg.get("client_id") and cfg.get("client_secret") and cfg.get("refresh_token")):
+        _spotify_not_logged_in("Spotify Web API 尚未授权，请先在后台完成 OAuth 授权")
+    return cfg
+
+
+def _spotify_extract_id(raw: str, kind: str) -> str:
+    s = str(raw or "").strip()
+    m_url = re.search(rf"(?:spotify:{kind}:|open\.spotify\.com/{kind}/)([0-9A-Za-z_-]+)", s)
+    if m_url:
+        return m_url.group(1)
+    m_plain = re.fullmatch(r"[0-9A-Za-z_-]{4,64}", s)
+    return s if m_plain else ""
+
+
+def _spotify_fetch_account() -> dict:
+    try:
+        me = _spotify_request("GET", "/me", raise_on_auth_error=True)
+        return {
+            "id": str(me.get("id") or ""),
+            "nickname": str(me.get("display_name") or me.get("id") or ""),
+            "product": me.get("product") or "",
+        }
+    except SpotifyAPIError as e:
+        if e.status == 401:
+            raise
+        return {}
+
+
+def _spotify_fetch_playlists(me_id: str) -> list[dict]:
+    out: list[dict] = []
+    offset = 0
+    limit = 50
+    while len(out) < 500:
+        data = _spotify_request(
+            "GET",
+            "/me/playlists",
+            params={"limit": limit, "offset": offset},
+            raise_on_auth_error=True,
+        )
+        items = data.get("items") or []
+        if not items:
+            break
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            pid = str(it.get("id") or "").strip()
+            if not pid:
+                continue
+            tr_obj = it.get("tracks") if isinstance(it.get("tracks"), dict) else (
+                it.get("items") if isinstance(it.get("items"), dict) else {}
+            )
+            try:
+                track_count = int((tr_obj or {}).get("total") or 0)
+            except (TypeError, ValueError):
+                track_count = 0
+            owner = it.get("owner") if isinstance(it.get("owner"), dict) else {}
+            owner_id = str(owner.get("id") or "")
+            owner_name = str(owner.get("display_name") or owner_id or "")
+            subscribed = bool(me_id and owner_id and owner_id != me_id)
+            kind = "subscribed" if subscribed else "created"
+            imgs = it.get("images") or []
+            cover = str((imgs[0] or {}).get("url") or "") if imgs and isinstance(imgs[0], dict) else ""
+            ext_url = str((it.get("external_urls") or {}).get("spotify") or "")
+            out.append({
+                "id": pid,
+                "name": str(it.get("name") or pid),
+                "track_count": track_count,
+                "cover": cover,
+                "subscribed": subscribed,
+                "is_liked": False,
+                "kind": kind,
+                "public": it.get("public"),
+                "collaborative": bool(it.get("collaborative")),
+                "description": str(it.get("description") or ""),
+                "uri": str(it.get("uri") or ""),
+                "external_url": ext_url,
+                "creator": {"id": owner_id, "nickname": owner_name},
+                "play_cmd": None,
+            })
+        if not data.get("next") or len(items) < limit:
+            break
+        offset += len(items)
+    return out
+
+
+def _spotify_format_track(t: dict, index: int, album_fallback: dict | None = None) -> dict | None:
+    if not isinstance(t, dict):
+        return None
+    tid = str(t.get("id") or "").strip()
+    name = str(t.get("name") or tid).strip()
+    if not (tid or name):
+        return None
+    artists = [str(a.get("name") or "") for a in (t.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+    al = t.get("album") if isinstance(t.get("album"), dict) else (album_fallback or {})
+    imgs = al.get("images") or []
+    cover = str((imgs[0] or {}).get("url") or "") if imgs and isinstance(imgs[0], dict) else ""
+    dur_ms = t.get("duration_ms") or 0
+    try:
+        dur_sec = round(float(dur_ms) / 1000.0, 1) if dur_ms else 0
+    except (TypeError, ValueError):
+        dur_sec = 0
+    ext_url = str((t.get("external_urls") or {}).get("spotify") or "")
+    return {
+        "index": index,
+        "id": tid,
+        "title": name,
+        "artists": artists,
+        "album": str(al.get("name") or ""),
+        "duration_sec": dur_sec,
+        "cover": cover,
+        "uri": str(t.get("uri") or ""),
+        "external_url": ext_url,
+        "play_cmd": None,
+    }
+
+
+def _spotify_fetch_saved_tracks(max_items: int = 200) -> tuple[list[dict], str | None, str | None]:
+    out: list[dict] = []
+    offset = 0
+    limit = 50
+    try:
+        while len(out) < max_items:
+            data = _spotify_request(
+                "GET",
+                "/me/tracks",
+                params={"limit": limit, "offset": offset},
+                raise_on_auth_error=True,
+            )
+            items = data.get("items") or []
+            if not items:
+                break
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                t = entry.get("track") or entry.get("item")
+                fmt = _spotify_format_track(t, len(out))
+                if fmt:
+                    fmt["added_at"] = entry.get("added_at") or ""
+                    out.append(fmt)
+            if not data.get("next") or len(items) < limit:
+                break
+            offset += len(items)
+        return out, None, None
+    except SpotifyAPIError as e:
+        if e.status == 403:
+            return [], "user-library-read", "当前 Spotify 授权缺少 user-library-read 权限，重新授权后即可查看收藏单曲"
+        raise
+
+
+def _spotify_fetch_saved_albums(max_items: int = 200) -> tuple[list[dict], str | None, str | None]:
+    out: list[dict] = []
+    offset = 0
+    limit = 50
+    try:
+        while len(out) < max_items:
+            data = _spotify_request(
+                "GET",
+                "/me/albums",
+                params={"limit": limit, "offset": offset},
+                raise_on_auth_error=True,
+            )
+            items = data.get("items") or []
+            if not items:
+                break
+            for entry in items:
+                if not isinstance(entry, dict):
+                    continue
+                al = entry.get("album")
+                if not isinstance(al, dict):
+                    continue
+                aid = str(al.get("id") or "").strip()
+                if not aid:
+                    continue
+                imgs = al.get("images") or []
+                cover = str((imgs[0] or {}).get("url") or "") if imgs and isinstance(imgs[0], dict) else ""
+                artists = [str(a.get("name") or "") for a in (al.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+                out.append({
+                    "id": aid,
+                    "name": str(al.get("name") or aid),
+                    "artists": artists,
+                    "track_count": int(al.get("total_tracks") or 0),
+                    "release_date": str(al.get("release_date") or ""),
+                    "cover": cover,
+                    "uri": str(al.get("uri") or ""),
+                    "external_url": str((al.get("external_urls") or {}).get("spotify") or ""),
+                    "kind": "album",
+                    "play_cmd": None,
+                })
+            if not data.get("next") or len(items) < limit:
+                break
+            offset += len(items)
+        return out, None, None
+    except SpotifyAPIError as e:
+        if e.status == 403:
+            return [], "user-library-read", "当前 Spotify 授权缺少 user-library-read 权限，重新授权后即可查看收藏专辑"
+        raise
+
+
+def cmd_collections(args: list[str]):
+    ctype = (args[0].strip().lower() if args else "playlists")
+    if ctype not in ("playlists", "liked_tracks", "albums", "all"):
+        log_err("用法: spotify-helper collections [playlists|liked_tracks|albums|all]")
+        sys.exit(24)
+    _spotify_ensure_configured()
+    try:
+        account = _spotify_fetch_account()
+        me_id = account.get("id") or ""
+        out: dict = {
+            "ok": True,
+            "platform": "spotify",
+            "logged_in": True,
+            "account": account,
+        }
+        warnings: list[dict] = []
+        if ctype in ("playlists", "all"):
+            out["playlists"] = _spotify_fetch_playlists(me_id)
+        if ctype in ("liked_tracks", "all"):
+            tracks, scope_req, warn_msg = _spotify_fetch_saved_tracks()
+            out["liked_tracks"] = tracks
+            if scope_req:
+                if ctype == "liked_tracks":
+                    out["scope_required"] = scope_req
+                    out["warning"] = warn_msg
+                warnings.append({"type": "liked_tracks", "scope_required": scope_req, "message": warn_msg})
+        if ctype in ("albums", "all"):
+            albums, scope_req, warn_msg = _spotify_fetch_saved_albums()
+            out["albums"] = albums
+            if scope_req:
+                if ctype == "albums":
+                    out["scope_required"] = scope_req
+                    out["warning"] = warn_msg
+                warnings.append({"type": "albums", "scope_required": scope_req, "message": warn_msg})
+        if warnings:
+            out["warnings"] = warnings
+        print(json.dumps(out, ensure_ascii=False))
+        sys.exit(0)
+    except SpotifyAPIError as e:
+        if e.status == 401:
+            _spotify_not_logged_in(f"Spotify 授权已失效，请重新授权 ({e.message})")
+        _exit_spotify_api_error(e)
+
+
+def cmd_collection_items(args: list[str]):
+    if len(args) < 2:
+        log_err("用法: spotify-helper collection-items <playlist|album> <id>")
+        sys.exit(24)
+    itype = args[0].strip().lower()
+    if itype not in ("playlist", "album"):
+        log_err("collection-items 仅支持 playlist 或 album")
+        sys.exit(24)
+    item_id = _spotify_extract_id(args[1], itype)
+    if not item_id:
+        log_err(f"无效的 Spotify {itype} ID: {args[1]}")
+        sys.exit(24)
+    _spotify_ensure_configured()
+    try:
+        if itype == "playlist":
+            meta = {}
+            try:
+                pl_info = _spotify_request(
+                    "GET",
+                    f"/playlists/{item_id}",
+                    params={"fields": "id,name,description,images,owner(id,display_name),external_urls,uri"},
+                    raise_on_auth_error=True,
+                )
+                imgs = pl_info.get("images") or []
+                owner = pl_info.get("owner") if isinstance(pl_info.get("owner"), dict) else {}
+                meta = {
+                    "id": item_id,
+                    "name": str(pl_info.get("name") or item_id),
+                    "description": str(pl_info.get("description") or ""),
+                    "cover": str((imgs[0] or {}).get("url") or "") if imgs and isinstance(imgs[0], dict) else "",
+                    "creator": {"id": str(owner.get("id") or ""), "nickname": str(owner.get("display_name") or "")},
+                    "uri": str(pl_info.get("uri") or ""),
+                    "external_url": str((pl_info.get("external_urls") or {}).get("spotify") or ""),
+                }
+            except SpotifyAPIError as e:
+                if e.status == 401:
+                    raise
+                meta = {"id": item_id}
+
+            items: list[dict] = []
+            offset = 0
+            limit = 100
+            endpoint = f"/playlists/{item_id}/items"
+            while len(items) < 500:
+                try:
+                    data = _spotify_request("GET", endpoint, params={"limit": limit, "offset": offset}, raise_on_auth_error=True)
+                except SpotifyAPIError as e:
+                    if e.status == 404 and endpoint.endswith("/items"):
+                        endpoint = f"/playlists/{item_id}/tracks"
+                        data = _spotify_request("GET", endpoint, params={"limit": limit, "offset": offset}, raise_on_auth_error=True)
+                    else:
+                        raise
+                raw_items = data.get("items") or []
+                if not raw_items:
+                    break
+                for entry in raw_items:
+                    if not isinstance(entry, dict):
+                        continue
+                    t = entry.get("item") or entry.get("track")
+                    fmt = _spotify_format_track(t, len(items))
+                    if fmt:
+                        items.append(fmt)
+                if not data.get("next") or len(raw_items) < limit:
+                    break
+                offset += len(raw_items)
+            print(json.dumps({
+                "ok": True,
+                "platform": "spotify",
+                "type": "playlist",
+                "id": item_id,
+                "meta": meta,
+                "total": len(items),
+                "items": items,
+            }, ensure_ascii=False))
+            sys.exit(0)
+        else:
+            al = _spotify_request("GET", f"/albums/{item_id}", raise_on_auth_error=True)
+            imgs = al.get("images") or []
+            cover = str((imgs[0] or {}).get("url") or "") if imgs and isinstance(imgs[0], dict) else ""
+            artists = [str(a.get("name") or "") for a in (al.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+            album_fb = {"name": str(al.get("name") or item_id), "images": imgs}
+            meta = {
+                "id": item_id,
+                "name": str(al.get("name") or item_id),
+                "artists": artists,
+                "cover": cover,
+                "uri": str(al.get("uri") or ""),
+                "external_url": str((al.get("external_urls") or {}).get("spotify") or ""),
+            }
+            items = []
+            tr_page = al.get("tracks") or {}
+            for t in (tr_page.get("items") or []):
+                fmt = _spotify_format_track(t, len(items), album_fallback=album_fb)
+                if fmt:
+                    items.append(fmt)
+            offset = len(items)
+            total_tracks = int(tr_page.get("total") or offset)
+            while offset < total_tracks and len(items) < 500:
+                page = _spotify_request("GET", f"/albums/{item_id}/tracks", params={"limit": 50, "offset": offset}, raise_on_auth_error=True)
+                raw_items = page.get("items") or []
+                if not raw_items:
+                    break
+                for t in raw_items:
+                    fmt = _spotify_format_track(t, len(items), album_fallback=album_fb)
+                    if fmt:
+                        items.append(fmt)
+                offset += len(raw_items)
+            print(json.dumps({
+                "ok": True,
+                "platform": "spotify",
+                "type": "album",
+                "id": item_id,
+                "meta": meta,
+                "total": len(items),
+                "items": items,
+            }, ensure_ascii=False))
+            sys.exit(0)
+    except SpotifyAPIError as e:
+        if e.status == 401:
+            _spotify_not_logged_in(f"Spotify 授权已失效，请重新授权 ({e.message})")
+        _exit_spotify_api_error(e)
+
+
 def print_usage():
     print("""用法: spotify-helper <子命令> [参数...]
 
@@ -930,6 +1325,10 @@ def print_usage():
   idle-resume               从待机断点恢复播放 (支持 SESSION_DELETED 重建)
   check-device              探测目标 Spotify Connect 设备是否在线 (0=在线, 25=离线)
   status                    输出当前凭据与播放状态 JSON
+  collections [playlists|liked_tracks|albums|all]
+                            查询已授权账号的个人歌单/收藏曲目/专辑 (JSON)
+  collection-items <playlist|album> <id>
+                            查询指定歌单或专辑内曲目明细 (JSON)
 
 授权配置命令:
   auth-url <client_id> [redirect_uri]
@@ -967,6 +1366,10 @@ def main():
         cmd_check_device()
     elif cmd == "status":
         cmd_status()
+    elif cmd == "collections":
+        cmd_collections(sys.argv[2:])
+    elif cmd == "collection-items":
+        cmd_collection_items(sys.argv[2:])
     elif cmd == "auth-url":
         if len(sys.argv) < 3:
             log_err("用法: spotify-helper auth-url <client_id> [redirect_uri]")

@@ -30,6 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -401,6 +402,7 @@ def extract_song_meta(s: dict) -> dict | None:
         "mid": mid,
         "title": title,
         "singer": singer,
+        "album": clean_title(album_obj.get("name") or s.get("albumname") or ""),
         "album_mid": album_mid,
         "media_mid": media_mid,
         "duration": dur,
@@ -1508,6 +1510,289 @@ def cmd_status():
     sys.exit(1)
 
 
+def _norm_https(url: str) -> str:
+    u = str(url or "").strip()
+    if u.startswith("http://"):
+        return "https://" + u[len("http://"):]
+    return u
+
+
+def _decode_qq_b64(val, force: bool = False) -> str:
+    s = str(val or "").strip()
+    if not s:
+        return ""
+    if not force:
+        if len(s) < 4 or len(s) % 4 != 0 or not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", s):
+            return clean_title(s)
+    try:
+        raw = base64.b64decode(s, validate=True)
+        decoded = raw.decode("utf-8")
+        if any(ord(ch) < 32 and ch not in "\t\n\r" for ch in decoded):
+            return clean_title(s)
+        return clean_title(decoded)
+    except Exception:
+        return clean_title(s)
+
+
+def _ensure_valid_cred() -> tuple[dict, str, str]:
+    cred = load_cred()
+    if not cred:
+        print(json.dumps({
+            "ok": False, "logged_in": False, "platform": "qqmusic",
+            "code": "not_logged_in",
+            "error": "QQ音乐未登录或 Cookie 尚未配置，请先扫码或导入 Cookie",
+        }, ensure_ascii=False))
+        sys.exit(22)
+    ok, nick, vip_txt = _query_user_info(cred)
+    if not ok:
+        refreshed = _try_refresh_cred(cred)
+        if refreshed:
+            cred = refreshed
+            ok, nick, vip_txt = _query_user_info(cred)
+    if not ok:
+        print(json.dumps({
+            "ok": False, "logged_in": False, "platform": "qqmusic",
+            "code": "not_logged_in",
+            "error": "QQ音乐登录凭据已过期或失效，请重新扫码或更新 Cookie",
+        }, ensure_ascii=False))
+        sys.exit(22)
+    return cred, nick, vip_txt
+
+
+def _fetch_user_created_playlists(cred: dict, nick: str = "") -> list[dict]:
+    uin = str(cred.get("str_musicid") or cred.get("musicid") or "")
+    if not uin:
+        return []
+    res = post_musicu({
+        "created": {
+            "module": "music.musicasset.PlaylistBaseRead",
+            "method": "GetPlaylistByUin",
+            "param": {"uin": uin},
+        },
+    }, cred_override=cred)
+    created = res.get("created") or {}
+    if created.get("code") != 0:
+        return []
+    data = created.get("data") or {}
+    del_tids = {str(x) for x in (data.get("v_delTid") or [])}
+    out: list[dict] = []
+    for p in (data.get("v_playlist") or []):
+        if not isinstance(p, dict):
+            continue
+        tid = str(p.get("tid") or "").strip()
+        if not tid or tid == "0" or tid in del_tids:
+            continue
+        dir_id = p.get("dirId")
+        is_liked = (dir_id == 201)
+        kind = "liked" if is_liked else "created"
+        default_name = "我喜欢" if is_liked else f"歌单 {tid}"
+        name = clean_title(p.get("dirName") or default_name, default_name)
+        cover = _norm_https(p.get("bigpicUrl") or p.get("picUrl") or "")
+        try:
+            track_count = int(p.get("songNum") or 0)
+        except (TypeError, ValueError):
+            track_count = 0
+        out.append({
+            "id": tid,
+            "name": name,
+            "dir_id": dir_id,
+            "track_count": track_count,
+            "play_count": None,
+            "cover": cover,
+            "subscribed": False,
+            "is_liked": is_liked,
+            "kind": kind,
+            "creator": {"id": uin, "nickname": nick or str(cred.get("nick") or uin)},
+            "description": "",
+            "play_cmd": {"cmd": "qqmusic-playlist", "args": [tid, "loop"]},
+        })
+    return out
+
+
+def _fetch_user_order_asset(cred: dict, reqtype: int, sin: int = 0, ein: int = 50) -> tuple[dict, bool]:
+    uin = str(cred.get("str_musicid") or cred.get("musicid") or "")
+    musickey = str(cred.get("musickey") or "")
+    g_tk = hash33(musickey, 5381)
+    cookie = cred_cookie_header(cred)
+    url = (
+        f"https://c6.y.qq.com/fav/fcgi-bin/fcg_get_profile_order_asset.fcg"
+        f"?g_tk={g_tk}&format=json&inCharset=utf-8&outCharset=utf-8&utf8=1&notice=0"
+        f"&platform=yqq.json&needNewCode=0&cid=205360956&userid={urllib.parse.quote(uin)}"
+        f"&reqtype={reqtype}&sin={sin}&ein={ein}"
+    )
+    _, _, _, raw, _ = http_request(
+        url, headers={"Referer": "https://y.qq.com/", "Cookie": cookie}, timeout=10,
+    )
+    was_zlib = False
+    if len(raw) > 7 and raw[:5] == b"\x00\x00\x00\x00\x00" and raw[5] == 0x78:
+        raw = zlib.decompress(raw[5:])
+        was_zlib = True
+    return json.loads(raw.decode("utf-8", errors="replace")), was_zlib
+
+
+def _fetch_user_collected_playlists(cred: dict) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    sin = 0
+    step = 50
+    while len(out) < 500:
+        j, was_zlib = _fetch_user_order_asset(cred, reqtype=3, sin=sin, ein=sin + step)
+        if j.get("code") != 0:
+            break
+        d = j.get("data") or {}
+        cdlist = d.get("cdlist") or []
+        if not cdlist:
+            break
+        for c in cdlist:
+            if not isinstance(c, dict):
+                continue
+            dissid = str(c.get("dissid") or "").strip()
+            if not dissid or dissid in seen:
+                continue
+            seen.add(dissid)
+            name = _decode_qq_b64(c.get("dissname"), force=was_zlib) or f"歌单 {dissid}"
+            nick = _decode_qq_b64(c.get("nickname"), force=was_zlib)
+            creator_uin = str(c.get("uin") or "")
+            cover = _norm_https(c.get("logo") or "")
+            try:
+                track_count = int(c.get("songnum") or 0)
+            except (TypeError, ValueError):
+                track_count = 0
+            try:
+                play_count = int(c.get("listennum") or 0)
+            except (TypeError, ValueError):
+                play_count = 0
+            out.append({
+                "id": dissid,
+                "name": name,
+                "track_count": track_count,
+                "play_count": play_count,
+                "cover": cover,
+                "subscribed": True,
+                "is_liked": False,
+                "kind": "subscribed",
+                "creator": {"id": creator_uin, "nickname": nick},
+                "description": "",
+                "play_cmd": {"cmd": "qqmusic-playlist", "args": [dissid, "loop"]},
+            })
+        if not d.get("has_more") and len(cdlist) < step:
+            break
+        sin += len(cdlist)
+    return out
+
+
+def _fetch_user_collected_albums(cred: dict) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    sin = 0
+    step = 50
+    while len(out) < 500:
+        j, was_zlib = _fetch_user_order_asset(cred, reqtype=2, sin=sin, ein=sin + step)
+        if j.get("code") != 0:
+            break
+        d = j.get("data") or {}
+        alist = d.get("albumlist") or []
+        if not alist:
+            break
+        for a in alist:
+            if not isinstance(a, dict):
+                continue
+            amid = str(a.get("albummid") or "").strip()
+            aid = str(a.get("albumid") or "").strip()
+            item_id = amid or aid
+            if not item_id or item_id in seen:
+                continue
+            seen.add(item_id)
+            name = _decode_qq_b64(a.get("albumname") or a.get("name"), force=was_zlib) or item_id
+            singer = _decode_qq_b64(a.get("singername") or "", force=was_zlib)
+            cover = _norm_https(a.get("picurl") or "") or (_norm_https(song_cover_url(amid)) if amid else "")
+            try:
+                track_count = int(a.get("songnum") or 0)
+            except (TypeError, ValueError):
+                track_count = 0
+            out.append({
+                "id": item_id,
+                "album_id": aid,
+                "name": name,
+                "artists": [singer] if singer else [],
+                "track_count": track_count,
+                "cover": cover,
+                "kind": "album",
+                "play_cmd": {"cmd": "qqmusic-album", "args": [item_id, "loop"]},
+            })
+        if not d.get("has_more") and len(alist) < step:
+            break
+        sin += len(alist)
+    return out
+
+
+def cmd_collections(args: list[str]):
+    ctype = (args[0].strip().lower() if args else "playlists")
+    if ctype not in ("playlists", "albums", "all"):
+        die("用法: qqmusic-helper collections [playlists|albums|all]", 24)
+    cred, nick, vip_txt = _ensure_valid_cred()
+    uin = str(cred.get("str_musicid") or cred.get("musicid") or "")
+    out: dict = {
+        "ok": True,
+        "platform": "qqmusic",
+        "logged_in": True,
+        "account": {"uin": uin, "nickname": nick, "vip_label": vip_txt},
+    }
+    if ctype in ("playlists", "all"):
+        created = _fetch_user_created_playlists(cred, nick=nick)
+        collected = _fetch_user_collected_playlists(cred)
+        merged: list[dict] = []
+        seen_ids: set[str] = set()
+        for item in created + collected:
+            iid = str(item.get("id") or "")
+            if iid and iid not in seen_ids:
+                seen_ids.add(iid)
+                merged.append(item)
+        out["playlists"] = merged
+    if ctype in ("albums", "all"):
+        out["albums"] = _fetch_user_collected_albums(cred)
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def cmd_collection_items(args: list[str]):
+    if len(args) < 2:
+        die("用法: qqmusic-helper collection-items <playlist|album> <id>", 24)
+    itype = args[0].strip().lower()
+    raw = args[1].strip()
+    if itype not in ("playlist", "album"):
+        die("collection-items 仅支持 playlist 或 album", 24)
+    rk, cid = parse_qqmusic_input(raw, prefer_kind=itype)
+    if itype == "playlist":
+        if not cid.isdigit():
+            die(f"歌单 ID 需为数字: {raw}", 24)
+        metas = _fetch_playlist_metas(cid)
+    else:
+        metas = _fetch_album_metas(cid)
+    if metas:
+        save_meta_cache({m["mid"]: m for m in metas})
+    items = []
+    for i, m in enumerate(metas):
+        artists = [x for x in (m.get("singer") or "").split("/") if x]
+        items.append({
+            "index": i,
+            "id": m["mid"],
+            "title": m["title"],
+            "artists": artists,
+            "album": m.get("album") or "",
+            "duration_sec": m.get("duration") or 0,
+            "cover": _norm_https(m.get("cover") or ""),
+            "play_cmd": {"cmd": "qqmusic-song", "args": [m["mid"], "repeat"]},
+        })
+    print(json.dumps({
+        "ok": True,
+        "platform": "qqmusic",
+        "type": itype,
+        "id": cid,
+        "total": len(items),
+        "items": items,
+    }, ensure_ascii=False))
+
+
 def usage():
     sys.stderr.write("""用法: qqmusic-helper <子命令>
   status                            API 与探针健康检查
@@ -1518,6 +1803,8 @@ def usage():
   list search-cache                 输出上次搜索缓存
   search <关键词...>                搜索歌曲 (🔒=受限不可播) 并写缓存
   stream <songmid> [fifo] [时点]     拉流转 s16le PCM 进 FIFO
+  collections [playlists|albums|all] 查询已登录用户的歌单/专辑 (JSON)
+  collection-items <playlist|album> <id> 查询指定歌单或专辑曲目 (JSON)
   login [qq|wx]                     交互式扫码登录
   login-qr [qq|wx]                  生成登录二维码 JSON (管理面板用)
   login-check <key>                 单次轮询扫码状态
@@ -1548,6 +1835,10 @@ def main():
             cmd_search(args)
         elif sub == "stream":
             cmd_stream(args)
+        elif sub == "collections":
+            cmd_collections(args)
+        elif sub == "collection-items":
+            cmd_collection_items(args)
         elif sub == "login":
             cmd_login(args)
         elif sub == "login-qr":

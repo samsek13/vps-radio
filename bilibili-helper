@@ -79,6 +79,57 @@ def get_cookie() -> str:
     return ""
 
 
+def _write_cookie_file(content: str):
+    parent = os.path.dirname(COOKIE_FILE)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{COOKIE_FILE}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content)
+        try:
+            os.chmod(tmp, 0o666)
+        except OSError:
+            pass
+        os.replace(tmp, COOKIE_FILE)
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+        try:
+            with open(COOKIE_FILE, "w", encoding="utf-8") as f:
+                f.write(content)
+            try:
+                os.chmod(COOKIE_FILE, 0o666)
+            except OSError:
+                pass
+        except OSError as e:
+            die(f"写入 Bilibili Cookie 文件失败 ({COOKIE_FILE}): {e}", 23)
+
+
+def _norm_https(url: str) -> str:
+    u = str(url or "").strip()
+    if u.startswith("http://"):
+        return "https://" + u[len("http://"):]
+    return u
+
+
+def _bili_nav(cookie_override: str | None = None) -> dict:
+    h = {
+        "User-Agent": USER_AGENT,
+        "Referer": REFERER,
+    }
+    c = get_cookie() if cookie_override is None else cookie_override
+    if c:
+        h["Cookie"] = c
+    req = urllib.request.Request("https://api.bilibili.com/x/web-interface/nav", headers=h, method="GET")
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        j = json.loads(resp.read().decode("utf-8", errors="replace"))
+    return j.get("data") or {}
+
+
 def http_request(url: str, headers: dict = None, method: str = "GET", timeout: int = 8) -> bytes:
     h = {
         "User-Agent": USER_AGENT,
@@ -323,21 +374,20 @@ def cmd_list_video(args: list[str]):
             print(f"{bvid}:{p['cid']} {title}")
 
 
-def cmd_list_fav(args: list[str]):
-    if not args:
-        die("用法: bilibili-helper list fav <收藏夹ID或链接>", 24)
-    raw = args[0].strip().strip("'\"")
+def _extract_fav_id(raw: str) -> str:
+    raw = str(raw or "").strip().strip("'\"")
     m_fid = re.search(r"(?:fid=|media_id=|ml|favorites/)(\d+)", raw)
     if m_fid:
-        fid = m_fid.group(1)
-    else:
-        m_num = re.search(r"\b(\d+)\b", raw)
-        if m_num:
-            fid = m_num.group(1)
-        else:
-            die(f"无法识别收藏夹 ID: {raw}", 24)
+        return m_fid.group(1)
+    m_num = re.search(r"\b(\d+)\b", raw)
+    if m_num:
+        return m_num.group(1)
+    return ""
 
+
+def _fetch_fav_items(fid: str) -> tuple[dict, list[dict]]:
     all_medias = []
+    info = {}
     pn = 1
     while True:
         url = f"https://api.bilibili.com/x/v3/fav/resource/list?media_id={fid}&pn={pn}&ps=40"
@@ -347,19 +397,29 @@ def cmd_list_fav(args: list[str]):
             if pn == 1:
                 die(f"读取收藏夹失败: {data.get('message')} (fid={fid})", 22)
             break
-
-        medias = data.get("data", {}).get("medias", [])
+        d = data.get("data") or {}
+        if not info and isinstance(d.get("info"), dict):
+            info = d.get("info") or {}
+        medias = d.get("medias") or []
         if not medias:
             if pn == 1:
                 die("收藏夹为空或为私密收藏夹 (私密收藏夹需在 Cookie 文件中配置 SESSDATA)", 22)
             break
-
         all_medias.extend(medias)
-        has_more = data.get("data", {}).get("has_more", False)
+        has_more = d.get("has_more", False)
         if not has_more or len(medias) < 40 or pn >= 25:
             break
         pn += 1
+    return info, all_medias
 
+
+def cmd_list_fav(args: list[str]):
+    if not args:
+        die("用法: bilibili-helper list fav <收藏夹ID或链接>", 24)
+    fid = _extract_fav_id(args[0])
+    if not fid:
+        die(f"无法识别收藏夹 ID: {args[0]}", 24)
+    _, all_medias = _fetch_fav_items(fid)
     for item in all_medias:
         bvid = item.get("bvid")
         title = clean_title(item.get("title"))
@@ -367,24 +427,17 @@ def cmd_list_fav(args: list[str]):
         print(f"{bvid} {title}")
 
 
-def cmd_list_season(args: list[str]):
-    if not args:
-        die("用法: bilibili-helper list season <合集ID或链接> [mid]", 24)
-    raw = args[0].strip().strip("'\"")
-
-    # 提取 mid (若有)
-    mid = args[1].strip().strip("'\"") if len(args) > 1 and args[1].strip().strip("'\"").isdigit() else "0"
+def _extract_season_ids(raw: str, mid_arg: str = "0") -> tuple[str, str]:
+    raw = str(raw or "").strip().strip("'\"")
+    mid = mid_arg.strip().strip("'\"") if str(mid_arg or "").strip().strip("'\"").isdigit() else "0"
     if mid == "0":
         m_mid = re.search(r"space\.bilibili\.com/(\d+)", raw)
         if m_mid:
             mid = m_mid.group(1)
-
-    # 提取 season_id / series_id
     m_sid = re.search(r"(?:season_id=|sid=|series_id=|series/)(\d+)", raw)
     if m_sid:
         season_id = m_sid.group(1)
     else:
-        # 没有显式 key 时，提取数字，注意避开 mid
         nums = re.findall(r"\b(\d+)\b", raw)
         candidates = [n for n in nums if n != mid]
         if candidates:
@@ -393,7 +446,10 @@ def cmd_list_season(args: list[str]):
             season_id = nums[0]
         else:
             die(f"无法识别合集 ID: {raw}", 24)
+    return season_id, mid
 
+
+def _fetch_season_archives(season_id: str, mid: str = "0") -> list[dict]:
     all_archives = []
     # 策略 1: 尝试合集接口 seasons_archives_list (支持分页取全)
     page = 1
@@ -448,8 +504,15 @@ def cmd_list_season(args: list[str]):
 
     if not all_archives:
         die(f"合集为空或不存在 (season_id={season_id}, mid={mid})", 22)
+    return all_archives
 
-    for arc in all_archives:
+
+def cmd_list_season(args: list[str]):
+    if not args:
+        die("用法: bilibili-helper list season <合集ID或链接> [mid]", 24)
+    mid_arg = args[1] if len(args) > 1 else "0"
+    season_id, mid = _extract_season_ids(args[0], mid_arg=mid_arg)
+    for arc in _fetch_season_archives(season_id, mid=mid):
         bvid = arc.get("bvid")
         title = clean_title(arc.get("title"))
         print(f"{bvid} {title}")
@@ -693,6 +756,245 @@ def cmd_stream(args: list[str]):
             sys.exit(ret if ret != 0 else 22)
 
 
+def cmd_login_status():
+    c = get_cookie()
+    if not c:
+        print("未配置 Bilibili Cookie (当前为匿名模式，仅可播公开视频与公开收藏夹)")
+        sys.exit(1)
+    try:
+        nav = _bili_nav(c)
+    except Exception as e:
+        print(f"校验 Bilibili 登录态失败: {e}")
+        sys.exit(1)
+    if nav.get("isLogin") and nav.get("mid"):
+        uname = clean_title(nav.get("uname") or str(nav.get("mid")))
+        print(f"已登录: {uname} (mid={nav.get('mid')})")
+        sys.exit(0)
+    print("Bilibili Cookie 已失效或未包含有效登录态")
+    sys.exit(1)
+
+
+def cmd_cookie_set(args: list[str]):
+    cookie = " ".join(args).strip().strip("'\"")
+    if not cookie:
+        die("Cookie 不能为空", 24)
+    if "SESSDATA=" not in cookie:
+        die("Cookie 必须包含 SESSDATA 字段", 24)
+    try:
+        nav = _bili_nav(cookie_override=cookie)
+    except Exception as e:
+        die(f"校验 Bilibili Cookie 网络失败: {e}", 23)
+    if not (nav.get("isLogin") and nav.get("mid")):
+        die("提供的 Bilibili Cookie 无效或已过期（未通过登录态校验）", 24)
+    _write_cookie_file(cookie + "\n")
+    uname = clean_title(nav.get("uname") or str(nav.get("mid")))
+    print(f"已登录: {uname} (mid={nav.get('mid')})")
+
+
+def cmd_cookie_clear():
+    if os.path.exists(COOKIE_FILE):
+        _write_cookie_file("")
+    print("已清除 Bilibili Cookie")
+
+
+def _bili_require_login() -> dict:
+    c = get_cookie()
+    nav = {}
+    if c:
+        try:
+            nav = _bili_nav(c)
+        except Exception as e:
+            die(f"请求 Bilibili 登录信息失败: {e}", 23)
+    if not (c and nav.get("isLogin") and nav.get("mid")):
+        print(json.dumps({
+            "ok": False, "logged_in": False, "platform": "bilibili",
+            "code": "not_logged_in",
+            "error": "Bilibili 未登录或 Cookie 已失效，请先配置含 SESSDATA 的 Cookie",
+        }, ensure_ascii=False))
+        sys.exit(22)
+    return nav
+
+
+def _fetch_created_favs(mid: int | str) -> list[dict]:
+    url = f"https://api.bilibili.com/x/v3/fav/folder/created/list-all?up_mid={mid}"
+    j = json.loads(http_request(url, timeout=8).decode("utf-8", errors="replace"))
+    if j.get("code") != 0:
+        raise RuntimeError(f"获取创建收藏夹失败: {j.get('message')} (code={j.get('code')})")
+    out: list[dict] = []
+    for it in ((j.get("data") or {}).get("list") or []):
+        if not isinstance(it, dict):
+            continue
+        fid = str(it.get("id") or "").strip()
+        if not fid:
+            continue
+        attr = int(it.get("attr") or 0)
+        is_private = bool((attr >> 1) & 1)
+        out.append({
+            "id": fid,
+            "name": clean_title(it.get("title") or f"收藏夹 {fid}"),
+            "track_count": int(it.get("media_count") or 0),
+            "cover": _norm_https(it.get("cover") or ""),
+            "subscribed": False,
+            "is_liked": False,
+            "is_private": is_private,
+            "kind": "created",
+            "item_kind": "fav",
+            "creator": {"id": str(mid), "nickname": ""},
+            "play_cmd": {"cmd": "bilibili-fav", "args": [fid, "loop"]},
+        })
+    return out
+
+
+def _fetch_collected_favs(mid: int | str) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    pn = 1
+    while pn <= 10:
+        url = f"https://api.bilibili.com/x/v3/fav/folder/collected/list?up_mid={mid}&pn={pn}&ps=40&platform=web"
+        j = json.loads(http_request(url, timeout=8).decode("utf-8", errors="replace"))
+        if j.get("code") != 0:
+            break
+        d = j.get("data") or {}
+        lst = d.get("list") or []
+        if not lst:
+            break
+        for it in lst:
+            if not isinstance(it, dict):
+                continue
+            fid = str(it.get("id") or "").strip()
+            itype = int(it.get("type") or 11)
+            item_kind = "season" if itype == 21 else "fav"
+            dedup_key = f"{item_kind}:{fid}"
+            if not fid or dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            upper = it.get("upper") if isinstance(it.get("upper"), dict) else {}
+            upper_mid = str(upper.get("mid") or "")
+            upper_name = clean_title(upper.get("name") or "")
+            if item_kind == "season":
+                target = f"https://space.bilibili.com/{upper_mid}/lists?sid={fid}" if upper_mid else fid
+                play_cmd = {"cmd": "bilibili-season", "args": [target, "loop"]}
+            else:
+                play_cmd = {"cmd": "bilibili-fav", "args": [fid, "loop"]}
+            out.append({
+                "id": fid,
+                "name": clean_title(it.get("title") or f"收藏 {fid}"),
+                "track_count": int(it.get("media_count") or 0),
+                "cover": _norm_https(it.get("cover") or ""),
+                "subscribed": True,
+                "is_liked": False,
+                "is_private": False,
+                "kind": "subscribed",
+                "item_kind": item_kind,
+                "upper_mid": upper_mid,
+                "creator": {"id": upper_mid, "nickname": upper_name},
+                "play_cmd": play_cmd,
+            })
+        if not d.get("has_more") or len(lst) < 40:
+            break
+        pn += 1
+    return out
+
+
+def cmd_collections(args: list[str]):
+    ctype = (args[0].strip().lower() if args else "favs")
+    if ctype == "playlists":
+        ctype = "favs"
+    if ctype not in ("favs", "collected", "all"):
+        die("用法: bilibili-helper collections [favs|collected|all]", 24)
+    nav = _bili_require_login()
+    mid = nav.get("mid")
+    uname = clean_title(nav.get("uname") or str(mid))
+    account = {
+        "mid": str(mid),
+        "nickname": uname,
+        "avatar": _norm_https(nav.get("face") or ""),
+    }
+    created = _fetch_created_favs(mid) if ctype in ("favs", "all") else []
+    for item in created:
+        item["creator"]["nickname"] = uname
+    collected = _fetch_collected_favs(mid)
+    out: dict = {
+        "ok": True,
+        "platform": "bilibili",
+        "logged_in": True,
+        "account": account,
+    }
+    if ctype == "collected":
+        out["collected"] = collected
+    elif ctype == "favs":
+        out["favs"] = created + collected
+    else:
+        out["favs"] = created + collected
+        out["collected"] = collected
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def cmd_collection_items(args: list[str]):
+    if len(args) < 2:
+        die("用法: bilibili-helper collection-items <fav|season> <id> [mid]", 24)
+    itype = args[0].strip().lower()
+    raw = args[1].strip()
+    mid_arg = args[2].strip() if len(args) > 2 else "0"
+    if itype == "fav":
+        fid = _extract_fav_id(raw)
+        if not fid:
+            die(f"无法识别收藏夹 ID: {raw}", 24)
+        info, medias = _fetch_fav_items(fid)
+        items = []
+        for i, it in enumerate(medias):
+            bvid = str(it.get("bvid") or "").strip()
+            if not bvid:
+                continue
+            upper = it.get("upper") if isinstance(it.get("upper"), dict) else {}
+            up_name = clean_title(upper.get("name") or "")
+            items.append({
+                "index": i,
+                "id": bvid,
+                "title": clean_title(it.get("title") or bvid),
+                "artists": [up_name] if up_name else [],
+                "album": "",
+                "duration_sec": int(it.get("duration") or 0),
+                "cover": _norm_https(it.get("cover") or ""),
+                "play_cmd": {"cmd": "bilibili-video", "args": [bvid, "repeat"]},
+            })
+        meta = {
+            "id": fid,
+            "name": clean_title(info.get("title") or f"收藏夹 #{fid}"),
+            "track_count": int(info.get("media_count") or len(items)),
+            "cover": _norm_https(info.get("cover") or ""),
+        }
+        print(json.dumps({
+            "ok": True, "platform": "bilibili", "type": "fav", "id": fid,
+            "meta": meta, "total": len(items), "items": items,
+        }, ensure_ascii=False))
+    elif itype == "season":
+        season_id, mid = _extract_season_ids(raw, mid_arg=mid_arg)
+        arcs = _fetch_season_archives(season_id, mid=mid)
+        items = []
+        for i, arc in enumerate(arcs):
+            bvid = str(arc.get("bvid") or "").strip()
+            if not bvid:
+                continue
+            items.append({
+                "index": i,
+                "id": bvid,
+                "title": clean_title(arc.get("title") or bvid),
+                "artists": [],
+                "album": "",
+                "duration_sec": int(arc.get("duration") or 0),
+                "cover": _norm_https(arc.get("pic") or ""),
+                "play_cmd": {"cmd": "bilibili-video", "args": [bvid, "repeat"]},
+            })
+        print(json.dumps({
+            "ok": True, "platform": "bilibili", "type": "season", "id": season_id,
+            "meta": {"id": season_id, "mid": mid, "name": f"合集 #{season_id}", "track_count": len(items)},
+            "total": len(items), "items": items,
+        }, ensure_ascii=False))
+    else:
+        die("collection-items 仅支持 fav 或 season", 24)
+
+
 def main():
     if len(sys.argv) < 2:
         print("bilibili-helper — Bilibili 音源辅助工具")
@@ -703,6 +1005,11 @@ def main():
         print("  bilibili-helper list search-cache             输出上次搜索缓存")
         print("  bilibili-helper search <关键词...>            搜索单曲视频")
         print("  bilibili-helper stream <bvid[:cid]> [fifo]    提取音频推流至 FIFO")
+        print("  bilibili-helper login-status                  查看当前 Cookie 登录态")
+        print("  bilibili-helper cookie-set '<Cookie串>'       保存并校验 SESSDATA Cookie")
+        print("  bilibili-helper cookie-clear                  清除已配置 Cookie")
+        print("  bilibili-helper collections [favs|collected|all] 查询用户收藏夹与合集 (JSON)")
+        print("  bilibili-helper collection-items <fav|season> <id> [mid] 查询内容明细 (JSON)")
         sys.exit(0)
 
     sub = sys.argv[1]
@@ -726,6 +1033,16 @@ def main():
         cmd_search(args)
     elif sub == "stream":
         cmd_stream(args)
+    elif sub == "login-status":
+        cmd_login_status()
+    elif sub == "cookie-set":
+        cmd_cookie_set(args)
+    elif sub == "cookie-clear":
+        cmd_cookie_clear()
+    elif sub == "collections":
+        cmd_collections(args)
+    elif sub == "collection-items":
+        cmd_collection_items(args)
     else:
         die(f"未知命令: {sub}", 24)
 

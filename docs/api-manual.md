@@ -77,7 +77,7 @@
 | `audio` | `volume`, `speed`, `bridge` | 总线实时音量倍率调整、播放倍速调整、曲目桥接模式与参数调整 |
 | `library` | `library_upload`, `library_delete` | 上传本地音频至媒体库、删除媒体库文件 |
 | `playlist` | `playlist_create`, `playlist_delete`, `playlist_rename`, `playlist_add`, `playlist_remove`, `playlist_move`, `playlist_reorder`, `playlist_clear`, `playlist_import` | JAM 跨源播放列表增删改排序 |
-| `auth` | `netease_login`, `qqmusic_login`, `qqmusic_logout`, `spotify_auth` | 平台扫码/Cookie/OAuth 登录与登出（不含凭据原文） |
+| `auth` | `netease_login`, `netease_logout`, `qqmusic_login`, `qqmusic_logout`, `bilibili_login`, `bilibili_logout`, `xiaohongshu_cookie`, `xiaohongshu_logout`, `spotify_auth` | 平台扫码/Cookie/OAuth 登录与登出（不含凭据原文） |
 
 #### 响应示例（`200 application/json`）
 
@@ -246,7 +246,7 @@ curl -s -u admin:<密码> \
 - 服务活性：`radiod`, `mediamtx`, `caddy`, `ncm-api`（布尔）
 - 音频状态：`volume`, `speed`, `bridge`（配置与实时双卡座状态）, `paused`, `paused_sec`, `listeners`, `_now`
 - 当前音源与进度：`source`（`{name, dir, file, idx, total, order, ts}`）, `progress`
-- 登录与授权状态：`netease_logged_in`, `qqmusic_logged_in`, `spotify_auth_ready`
+- 登录与授权状态：`netease_logged_in`, `qqmusic_logged_in`, `xiaohongshu_cookie_configured`, `bilibili_cookie_configured`, `spotify_auth_ready`
 - 最近一次 `radiod` 回执：`last_cmd`（`{ts, status, text}`）
 
 ### 4.2 `POST /api/command`
@@ -308,8 +308,10 @@ curl -s -u admin:<密码> \
 - `/api/qqmusic-search`
 
 ### 6.2 平台状态与登录接口
-- `GET /api/netease-status` / `GET /api/netease-login-qr`（PNG + `X-QR-Key` 头） / `GET /api/netease-login-check?key=<unikey>`
+- `GET /api/netease-status` / `GET /api/netease-login-qr`（PNG + `X-QR-Key` 头） / `GET /api/netease-login-check?key=<unikey>` / `POST /api/netease-login-cookie`（`{"cookie": "..."}`） / `POST /api/netease-logout`
 - `GET /api/qqmusic-status` / `GET /api/qqmusic-login-qr?type=qq|wx` / `GET /api/qqmusic-login-check?key=<key>` / `POST /api/qqmusic-login-cookie`（`{"cookie": "..."}`） / `POST /api/qqmusic-logout`
+- `GET /api/bilibili-status` / `POST /api/bilibili-cookie`（`{"cookie": "..."}`） / `POST /api/bilibili-logout`
+- `GET /api/xiaohongshu-status` / `POST /api/xiaohongshu-cookie`（`{"cookie": "..."}`） / `POST /api/xiaohongshu-logout`
 - `GET /api/soundcloud-status`
 - `POST /api/spotify-auth`（`action`: `"url"` | `"exchange"` | `"set"`）
 
@@ -510,3 +512,234 @@ curl -s -X POST -u admin:<密码> \
 3. **防御性访问新增对象**：使用可选链读取 `data?.dj?.active_bpm` 与 `data?.dj?.dj_plan?.reason_text`，并在 `dj_plan === null` 时回退到常规“即将播放”状态。
 4. **理解智能排歌的冷启动特性**：`dj_order: true` 依赖服务端 `/var/lib/radiod/dj_cache.sqlite` 中积累的 `v2` 特征缓存，新歌单会在播放过程中逐步沉淀分析结果，效果随覆盖率提升而变好。
 5. **遵守静默调试规范**：接入调试阶段请仅调用只读接口（`/np`、`/api/status`）；对线上服务验证 `POST /api/bridge`、`POST /api/command` 等写接口时务必避开高峰收听时段或先在测试/mock 环境完成校验。
+
+---
+
+## 9. 平台个人收藏与歌单查看 API（需认证 + 平台 Cookie / OAuth）
+
+当服务端已通过扫码、OAuth 或 Cookie 导入接口配置某音源平台的登录凭据时，API 调用方可通过以下**只读端点**查看该账号下的**收藏歌单、自建歌单、我喜欢的音乐、推荐歌单、已订阅播客、收藏专辑、收藏歌手、收藏夹与曲目明细**。
+
+### 9.1 `GET /api/collections` — 平台收藏能力与登录态总览
+
+#### 查询参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `verify` | bool | `false` | 传 `1` / `true` 时实时向各已配置平台发起账号状态校验；默认仅读取本地凭据文件状态，零外网开销 |
+
+#### 响应示例（`200 application/json`）
+
+```json
+{
+  "ok": true,
+  "verified": false,
+  "platforms": {
+    "netease": {
+      "label": "网易云音乐",
+      "cookie_configured": true,
+      "logged_in": true,
+      "types": ["playlists", "recommend_playlists", "daily", "podcasts", "albums", "artists", "recent", "cloud", "all"],
+      "endpoint": "/api/collections/netease",
+      "items_endpoint": "/api/collections/netease/items"
+    },
+    "qqmusic": {
+      "label": "QQ音乐",
+      "cookie_configured": true,
+      "logged_in": true,
+      "types": ["playlists", "albums", "all"],
+      "endpoint": "/api/collections/qqmusic",
+      "items_endpoint": "/api/collections/qqmusic/items"
+    },
+    "spotify": {
+      "label": "Spotify",
+      "cookie_configured": true,
+      "logged_in": true,
+      "types": ["playlists", "liked_tracks", "albums", "all"],
+      "endpoint": "/api/collections/spotify",
+      "items_endpoint": "/api/collections/spotify/items"
+    },
+    "bilibili": {
+      "label": "哔哩哔哩",
+      "cookie_configured": false,
+      "logged_in": false,
+      "types": ["favs", "collected", "all"],
+      "endpoint": "/api/collections/bilibili",
+      "items_endpoint": "/api/collections/bilibili/items"
+    }
+  }
+}
+```
+
+---
+
+### 9.2 `GET /api/collections/<platform>` — 获取平台个人收藏列表
+
+`<platform>` 支持：`netease` \| `qqmusic` \| `spotify` \| `bilibili`。
+
+#### 查询参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `type` | string | `playlists`（`bilibili` 默认 `favs`） | 分类名，见下方各平台支持矩阵；均支持 `all` 返回聚合摘要 |
+| `scope` | string | `all` | 针对歌单/收藏夹的子过滤：`all` \| `subscribed`（仅收藏） \| `created`（仅自建，含我喜欢） \| `liked`（仅「我喜欢」） |
+| `q` | string | — | 关键字模糊过滤（不区分大小写，匹配歌单名、标题、创建者、歌手、分类等，上限 128 字符） |
+| `limit` | int | `100` | 单页返回条数，范围 `1 ~ 500` |
+| `offset` | int | `0` | 分页偏移量，`>= 0` |
+| `refresh` | bool | `false` | 传 `1` / `true` 绕过服务端 30 秒内存 TTL 缓存 |
+
+#### 各平台支持的 `type` 清单
+
+| `platform` | 支持的 `type` | 说明 |
+|------------|---------------|------|
+| `netease` | `playlists`（默认） | 用户全部歌单（通过 `subscribed` 与 `is_liked` 区分收藏歌单、创建歌单与「我喜欢的音乐」） |
+| `netease` | `recommend_playlists` | 每日推荐歌单 |
+| `netease` | `daily` | 每日推荐歌曲（30 首） |
+| `netease` | `podcasts` | 已订阅播客电台（优先直连明文接口，失败自动回退 `ncm-api`） |
+| `netease` | `albums` | 已收藏专辑 |
+| `netease` | `artists` | 已关注歌手 |
+| `netease` | `recent` / `cloud` | 最近播放单曲 / 音乐云盘（经 `ncm-api` 容器读取，容器离线时优雅返回 `warning`） |
+| `netease` | `all` | 一次性聚合返回 `playlists`、`recommend_playlists`、`podcasts`、`albums`、`artists` |
+| `qqmusic` | `playlists`（默认） | 自建歌单（含「我喜欢」）+ 收藏歌单（自动解压并解码接口字段） |
+| `qqmusic` | `albums` | 收藏专辑 |
+| `qqmusic` | `all` | 聚合返回 `playlists` 与 `albums` |
+| `spotify` | `playlists`（默认） | 账号下的自建与收藏歌单（基于 `owner.id != me.id` 识别 `subscribed`） |
+| `spotify` | `liked_tracks` / `albums` | 我喜欢的单曲 / 收藏专辑（需 OAuth 含 `user-library-read`；旧授权缺少该 scope 时返回 `200` + `scope_required` 提示与空数组） |
+| `spotify` | `all` | 聚合返回 `playlists`、`liked_tracks`、`albums` |
+| `bilibili` | `favs`（默认，兼容别名 `playlists`） | 用户创建的收藏夹 + 收藏的收藏夹与订阅合集 |
+| `bilibili` | `collected` | 仅收藏的收藏夹与订阅合集 |
+| `bilibili` | `all` | 聚合返回 `favs` 与 `collected` |
+
+#### 响应示例（`GET /api/collections/netease?scope=subscribed&limit=2`）
+
+```json
+{
+  "ok": true,
+  "platform": "netease",
+  "type": "playlists",
+  "scope": "subscribed",
+  "logged_in": true,
+  "account": {
+    "uid": 106580332,
+    "nickname": "samsek",
+    "vip_type": 0,
+    "vip_label": "无会员",
+    "avatar": "https://..."
+  },
+  "total": 27,
+  "limit": 2,
+  "offset": 0,
+  "has_more": true,
+  "counts": {
+    "total": 47,
+    "created": 20,
+    "subscribed": 27,
+    "liked": 1
+  },
+  "items": [
+    {
+      "id": "18201922722",
+      "name": "Its my house",
+      "subscribed": true,
+      "is_liked": false,
+      "kind": "subscribed",
+      "special_type": 0,
+      "track_count": 423,
+      "play_count": 157,
+      "cover": "https://...",
+      "creator": {
+        "id": "123456",
+        "nickname": "dada0532"
+      },
+      "description": "",
+      "play_cmd": {
+        "cmd": "netease-playlist",
+        "args": ["18201922722", "loop"]
+      }
+    }
+  ]
+}
+```
+
+> **提示**：除 Spotify 由手机/桌面客户端控制切歌（`play_cmd: null`，附带 `uri` 与 `external_url`）外，其余平台的歌单、专辑、播客、收藏夹及单曲条目均返回可直接提交给 `POST /api/command` 的 `play_cmd` 对象。
+
+---
+
+### 9.3 `GET /api/collections/<platform>/items` — 查看歌单/专辑/收藏夹曲目明细
+
+#### 查询参数
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `type` | string | 平台默认 | `netease`: `playlist` \| `album` \| `podcast` \| `daily` \| `fm`；`qqmusic`: `playlist` \| `album`；`spotify`: `playlist` \| `album`；`bilibili`: `fav` \| `season` |
+| `id` | string | 必填（`daily`/`fm` 可省略） | 歌单/专辑/播客/收藏夹/合集 ID |
+| `mid` | string | — | 仅 `bilibili` `type=season` 时可选传 UP 主 `mid` |
+| `q` | string | — | 曲目关键字筛选 |
+| `limit` | int | `100` | 返回条数（`1 ~ 500`） |
+| `offset` | int | `0` | 分页偏移量（支持对超过 1000 首的网易云歌单深分页） |
+
+#### 响应示例（`200 application/json`）
+
+```json
+{
+  "ok": true,
+  "platform": "qqmusic",
+  "type": "playlist",
+  "id": "8513956839",
+  "meta": {},
+  "total": 417,
+  "limit": 2,
+  "offset": 0,
+  "has_more": true,
+  "items": [
+    {
+      "index": 0,
+      "id": "0039MnYb0qxYhV",
+      "title": "晴天",
+      "artists": ["周杰伦"],
+      "album": "叶惠美",
+      "duration_sec": 269,
+      "cover": "https://y.gtimg.cn/music/photo_new/T002R500x500M000000MkjYN19m0yN.jpg",
+      "play_cmd": {
+        "cmd": "qqmusic-song",
+        "args": ["0039MnYb0qxYhV", "repeat"]
+      }
+    }
+  ]
+}
+```
+
+---
+
+### 9.4 错误码约定与 `curl` 示例
+
+| HTTP 状态码 | 含义 | 说明 |
+|-------------|------|------|
+| `401` | 管理员认证失败 | 仅当内层 `Authorization: Bearer <admin_token>` 缺失或错误时返回 |
+| `412` | 平台未登录 / Cookie 失效 | 返回 `{"ok": false, "logged_in": false, "platform": "...", "code": "not_logged_in", "error": "..."}`；不会误触发管理端 401 |
+| `400` | 参数错误 | 非法 `type` / `scope` / `limit` / `offset` / 缺少 `id` / Cookie 格式无效 |
+| `404` | 未知平台或路径 | 不在 `netease` / `qqmusic` / `spotify` / `bilibili` 范围内 |
+| `502` | 上游请求失败 | 平台接口超时或响应异常 |
+
+```bash
+# 1. 查看所有平台凭据与收藏支持状态
+curl -s -u admin:<密码> \
+  "https://jam.yashixiang.top/admin/api/collections" | jq
+
+# 2. 查看网易云收藏歌单（仅看收藏，不含自建）
+curl -s -u admin:<密码> \
+  "https://jam.yashixiang.top/admin/api/collections/netease?scope=subscribed&limit=20" | jq
+
+# 3. 关键字搜索 QQ音乐个人歌单（支持自建与收藏）
+curl -s -u admin:<密码> \
+  "https://jam.yashixiang.top/admin/api/collections/qqmusic?q=Disco" | jq
+
+# 4. 查看网易云大歌单第 1001~1020 首曲目
+curl -s -u admin:<密码> \
+  "https://jam.yashixiang.top/admin/api/collections/netease/items?type=playlist&id=129434402&offset=1000&limit=20" | jq
+
+# 5. 导入网易云 Cookie（日志不记录明文 Cookie）
+curl -s -X POST -u admin:<密码> \
+  -H "Content-Type: application/json" \
+  -d '{"cookie":"MUSIC_U=...; __csrf=..."}' \
+  "https://jam.yashixiang.top/admin/api/netease-login-cookie" | jq
+```

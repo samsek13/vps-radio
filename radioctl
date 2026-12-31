@@ -8,7 +8,10 @@
 #   radioctl file <绝对路径> [时点]        # 切到本地音频文件 (单曲无限循环，支持指定起始时点)
 #   radioctl folder [目录] [repeat|loop|seq|shuffle]  # 文件夹循环播放 (默认媒体库, 默认列表循环)
 #   radioctl netease login                # 网易云扫码登录 (二维码打终端)
+#   radioctl netease login-cookie <Cookie> # 网易云导入 Cookie 登录
+#   radioctl netease logout               # 网易云退出登录并清空 Cookie
 #   radioctl netease status               # 网易云登录态 (昵称/VIP)
+#   radioctl netease playlists            # 列出我创建与我收藏的网易云歌单
 #   radioctl netease song <歌曲id或链接> [模式] # 网易云单曲点播
 #   radioctl netease playlist <歌单id或分享链接/文字> [模式]   # 网易云歌单循环
 #   radioctl netease album <专辑id或分享链接/文字> [模式]       # 网易云专辑循环
@@ -30,6 +33,8 @@
 #   radioctl soundcloud play <序号> [模式] # 播放上次搜索结果的第 n 首 (默认单曲循环)
 #   radioctl bilibili video <BV或链接> [p] [模式] # B站单视频或分P
 #   radioctl bilibili fav <收藏夹id或链接> [模式] # B站公开收藏夹循环
+#   radioctl bilibili favs                # 列出已登录账号的创建/收藏夹及合集 (需 Cookie)
+#   radioctl bilibili cookie [set <cookie>|clear|status] # 管理可选 B站 Cookie
 #   radioctl bilibili season <合集id或链接> [模式] # B站UP主合集循环
 #   radioctl bilibili search <关键词>     # B站视频搜索 (编号列表)
 #   radioctl bilibili play <序号> [模式]  # 播放上次B站搜索结果的第 n 首
@@ -59,6 +64,7 @@
 #   radioctl qqmusic play <序号> [模式]   # 播放上次 QQ音乐搜索结果的第 n 首
 #   radioctl qqmusic login [qq|wx]       # QQ音乐扫码登录 (支持 QQ/微信，解锁 VIP)
 #   radioctl qqmusic login-status|status # 检查 QQ音乐登录态与接口健康
+#   radioctl qqmusic playlists            # 列出我创建与收藏的 QQ音乐歌单 (需登录)
 #   radioctl xiaohongshu [链接/文案/ID] [模式] # 小红书 / RedNote 视频智能点播 (免登录匿名主路)
 #   radioctl xiaohongshu video <链接/文案/ID> [模式] # 小红书单视频点播 (默认 repeat)
 #   radioctl xiaohongshu user <主页链接/ID> [模式]   # 小红书博主主页视频循环 (需可选 Cookie)
@@ -100,7 +106,7 @@ XHS_HELPER="/usr/local/bin/xiaohongshu-helper"
 PLAYLIST_HELPER="/usr/local/bin/jam-playlist-helper"
 SPOTIFY_HELPER="/usr/local/bin/spotify-helper"
 
-usage() { sed -n '2,69p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,81p' "$0"; exit "${1:-0}"; }
 
 audit_log_cli() {
     local line="${1:-}"
@@ -477,7 +483,13 @@ print(f"{m} {d:g}s{extra}")
         sub="${2:-}"; shift 2
         case "$sub" in
             login)  exec "$NETEASE_HELPER" login ;;
+            login-cookie)
+                [ $# -ge 1 ] || { echo "用法: radioctl netease login-cookie '<Cookie串>'" >&2; exit 1; }
+                exec "$NETEASE_HELPER" login-cookie "$*"
+                ;;
+            logout) exec "$NETEASE_HELPER" logout ;;
             status) exec "$NETEASE_HELPER" login-status ;;
+            playlists) exec "$NETEASE_HELPER" playlists ;;
             fm)     send "switch-to-netease fm" ;;
             daily)  send "switch-to-netease daily" ;;
             playlist|album)
@@ -692,7 +704,7 @@ if m_id: print(m_id.group(1)); sys.exit(0)
                 echo "播客 #$id ($name): $n 期 ($ord), 切换中..."
                 send "switch-to-netease podcast $id $ord"
                 ;;
-            *) echo "用法: radioctl netease login|status|playlist <id>|album <id>|podcast [id]|program <id>|song <id>|fm|daily|search <关键词>|play <序号>|podcast-search <关键词>|podcast-play <序号>" >&2; exit 1 ;;
+            *) echo "用法: radioctl netease login|login-cookie|logout|status|playlists|playlist <id>|album <id>|podcast [id]|program <id>|song <id>|fm|daily|search <关键词>|play <序号>|podcast-search <关键词>|podcast-play <序号>" >&2; exit 1 ;;
         esac
         ;;
     soundcloud)
@@ -828,7 +840,43 @@ if m_id: print(m_id.group(1)); sys.exit(0)
                 [ "$idx" -le "$total" ] || { echo "序号超范围 (共 $total 条)" >&2; exit 1; }
                 send "switch-to-bilibili search $(( idx - 1 )) $ord"
                 ;;
-            *) echo "用法: radioctl bilibili video <BV/链接> [p]|fav <id/链接>|season <id/链接>|search <关键词>|play <序号>" >&2; exit 1 ;;
+            favs|playlists)
+                "$BILI_HELPER" collections favs | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+acc = d.get("account") or {}
+items = d.get("favs") or []
+who = acc.get("nickname") or acc.get("mid") or "?"
+print(f"B站个人收藏 ({who} · 共 {len(items)} 项):")
+for i, it in enumerate(items, 1):
+    ik = it.get("item_kind")
+    tag = "[收藏合集]" if ik == "season" else ("[私密]" if it.get("is_private") else ("[收藏]" if it.get("subscribed") else "[创建]"))
+    nm = it.get("name") or it.get("id") or ""
+    tc = it.get("track_count", 0)
+    iid = it.get("id") or ""
+    print(f"{i:3d}. {nm} {tag} ({tc}首) — id: {iid}")
+'
+                ;;
+            cookie)
+                act="${1:-status}"
+                case "$act" in
+                    set)
+                        shift || true
+                        [ $# -ge 1 ] || { echo "用法: radioctl bilibili cookie set '<Cookie串>'" >&2; exit 1; }
+                        exec "$BILI_HELPER" cookie-set "$*"
+                        ;;
+                    clear|logout)
+                        exec "$BILI_HELPER" cookie-clear
+                        ;;
+                    status|"")
+                        exec "$BILI_HELPER" login-status
+                        ;;
+                    *)
+                        exec "$BILI_HELPER" cookie-set "$*"
+                        ;;
+                esac
+                ;;
+            *) echo "用法: radioctl bilibili video <BV/链接> [p]|fav <id/链接>|season <id/链接>|favs|cookie [set|clear|status]|search <关键词>|play <序号>" >&2; exit 1 ;;
         esac
         ;;
     youtube|yt)
@@ -1106,6 +1154,34 @@ if m_id: print(m_id.group(1)); sys.exit(0)
                 exec "$QQM_HELPER" login-cookie "$*"
                 ;;
             logout) exec "$QQM_HELPER" logout ;;
+            playlists)
+                "$QQM_HELPER" collections playlists | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+acc = d.get("account") or {}
+pls = d.get("playlists") or []
+created = [p for p in pls if not p.get("subscribed")]
+subbed = [p for p in pls if p.get("subscribed")]
+who = acc.get("nickname") or acc.get("uin") or "?"
+print(f"QQ音乐个人歌单 ({who} · 创建 {len(created)} · 收藏 {len(subbed)}):")
+if created:
+    print("== 我创建的歌单 / 我喜欢 ==")
+    for i, p in enumerate(created, 1):
+        tag = " [我喜欢]" if p.get("is_liked") else ""
+        nm = p.get("name") or p.get("id") or ""
+        tc = p.get("track_count", 0)
+        pid = p.get("id") or ""
+        print(f"{i:3d}. {nm}{tag} ({tc}首) — id: {pid}")
+if subbed:
+    print("== 我收藏的歌单 ==")
+    for i, p in enumerate(subbed, 1):
+        cr = ((p.get("creator") or {}).get("nickname")) or "?"
+        nm = p.get("name") or p.get("id") or ""
+        tc = p.get("track_count", 0)
+        pid = p.get("id") or ""
+        print(f"{i:3d}. {nm} ({tc}首, by {cr}) — id: {pid}")
+'
+                ;;
             song)
                 [ $# -ge 1 ] || { echo "用法: radioctl qqmusic song <歌名/MID/ID/链接> [repeat|loop|seq|shuffle]" >&2; exit 1; }
                 raw="$1"; ord="${2:-repeat}"

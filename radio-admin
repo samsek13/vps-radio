@@ -92,11 +92,17 @@ UPLOAD_CHUNK_SIZE = 64 * 1024              # 64 KB 流式块大小
 FFPROBE_BIN = shutil.which("ffprobe") or "/usr/bin/ffprobe"
 _upload_alloc_lock = threading.Lock()
 NETEASE_COOKIE = Path("/var/lib/radiod/netease_cookie")
+BILI_COOKIE_FILE = Path("/var/lib/radiod/bilibili_cookie")
 HELPER = "/usr/local/bin/netease-helper"
 SC_HELPER = "/usr/local/bin/soundcloud-helper"
+NCM_API_BASE = "http://127.0.0.1:3000"
 TOKEN_FILE = Path("/var/lib/radiod/admin_token")
 SPOTIFY_AUTH_FILE = Path("/var/lib/radiod/spotify_auth.json")
 SPOTIFY_HELPER = Path("/usr/local/bin/spotify-helper")
+COLLECTIONS_CACHE_TTL = 30.0
+COLLECTIONS_CACHE_MAX = 64
+_collections_cache_lock = threading.Lock()
+_collections_cache: dict[str, tuple[float, dict]] = {}
 PANEL_HTML = Path(__file__).with_name("admin-panel.html")
 AUDIT_LOG_FILE = Path(os.environ.get("RADIOD_AUDIT_LOG", "/var/lib/radiod/audit.jsonl"))
 AUDIT_HISTORY_LOG_ENV = os.environ.get("RADIOD_AUDIT_HISTORY_LOG", "").strip()
@@ -2409,6 +2415,12 @@ class Handler(BaseHTTPRequestHandler):
             self.api_qqmusic_login_check()
         elif parsed_path == "/api/xiaohongshu-status":
             self._json(200, xiaohongshu_status())
+        elif parsed_path == "/api/bilibili-status":
+            self._json(200, bilibili_status())
+        elif parsed_path == "/api/collections":
+            self.api_collections_overview()
+        elif parsed_path.startswith("/api/collections/"):
+            self._dispatch_collections_get(parsed_path)
         elif parsed_path == "/api/playlists":
             self.api_playlists()
         elif parsed_path == "/api/playlists/get":
@@ -2463,6 +2475,14 @@ class Handler(BaseHTTPRequestHandler):
             self.api_qqmusic_login_cookie()
         elif parsed_path == "/api/qqmusic-logout":
             self.api_qqmusic_logout()
+        elif parsed_path == "/api/netease-login-cookie":
+            self.api_netease_login_cookie()
+        elif parsed_path == "/api/netease-logout":
+            self.api_netease_logout()
+        elif parsed_path == "/api/bilibili-cookie":
+            self.api_bilibili_cookie()
+        elif parsed_path == "/api/bilibili-logout":
+            self.api_bilibili_logout()
         elif parsed_path == "/api/xiaohongshu-cookie":
             self.api_xiaohongshu_cookie()
         elif parsed_path == "/api/xiaohongshu-logout":
@@ -3481,6 +3501,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 obj = json.loads(r.stdout.strip())
                 if r.returncode == 0 and isinstance(obj, dict) and (obj.get("code") == 0 or obj.get("logged_in") is True):
+                    _invalidate_collections_cache("qqmusic")
                     self._audit("admin", "qqmusic_login", "auth", req_body=None, target="qr")
                 return self._json(200, obj)
             except Exception:
@@ -3497,6 +3518,7 @@ class Handler(BaseHTTPRequestHandler):
         except (subprocess.TimeoutExpired, OSError) as e:
             return self._json(502, {"error": f"cookie 验证失败: {e}"})
         if r.returncode == 0:
+            _invalidate_collections_cache("qqmusic")
             self._audit("admin", "qqmusic_login", "auth", req_body=None, target="cookie")
             return self._json(200, {"ok": True, "message": r.stdout.strip()})
         return self._json(400, {"error": (r.stderr or r.stdout or "Cookie 无效").replace("qqmusic-helper: 错误: ", "").strip()[:300]})
@@ -3504,10 +3526,69 @@ class Handler(BaseHTTPRequestHandler):
     def api_qqmusic_logout(self):
         try:
             subprocess.run([str(QQM_HELPER), "logout"], capture_output=True, text=True, timeout=10)
+            _invalidate_collections_cache("qqmusic")
             self._audit("admin", "qqmusic_logout", "auth", req_body=None, target="qqmusic")
             self._json(200, {"ok": True})
         except Exception as e:
             self._json(500, {"error": str(e)})
+
+    def api_netease_login_cookie(self):
+        req = self._read_json()
+        raw = (req.get("cookie") or "").strip() if isinstance(req, dict) else ""
+        if not raw:
+            return self._json(400, {"error": "Cookie 不能为空"})
+        cleaned = clean_netease_cookie(raw)
+        if "MUSIC_U=" not in cleaned:
+            return self._json(400, {"error": "Cookie 必须包含 MUSIC_U 字段"})
+        try:
+            acc = _netease_account_info(cleaned)
+        except Exception as e:
+            return self._json(502, {"error": f"校验网易云 Cookie 失败: {e}"})
+        if not acc:
+            return self._json(400, {"error": "提供的网易云 Cookie 无效或已过期"})
+        try:
+            _write_cookie_preserve_666(NETEASE_COOKIE, cleaned + "\n")
+        except OSError as e:
+            return self._json(500, {"error": f"写入网易云 Cookie 失败: {e}"})
+        _invalidate_collections_cache("netease")
+        self._audit("admin", "netease_login", "auth", req_body=None, target="cookie")
+        msg = f"已登录: {acc['nickname']} ({acc['vip_label']})"
+        return self._json(200, {"ok": True, "message": msg, "account": acc})
+
+    def api_netease_logout(self):
+        try:
+            if NETEASE_COOKIE.exists():
+                _write_cookie_preserve_666(NETEASE_COOKIE, "")
+            _invalidate_collections_cache("netease")
+            self._audit("admin", "netease_logout", "auth", req_body=None, target="netease")
+            return self._json(200, {"ok": True, "message": "已退出网易云登录"})
+        except Exception as e:
+            return self._json(500, {"error": f"退出网易云登录失败: {e}"})
+
+    def api_bilibili_cookie(self):
+        req = self._read_json()
+        cookie = (req.get("cookie") or "").strip() if isinstance(req, dict) else ""
+        if not cookie:
+            return self._json(400, {"error": "Cookie 不能为空"})
+        try:
+            r = subprocess.run([str(BILI_HELPER), "cookie-set", cookie], capture_output=True, text=True, timeout=15)
+        except (subprocess.TimeoutExpired, OSError) as e:
+            return self._json(502, {"error": f"保存 Bilibili Cookie 失败: {e}"})
+        if r.returncode == 0:
+            _invalidate_collections_cache("bilibili")
+            self._audit("admin", "bilibili_login", "auth", req_body=None, target="cookie")
+            return self._json(200, {"ok": True, "message": r.stdout.strip()})
+        err_txt = (r.stderr or r.stdout or "Cookie 无效").replace("bilibili-helper: 错误: ", "").strip()[:300]
+        return self._json(400, {"error": err_txt})
+
+    def api_bilibili_logout(self):
+        try:
+            r = subprocess.run([str(BILI_HELPER), "cookie-clear"], capture_output=True, text=True, timeout=10)
+            _invalidate_collections_cache("bilibili")
+            self._audit("admin", "bilibili_logout", "auth", req_body=None, target="bilibili")
+            return self._json(200, {"ok": True, "message": (r.stdout or "已清除").strip()})
+        except Exception as e:
+            return self._json(500, {"error": f"清除 Bilibili Cookie 失败: {e}"})
 
     def api_xiaohongshu_cookie(self):
         req = self._read_json()
@@ -3562,6 +3643,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(502, {"error": f"check failed: {e}"})
         # rc: 0=803 成功 / 1=等待(801/802) / 24=过期
         if r.returncode == 0:
+            _invalidate_collections_cache("netease")
             self._audit("admin", "netease_login", "auth", req_body=None, target="qr")
             self._json(200, {"code": 803, "message": "登录成功"})
         elif r.returncode == 24:
@@ -3584,6 +3666,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "client_id, client_secret, refresh_token 均不能为空"})
             r = subprocess.run([str(SPOTIFY_HELPER), "auth-set", cid, csec, refresh], capture_output=True, text=True, timeout=15)
             if r.returncode == 0:
+                _invalidate_collections_cache("spotify")
                 self._audit("admin", "spotify_auth", "auth", req_body=None, target="set")
                 return self._json(200, {"ok": True, "msg": "Spotify 凭据已保存并验证成功"})
             else:
@@ -3597,6 +3680,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "code, client_id, client_secret 不能为空"})
             r = subprocess.run([str(SPOTIFY_HELPER), "auth-exchange", code, cid, csec, ruri], capture_output=True, text=True, timeout=15)
             if r.returncode == 0:
+                _invalidate_collections_cache("spotify")
                 self._audit("admin", "spotify_auth", "auth", req_body=None, target="exchange")
                 return self._json(200, {"ok": True, "msg": "Spotify 授权成功并已保存"})
             else:
@@ -3613,6 +3697,57 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": (r.stderr or "生成授权 URL 失败").strip()[:300]})
         else:
             self._json(400, {"error": f"未知 action: {action}"})
+
+    # ---- 平台个人收藏 / 歌单查看 (只读) ----
+    def api_collections_overview(self):
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        verify = (qs.get("verify") or [""])[0].strip().lower() in ("1", "true", "yes")
+        self._json(200, _collections_overview_data(verify=verify))
+
+    def _dispatch_collections_get(self, parsed_path: str):
+        tail = parsed_path[len("/api/collections/"):]
+        parts = [urllib.parse.unquote(p) for p in tail.split("/") if p]
+        if len(parts) == 1:
+            return self.api_collections_list(parts[0].strip().lower())
+        if len(parts) == 2 and parts[1].strip().lower() == "items":
+            return self.api_collections_items(parts[0].strip().lower())
+        return self._json(404, {"error": "not found"})
+
+    def api_collections_list(self, platform: str):
+        if platform not in COLLECTION_PLATFORMS:
+            return self._json(404, {"error": f"不支持的平台: {platform}"})
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        params, err = _parse_collection_query(qs, platform)
+        if err:
+            return self._json(400, {"error": err})
+        code, payload = _fetch_platform_collections(
+            platform,
+            ctype=params["type"],
+            scope=params["scope"],
+            q=params["q"],
+            limit=params["limit"],
+            offset=params["offset"],
+            refresh=params["refresh"],
+        )
+        return self._json(code, payload)
+
+    def api_collections_items(self, platform: str):
+        if platform not in COLLECTION_PLATFORMS:
+            return self._json(404, {"error": f"不支持的平台: {platform}"})
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        params, err = _parse_collection_items_query(qs, platform)
+        if err:
+            return self._json(400, {"error": err})
+        code, payload = _fetch_platform_collection_items(
+            platform,
+            itype=params["type"],
+            item_id=params["id"],
+            mid=params["mid"],
+            q=params["q"],
+            limit=params["limit"],
+            offset=params["offset"],
+        )
+        return self._json(code, payload)
 
     # ---- JAM 跨源播放列表 ----
     def _playlist_run(self, helper_args: list[str], stdin_data=None, timeout: int = 45, extra_env: dict | None = None):
@@ -4639,6 +4774,10 @@ def radio_status():
     except OSError:
         st["xiaohongshu_cookie_configured"] = False
     try:
+        st["bilibili_cookie_configured"] = BILI_COOKIE_FILE.is_file() and ("SESSDATA=" in BILI_COOKIE_FILE.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        st["bilibili_cookie_configured"] = False
+    try:
         sp_cfg = json.loads(SPOTIFY_AUTH_FILE.read_text())
         st["spotify_auth_ready"] = bool(sp_cfg.get("client_id") and sp_cfg.get("refresh_token"))
     except Exception:
@@ -4694,6 +4833,1061 @@ def xiaohongshu_status():
         return {"output": (r.stdout or r.stderr).strip(), "configured": configured}
     except (subprocess.TimeoutExpired, OSError) as e:
         return {"output": f"查询失败: {e}", "configured": configured}
+
+
+def bilibili_status():
+    configured = False
+    try:
+        configured = BILI_COOKIE_FILE.is_file() and ("SESSDATA=" in BILI_COOKIE_FILE.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        configured = False
+    try:
+        r = subprocess.run([str(BILI_HELPER), "login-status"], capture_output=True, text=True, timeout=10)
+        return {
+            "output": (r.stdout or r.stderr).strip(),
+            "logged_in": r.returncode == 0,
+            "configured": configured,
+        }
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return {"output": f"查询失败: {e}", "logged_in": False, "configured": configured}
+
+
+COLLECTION_PLATFORM_TYPES = {
+    "netease": ["playlists", "recommend_playlists", "daily", "podcasts", "albums", "artists", "recent", "cloud", "all"],
+    "qqmusic": ["playlists", "albums", "all"],
+    "spotify": ["playlists", "liked_tracks", "albums", "all"],
+    "bilibili": ["favs", "collected", "all"],
+}
+COLLECTION_ITEM_TYPES = {
+    "netease": ("playlist", "album", "podcast", "daily", "fm"),
+    "qqmusic": ("playlist", "album"),
+    "spotify": ("playlist", "album"),
+    "bilibili": ("fav", "season"),
+}
+COLLECTION_PLATFORMS = tuple(COLLECTION_PLATFORM_TYPES.keys())
+
+
+def _norm_https_url(url: str) -> str:
+    u = str(url or "").strip()
+    if u.startswith("http://"):
+        return "https://" + u[len("http://"):]
+    return u
+
+
+def clean_netease_cookie(raw: str) -> str:
+    text = re.sub(r"[\r\n]+", " ", str(raw or "")).strip()
+    pairs: list[str] = []
+    seen: set[str] = set()
+    skip_keys = {"Path", "Max-Age", "Expires", "Domain", "Secure", "HttpOnly", "SameSite", "path", "expires", "domain"}
+    for chunk in re.split(r";;", text):
+        for part in chunk.split(";"):
+            kv = part.strip()
+            if not kv or "=" not in kv:
+                continue
+            k, v = kv.split("=", 1)
+            k = k.strip()
+            v = v.strip()
+            if not k or k in skip_keys or k in seen:
+                continue
+            seen.add(k)
+            pairs.append(f"{k}={v}")
+    return "; ".join(pairs)
+
+
+def _write_cookie_preserve_666(target: Path, content: str):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        try:
+            tmp.chmod(0o666)
+        except OSError:
+            pass
+        tmp.replace(target)
+    except OSError:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        target.write_text(content, encoding="utf-8")
+        try:
+            target.chmod(0o666)
+        except OSError:
+            pass
+
+
+def _file_fingerprint(p: Path) -> str:
+    try:
+        st = p.stat()
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return "missing"
+
+
+def _cred_fingerprint_for_platform(platform: str) -> str:
+    if platform == "netease":
+        return _file_fingerprint(NETEASE_COOKIE)
+    if platform == "qqmusic":
+        return _file_fingerprint(QQM_CRED_FILE)
+    if platform == "spotify":
+        return _file_fingerprint(SPOTIFY_AUTH_FILE)
+    if platform == "bilibili":
+        return _file_fingerprint(BILI_COOKIE_FILE)
+    return "none"
+
+
+def _collections_cache_get(key: str) -> dict | None:
+    now = time.monotonic()
+    with _collections_cache_lock:
+        entry = _collections_cache.get(key)
+        if not entry:
+            return None
+        ts, val = entry
+        if now - ts > COLLECTIONS_CACHE_TTL:
+            _collections_cache.pop(key, None)
+            return None
+        return val
+
+
+def _collections_cache_set(key: str, val: dict):
+    now = time.monotonic()
+    with _collections_cache_lock:
+        expired = [k for k, (ts, _) in _collections_cache.items() if now - ts > COLLECTIONS_CACHE_TTL]
+        for k in expired:
+            _collections_cache.pop(k, None)
+        while len(_collections_cache) >= COLLECTIONS_CACHE_MAX:
+            oldest = min(_collections_cache.items(), key=lambda kv: kv[1][0])[0]
+            _collections_cache.pop(oldest, None)
+        _collections_cache[key] = (now, val)
+
+
+def _invalidate_collections_cache(platform: str | None = None):
+    with _collections_cache_lock:
+        if not platform:
+            _collections_cache.clear()
+            return
+        prefix = f"{platform}:"
+        for k in [k for k in _collections_cache if k.startswith(prefix)]:
+            _collections_cache.pop(k, None)
+
+
+def _netease_cookie_str() -> str:
+    try:
+        return re.sub(r"[\r\n]+", "", NETEASE_COOKIE.read_text(encoding="utf-8", errors="replace")).strip()
+    except OSError:
+        return ""
+
+
+def _netease_api_get(path: str, cookie: str = "", timeout: int = 10) -> dict:
+    hdrs = dict(NCM_HEADERS)
+    hdrs["Cookie"] = f"{cookie}; os=pc; appver=8.10.35" if cookie else "os=pc; appver=8.10.35"
+    return _get_json(f"https://music.163.com{path}", headers=hdrs, timeout=timeout)
+
+
+def _netease_ncm_get(path: str, cookie: str = "", timeout: int = 10) -> dict:
+    sep = "&" if "?" in path else "?"
+    xip = urllib.parse.quote(NCM_HEADERS.get("X-Real-IP", "116.25.137.244"))
+    ck = urllib.parse.quote(cookie)
+    url = f"{NCM_API_BASE}{path}{sep}realIP={xip}&cookie={ck}"
+    return _get_json(url, headers={"User-Agent": NCM_HEADERS["User-Agent"]}, timeout=timeout)
+
+
+def _netease_account_info(cookie: str) -> dict | None:
+    if not cookie or "MUSIC_U=" not in cookie:
+        return None
+    j = _netease_api_get("/api/nuser/account/get", cookie=cookie, timeout=8)
+    profile = j.get("profile") if isinstance(j.get("profile"), dict) else {}
+    account = j.get("account") if isinstance(j.get("account"), dict) else {}
+    nick = str(profile.get("nickname") or "").strip()
+    if not nick:
+        return None
+    uid = account.get("id") or profile.get("userId") or 0
+    vip_type = int(profile.get("vipType") or 0)
+    vip_label = {0: "无会员", 3: "黑胶VIP", 11: "黑胶SVIP"}.get(vip_type, f"vipType={vip_type}")
+    return {
+        "uid": uid,
+        "nickname": nick,
+        "vip_type": vip_type,
+        "vip_label": vip_label,
+        "avatar": _norm_https_url(profile.get("avatarUrl") or ""),
+    }
+
+
+def _netease_format_track(t: dict, index: int) -> dict | None:
+    if not isinstance(t, dict):
+        return None
+    tid = str(t.get("id") or "").strip()
+    if not tid:
+        return None
+    ar_raw = t.get("ar") if isinstance(t.get("ar"), list) else (t.get("artists") or [])
+    artists = [str(a.get("name") or "") for a in ar_raw if isinstance(a, dict) and a.get("name")]
+    al_raw = t.get("al") if isinstance(t.get("al"), dict) else (t.get("album") if isinstance(t.get("album"), dict) else {})
+    dur_ms = t.get("dt") or t.get("duration") or 0
+    try:
+        dur_sec = round(float(dur_ms) / 1000.0, 1) if dur_ms else 0
+    except (TypeError, ValueError):
+        dur_sec = 0
+    fee = int(t.get("fee") or 0)
+    return {
+        "index": index,
+        "id": tid,
+        "title": str(t.get("name") or tid),
+        "artists": artists,
+        "album": str(al_raw.get("name") or ""),
+        "duration_sec": dur_sec,
+        "cover": _norm_https_url(al_raw.get("picUrl") or ""),
+        "fee": fee,
+        "vip_only": fee in (1, 4),
+        "play_cmd": {"cmd": "netease-song", "args": [tid, "repeat"]},
+    }
+
+
+def _netease_fetch_playlists(uid: int, cookie: str) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    offset = 0
+    limit = 1000
+    while len(out) < 2000:
+        j = _netease_api_get(f"/api/user/playlist?uid={uid}&limit={limit}&offset={offset}", cookie=cookie, timeout=10)
+        if j.get("code") != 200:
+            raise RuntimeError(f"网易云歌单接口异常: code={j.get('code')}")
+        pls = j.get("playlist") or []
+        if not pls:
+            break
+        for p in pls:
+            if not isinstance(p, dict):
+                continue
+            pid = str(p.get("id") or "").strip()
+            if not pid or pid in seen:
+                continue
+            seen.add(pid)
+            subscribed = bool(p.get("subscribed"))
+            is_liked = (p.get("specialType") == 5)
+            kind = "liked" if is_liked else ("subscribed" if subscribed else "created")
+            cr = p.get("creator") if isinstance(p.get("creator"), dict) else {}
+            out.append({
+                "id": pid,
+                "name": str(p.get("name") or pid),
+                "subscribed": subscribed,
+                "is_liked": is_liked,
+                "kind": kind,
+                "special_type": p.get("specialType") or 0,
+                "track_count": int(p.get("trackCount") or 0),
+                "play_count": int(p.get("playCount") or 0),
+                "cover": _norm_https_url(p.get("coverImgUrl") or ""),
+                "creator": {"id": str(cr.get("userId") or ""), "nickname": str(cr.get("nickname") or "")},
+                "description": str(p.get("description") or ""),
+                "play_cmd": {"cmd": "netease-playlist", "args": [pid, "loop"]},
+            })
+        if not j.get("more"):
+            break
+        offset += len(pls)
+    return out
+
+
+def _netease_fetch_recommend_playlists(cookie: str) -> list[dict]:
+    j = _netease_api_get("/api/v1/discovery/recommend/resource", cookie=cookie, timeout=10)
+    if j.get("code") != 200:
+        raise RuntimeError(f"获取每日推荐歌单失败: code={j.get('code')}")
+    out: list[dict] = []
+    for p in (j.get("recommend") or []):
+        if not isinstance(p, dict):
+            continue
+        pid = str(p.get("id") or "").strip()
+        if not pid:
+            continue
+        cr = p.get("creator") if isinstance(p.get("creator"), dict) else {}
+        out.append({
+            "id": pid,
+            "name": str(p.get("name") or pid),
+            "track_count": int(p.get("trackCount") or 0),
+            "play_count": int(p.get("playcount") or p.get("playCount") or 0),
+            "cover": _norm_https_url(p.get("picUrl") or ""),
+            "copywriter": str(p.get("copywriter") or ""),
+            "creator": {"id": str(cr.get("userId") or ""), "nickname": str(cr.get("nickname") or "")},
+            "kind": "recommend",
+            "play_cmd": {"cmd": "netease-playlist", "args": [pid, "loop"]},
+        })
+    return out
+
+
+def _netease_fetch_daily_songs(cookie: str) -> list[dict]:
+    j = _netease_api_get("/api/v3/discovery/recommend/songs", cookie=cookie, timeout=10)
+    songs = (j.get("data") or {}).get("dailySongs") if isinstance(j.get("data"), dict) else None
+    if not songs:
+        j = _netease_api_get("/api/v1/discovery/recommend/songs", cookie=cookie, timeout=10)
+        songs = ((j.get("data") or {}).get("dailySongs") if isinstance(j.get("data"), dict) else None) or j.get("recommendSongs") or []
+    out: list[dict] = []
+    for s in (songs or []):
+        fmt = _netease_format_track(s, len(out))
+        if fmt:
+            out.append(fmt)
+    return out
+
+
+def _netease_fetch_podcasts(cookie: str) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    offset = 0
+    used_ncm = False
+    while len(out) < 500:
+        j = None
+        if not used_ncm:
+            try:
+                j = _netease_api_get(f"/api/djradio/get/subed?limit=100&offset={offset}", cookie=cookie, timeout=8)
+                if j.get("code") != 200:
+                    j = None
+            except Exception:
+                j = None
+        if j is None:
+            used_ncm = True
+            j = _netease_ncm_get(f"/dj/sublist?limit=100&offset={offset}", cookie=cookie, timeout=10)
+            if j.get("code") != 200:
+                raise RuntimeError(f"获取已订阅播客失败: code={j.get('code')}")
+        radios = j.get("djRadios") or []
+        if not radios:
+            break
+        for r in radios:
+            if not isinstance(r, dict):
+                continue
+            rid = str(r.get("id") or "").strip()
+            if not rid or rid in seen:
+                continue
+            seen.add(rid)
+            dj = r.get("dj") if isinstance(r.get("dj"), dict) else {}
+            out.append({
+                "id": rid,
+                "name": str(r.get("name") or rid),
+                "program_count": int(r.get("programCount") or 0),
+                "track_count": int(r.get("programCount") or 0),
+                "category": str(r.get("category") or ""),
+                "description": str(r.get("desc") or ""),
+                "sub_count": int(r.get("subCount") or 0),
+                "cover": _norm_https_url(r.get("picUrl") or ""),
+                "creator": {"id": str(dj.get("userId") or ""), "nickname": str(dj.get("nickname") or "")},
+                "kind": "podcast",
+                "play_cmd": {"cmd": "netease-podcast", "args": [rid, "seq"]},
+            })
+        if not j.get("hasMore"):
+            break
+        offset += len(radios)
+    return out
+
+
+def _netease_fetch_albums(cookie: str) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    offset = 0
+    while len(out) < 500:
+        j = _netease_api_get(f"/api/album/sublist?limit=100&offset={offset}", cookie=cookie, timeout=10)
+        if j.get("code") != 200:
+            raise RuntimeError(f"获取收藏专辑失败: code={j.get('code')}")
+        data = j.get("data") or []
+        if not data:
+            break
+        for a in data:
+            if not isinstance(a, dict):
+                continue
+            aid = str(a.get("id") or "").strip()
+            if not aid or aid in seen:
+                continue
+            seen.add(aid)
+            artists = [str(x.get("name") or "") for x in (a.get("artists") or []) if isinstance(x, dict) and x.get("name")]
+            out.append({
+                "id": aid,
+                "name": str(a.get("name") or aid),
+                "artists": artists,
+                "track_count": int(a.get("size") or 0),
+                "cover": _norm_https_url(a.get("picUrl") or ""),
+                "sub_time": int(a.get("subTime") or 0),
+                "kind": "album",
+                "play_cmd": {"cmd": "netease-album", "args": [aid, "loop"]},
+            })
+        if not j.get("hasMore"):
+            break
+        offset += len(data)
+    return out
+
+
+def _netease_fetch_artists(cookie: str) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    offset = 0
+    while len(out) < 500:
+        j = _netease_api_get(f"/api/artist/sublist?limit=100&offset={offset}", cookie=cookie, timeout=10)
+        if j.get("code") != 200:
+            raise RuntimeError(f"获取收藏歌手失败: code={j.get('code')}")
+        data = j.get("data") or []
+        if not data:
+            break
+        for ar in data:
+            if not isinstance(ar, dict):
+                continue
+            aid = str(ar.get("id") or "").strip()
+            if not aid or aid in seen:
+                continue
+            seen.add(aid)
+            out.append({
+                "id": aid,
+                "name": str(ar.get("name") or aid),
+                "album_size": int(ar.get("albumSize") or 0),
+                "mv_size": int(ar.get("mvSize") or 0),
+                "cover": _norm_https_url(ar.get("picUrl") or ar.get("img1v1Url") or ""),
+                "kind": "artist",
+                "play_cmd": None,
+            })
+        if not j.get("hasMore"):
+            break
+        offset += len(data)
+    return out
+
+
+def _netease_fetch_recent(cookie: str) -> tuple[list[dict], str | None]:
+    try:
+        j = _netease_ncm_get("/record/recent/song?limit=100", cookie=cookie, timeout=10)
+    except Exception:
+        return [], "ncm-api 容器未在线或不可达，无法读取最近播放记录"
+    if j.get("code") != 200:
+        return [], f"最近播放接口异常 (code={j.get('code')})"
+    lst = (j.get("data") or {}).get("list") or []
+    out: list[dict] = []
+    for entry in lst:
+        if not isinstance(entry, dict):
+            continue
+        song = entry.get("data") if isinstance(entry.get("data"), dict) else entry
+        fmt = _netease_format_track(song, len(out))
+        if fmt:
+            fmt["play_time"] = entry.get("playTime") or 0
+            out.append(fmt)
+    return out, None
+
+
+def _netease_fetch_cloud(cookie: str) -> tuple[list[dict], str | None]:
+    try:
+        j = _netease_ncm_get("/user/cloud?limit=100&offset=0", cookie=cookie, timeout=10)
+    except Exception:
+        return [], "ncm-api 容器未在线或不可达，无法读取云盘曲目"
+    if j.get("code") != 200:
+        return [], f"云盘接口异常 (code={j.get('code')})"
+    out: list[dict] = []
+    for entry in (j.get("data") or []):
+        if not isinstance(entry, dict):
+            continue
+        song = entry.get("simpleSong") if isinstance(entry.get("simpleSong"), dict) else entry
+        fmt = _netease_format_track(song, len(out))
+        if fmt:
+            fmt["file_name"] = str(entry.get("fileName") or "")
+            out.append(fmt)
+    return out, None
+
+
+def _netease_fetch_songs_by_ids(song_ids: list[str], cookie: str) -> dict[str, dict]:
+    by_id: dict[str, dict] = {}
+    for i in range(0, len(song_ids), 100):
+        batch = [sid for sid in song_ids[i:i + 100] if str(sid).isdigit()]
+        if not batch:
+            continue
+        ids_param = urllib.parse.quote("[" + ",".join(batch) + "]")
+        j = _netease_api_get(f"/api/song/detail/?ids={ids_param}", cookie=cookie, timeout=10)
+        for s in (j.get("songs") or []):
+            if isinstance(s, dict) and s.get("id"):
+                by_id[str(s["id"])] = s
+    return by_id
+
+
+def _netease_fetch_items(itype: str, item_id: str, cookie: str, q: str, limit: int, offset: int) -> tuple[int, dict]:
+    if itype == "daily":
+        if not cookie or "MUSIC_U=" not in cookie:
+            return 412, {
+                "ok": False, "logged_in": False, "platform": "netease",
+                "code": "not_logged_in", "error": "网易云未登录，无法查看每日推荐歌曲",
+            }
+        tracks = _netease_fetch_daily_songs(cookie)
+        sliced, total_f, has_more, _ = _filter_and_paginate(tracks, q=q, limit=limit, offset=offset)
+        return 200, {
+            "ok": True, "platform": "netease", "type": "daily", "id": "daily",
+            "meta": {"id": "daily", "name": "每日推荐", "track_count": len(tracks), "play_cmd": {"cmd": "netease-daily", "args": []}},
+            "total": total_f, "limit": limit, "offset": offset, "has_more": has_more, "items": sliced,
+        }
+    if itype == "fm":
+        if not cookie or "MUSIC_U=" not in cookie:
+            return 412, {
+                "ok": False, "logged_in": False, "platform": "netease",
+                "code": "not_logged_in", "error": "网易云未登录，无法查看私人FM",
+            }
+        j = _netease_api_get("/api/radio/get", cookie=cookie, timeout=10)
+        raw_list = j.get("data") or []
+        tracks = [fmt for idx, t in enumerate(raw_list) if (fmt := _netease_format_track(t, idx))]
+        sliced, total_f, has_more, _ = _filter_and_paginate(tracks, q=q, limit=limit, offset=offset)
+        return 200, {
+            "ok": True, "platform": "netease", "type": "fm", "id": "fm",
+            "meta": {"id": "fm", "name": "私人FM", "track_count": len(tracks), "play_cmd": {"cmd": "netease-fm", "args": []}},
+            "total": total_f, "limit": limit, "offset": offset, "has_more": has_more, "items": sliced,
+        }
+    if itype == "playlist":
+        if not item_id.isdigit():
+            return 400, {"error": "网易云歌单 ID 必须为数字"}
+        j = _netease_api_get(f"/api/v6/playlist/detail?id={item_id}&n=100", cookie=cookie, timeout=10)
+        pl = j.get("playlist") if (j.get("code") == 200 and isinstance(j.get("playlist"), dict)) else None
+        if not pl:
+            j2 = _netease_api_get(f"/api/playlist/detail?id={item_id}", cookie=cookie, timeout=10)
+            if j2.get("code") != 200 or not isinstance(j2.get("result"), dict):
+                code_err = j.get("code") or j2.get("code")
+                if code_err in (20001, 301, -2):
+                    return 412, {
+                        "ok": False, "logged_in": False, "platform": "netease",
+                        "code": "not_logged_in", "error": "该歌单需要有效网易云登录 Cookie 才能查看",
+                    }
+                return 502, {"error": f"获取网易云歌单失败 (code={code_err})"}
+            pl = j2["result"]
+        embedded = pl.get("tracks") or []
+        track_ids = [str(x.get("id")) for x in (pl.get("trackIds") or []) if isinstance(x, dict) and x.get("id")]
+        if not track_ids:
+            track_ids = [str(t.get("id")) for t in embedded if isinstance(t, dict) and t.get("id")]
+        total_count = int(pl.get("trackCount") or len(track_ids) or len(embedded))
+        cr = pl.get("creator") if isinstance(pl.get("creator"), dict) else {}
+        meta = {
+            "id": str(pl.get("id") or item_id),
+            "name": str(pl.get("name") or item_id),
+            "track_count": total_count,
+            "cover": _norm_https_url(pl.get("coverImgUrl") or ""),
+            "description": str(pl.get("description") or ""),
+            "creator": {"id": str(cr.get("userId") or ""), "nickname": str(cr.get("nickname") or "")},
+            "play_cmd": {"cmd": "netease-playlist", "args": [str(item_id), "loop"]},
+        }
+        if not q:
+            if offset + limit <= len(embedded):
+                items = [
+                    fmt for idx, t in enumerate(embedded[offset:offset + limit], start=offset)
+                    if (fmt := _netease_format_track(t, idx))
+                ]
+            elif offset < len(track_ids):
+                slice_ids = track_ids[offset:offset + limit]
+                song_map = _netease_fetch_songs_by_ids(slice_ids, cookie=cookie)
+                items = [
+                    fmt for idx, sid in enumerate(slice_ids, start=offset)
+                    if (sid in song_map and (fmt := _netease_format_track(song_map[sid], idx)))
+                ]
+            else:
+                items = []
+            return 200, {
+                "ok": True, "platform": "netease", "type": "playlist", "id": str(item_id),
+                "meta": meta, "total": total_count, "limit": limit, "offset": offset,
+                "has_more": (offset + len(items) < total_count), "items": items,
+            }
+        # 带关键词搜索: 最多扫描前 500 首
+        truncated = len(track_ids) > 500
+        scan_ids = track_ids[:500]
+        if len(embedded) >= len(scan_ids) and all(str(t.get("id") or "") == sid for t, sid in zip(embedded, scan_ids)):
+            full_tracks = [
+                fmt for idx, t in enumerate(embedded[:500])
+                if (fmt := _netease_format_track(t, idx))
+            ]
+        else:
+            song_map = _netease_fetch_songs_by_ids(scan_ids, cookie=cookie)
+            full_tracks = [
+                fmt for idx, sid in enumerate(scan_ids)
+                if (sid in song_map and (fmt := _netease_format_track(song_map[sid], idx)))
+            ]
+        sliced, total_f, has_more, _ = _filter_and_paginate(full_tracks, q=q, limit=limit, offset=offset)
+        out_obj = {
+            "ok": True, "platform": "netease", "type": "playlist", "id": str(item_id),
+            "meta": meta, "total": total_f, "limit": limit, "offset": offset,
+            "has_more": has_more, "items": sliced,
+        }
+        if truncated:
+            out_obj["truncated_search"] = True
+            out_obj["searched_cap"] = 500
+        return 200, out_obj
+
+    if itype == "album":
+        if not item_id.isdigit():
+            return 400, {"error": "网易云专辑 ID 必须为数字"}
+        j = _netease_api_get(f"/api/album/{item_id}", cookie=cookie, timeout=10)
+        if j.get("code") != 200 or not isinstance(j.get("album"), dict):
+            return 502, {"error": f"获取网易云专辑失败 (code={j.get('code')})"}
+        al = j["album"]
+        songs = al.get("songs") or []
+        artists = [str(a.get("name") or "") for a in (al.get("artists") or []) if isinstance(a, dict) and a.get("name")]
+        tracks = [fmt for idx, s in enumerate(songs) if (fmt := _netease_format_track(s, idx))]
+        sliced, total_f, has_more, _ = _filter_and_paginate(tracks, q=q, limit=limit, offset=offset)
+        meta = {
+            "id": str(al.get("id") or item_id),
+            "name": str(al.get("name") or item_id),
+            "artists": artists,
+            "track_count": len(tracks),
+            "cover": _norm_https_url(al.get("picUrl") or ""),
+            "play_cmd": {"cmd": "netease-album", "args": [str(item_id), "loop"]},
+        }
+        return 200, {
+            "ok": True, "platform": "netease", "type": "album", "id": str(item_id),
+            "meta": meta, "total": total_f, "limit": limit, "offset": offset,
+            "has_more": has_more, "items": sliced,
+        }
+
+    if itype == "podcast":
+        if not item_id.isdigit():
+            return 400, {"error": "网易云播客 ID 必须为数字"}
+        try:
+            j = _netease_ncm_get(f"/dj/program?rid={item_id}&limit={limit}&offset={offset}", cookie=cookie, timeout=10)
+        except Exception:
+            return 502, {"error": "ncm-api 容器未在线，无法查询播客节目明细"}
+        if j.get("code") != 200:
+            return 502, {"error": f"获取播客节目失败 (code={j.get('code')})"}
+        progs = j.get("programs") or []
+        items = []
+        for idx, p in enumerate(progs, start=offset):
+            if not isinstance(p, dict):
+                continue
+            mtid = str(p.get("mainTrackId") or "").strip()
+            pid = str(p.get("id") or mtid)
+            dj = p.get("dj") if isinstance(p.get("dj"), dict) else {}
+            dur_ms = p.get("duration") or 0
+            items.append({
+                "index": idx,
+                "id": mtid or pid,
+                "program_id": pid,
+                "title": str(p.get("name") or pid),
+                "artists": [str(dj.get("nickname") or "")] if dj.get("nickname") else [],
+                "album": str((p.get("radio") or {}).get("name") or ""),
+                "duration_sec": round(float(dur_ms) / 1000.0, 1) if dur_ms else 0,
+                "cover": _norm_https_url(p.get("coverUrl") or ""),
+                "play_cmd": {"cmd": "netease-song", "args": [mtid, "repeat"]} if mtid else None,
+            })
+        if q:
+            ql = q.lower()
+            items = [it for it in items if _item_matches_query(it, ql)]
+        total_cnt = int(j.get("count") or len(items))
+        return 200, {
+            "ok": True, "platform": "netease", "type": "podcast", "id": str(item_id),
+            "meta": {"id": str(item_id), "play_cmd": {"cmd": "netease-podcast", "args": [str(item_id), "seq"]}},
+            "total": total_cnt, "limit": limit, "offset": offset,
+            "has_more": bool(j.get("more")), "items": items,
+        }
+    return 400, {"error": f"不支持的类型: {itype}"}
+
+
+def _item_matches_query(item: dict, ql: str) -> bool:
+    if not ql:
+        return True
+    parts = [
+        str(item.get("name") or ""),
+        str(item.get("title") or ""),
+        str(item.get("description") or ""),
+        str(item.get("copywriter") or ""),
+        str(item.get("category") or ""),
+        str(item.get("album") or ""),
+    ]
+    cr = item.get("creator")
+    if isinstance(cr, dict):
+        parts.append(str(cr.get("nickname") or ""))
+    artists = item.get("artists")
+    if isinstance(artists, list):
+        parts.extend(str(a) for a in artists)
+    return ql in " ".join(parts).lower()
+
+
+def _filter_and_paginate(
+    items: list[dict],
+    scope: str = "all",
+    q: str = "",
+    limit: int = 100,
+    offset: int = 0,
+) -> tuple[list[dict], int, bool, dict | None]:
+    counts = None
+    if any(isinstance(it, dict) and ("subscribed" in it or "kind" in it) for it in items):
+        counts = {
+            "total": len(items),
+            "created": sum(1 for it in items if not it.get("subscribed")),
+            "subscribed": sum(1 for it in items if it.get("subscribed")),
+            "liked": sum(1 for it in items if it.get("is_liked")),
+        }
+    filtered = items
+    if scope == "subscribed":
+        filtered = [it for it in filtered if it.get("subscribed")]
+    elif scope == "created":
+        filtered = [it for it in filtered if not it.get("subscribed")]
+    elif scope == "liked":
+        filtered = [it for it in filtered if it.get("is_liked")]
+    ql = (q or "").strip().lower()
+    if ql:
+        filtered = [it for it in filtered if _item_matches_query(it, ql)]
+    total = len(filtered)
+    sliced = filtered[offset:offset + limit]
+    has_more = (offset + len(sliced)) < total
+    return sliced, total, has_more, counts
+
+
+def _parse_collection_query(qs: dict, platform: str) -> tuple[dict | None, str | None]:
+    default_type = "favs" if platform == "bilibili" else "playlists"
+    ctype = (qs.get("type") or [default_type])[0].strip().lower() or default_type
+    if platform == "bilibili" and ctype == "playlists":
+        ctype = "favs"
+    allowed = COLLECTION_PLATFORM_TYPES.get(platform, [])
+    if ctype not in allowed:
+        return None, f"type 无效，{platform} 仅支持: {', '.join(allowed)}"
+    scope = (qs.get("scope") or ["all"])[0].strip().lower() or "all"
+    if scope not in ("all", "created", "subscribed", "liked"):
+        return None, "scope 无效，仅支持: all, created, subscribed, liked"
+    q = (qs.get("q") or [""])[0].strip()
+    if len(q) > 128:
+        return None, "关键字 q 过长 (最多 128 字符)"
+    try:
+        limit = int((qs.get("limit") or ["100"])[0])
+    except ValueError:
+        return None, "limit 必须是整数"
+    if limit < 1 or limit > 500:
+        return None, "limit 必须在 1 到 500 之间"
+    try:
+        offset = int((qs.get("offset") or ["0"])[0])
+    except ValueError:
+        return None, "offset 必须是整数"
+    if offset < 0:
+        return None, "offset 不能为负数"
+    refresh = (qs.get("refresh") or [""])[0].strip().lower() in ("1", "true", "yes")
+    return {"type": ctype, "scope": scope, "q": q, "limit": limit, "offset": offset, "refresh": refresh}, None
+
+
+def _parse_collection_items_query(qs: dict, platform: str) -> tuple[dict | None, str | None]:
+    allowed = COLLECTION_ITEM_TYPES.get(platform, ())
+    default_type = allowed[0] if allowed else "playlist"
+    itype = (qs.get("type") or [default_type])[0].strip().lower() or default_type
+    if itype not in allowed:
+        return None, f"type 无效，{platform} 曲目明细仅支持: {', '.join(allowed)}"
+    item_id = (qs.get("id") or [""])[0].strip()
+    if not item_id and itype not in ("daily", "fm"):
+        return None, "缺少必填参数 id"
+    mid = (qs.get("mid") or [""])[0].strip()
+    q = (qs.get("q") or [""])[0].strip()
+    if len(q) > 128:
+        return None, "关键字 q 过长 (最多 128 字符)"
+    try:
+        limit = int((qs.get("limit") or ["100"])[0])
+    except ValueError:
+        return None, "limit 必须是整数"
+    if limit < 1 or limit > 500:
+        return None, "limit 必须在 1 到 500 之间"
+    try:
+        offset = int((qs.get("offset") or ["0"])[0])
+    except ValueError:
+        return None, "offset 必须是整数"
+    if offset < 0:
+        return None, "offset 不能为负数"
+    return {"type": itype, "id": item_id, "mid": mid, "q": q, "limit": limit, "offset": offset}, None
+
+
+def _run_helper_json(helper_path: str | Path, args: list[str], timeout: int = 25) -> tuple[int, dict]:
+    try:
+        r = subprocess.run([str(helper_path), *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 502, {"error": f"{Path(helper_path).name} 请求超时"}
+    except OSError as e:
+        return 502, {"error": f"执行 {Path(helper_path).name} 失败: {e}"}
+    stdout_txt = (r.stdout or "").strip()
+    stderr_txt = (r.stderr or "").strip()
+    if stdout_txt:
+        try:
+            obj = json.loads(stdout_txt)
+            if isinstance(obj, dict):
+                if r.returncode == 0 and obj.get("ok") is not False:
+                    return 200, obj
+                if r.returncode == 22 and obj.get("code") == "not_logged_in":
+                    return 412, obj
+                err_msg = obj.get("error") or stderr_txt or "查询失败"
+                return (400 if r.returncode == 24 else 502), {"error": err_msg}
+        except json.JSONDecodeError:
+            pass
+    err_msg = (stderr_txt or stdout_txt or f"helper 异常退出 (rc={r.returncode})").strip()[:300]
+    if r.returncode == 24:
+        return 400, {"error": err_msg}
+    return 502, {"error": err_msg}
+
+
+def _fetch_netease_collections_raw(ctype: str, refresh: bool = False) -> tuple[int, dict]:
+    cookie = _netease_cookie_str()
+    if not cookie or "MUSIC_U=" not in cookie:
+        return 412, {
+            "ok": False, "logged_in": False, "platform": "netease",
+            "code": "not_logged_in",
+            "error": "网易云未登录或 Cookie 尚未配置，请先扫码或导入 Cookie",
+        }
+    fp = _cred_fingerprint_for_platform("netease")
+    cache_key = f"netease:{ctype}:{fp}"
+    if not refresh:
+        cached = _collections_cache_get(cache_key)
+        if cached is not None:
+            return 200, cached
+    try:
+        acc = _netease_account_info(cookie)
+        if not acc:
+            return 412, {
+                "ok": False, "logged_in": False, "platform": "netease",
+                "code": "not_logged_in",
+                "error": "网易云 Cookie 已过期或无效，请重新扫码或更新 Cookie",
+            }
+        out: dict = {"ok": True, "platform": "netease", "logged_in": True, "account": acc}
+        warnings: list[dict] = []
+        if ctype == "playlists":
+            out["items"] = _netease_fetch_playlists(acc["uid"], cookie)
+        elif ctype == "recommend_playlists":
+            out["items"] = _netease_fetch_recommend_playlists(cookie)
+        elif ctype == "daily":
+            out["items"] = _netease_fetch_daily_songs(cookie)
+        elif ctype == "podcasts":
+            out["items"] = _netease_fetch_podcasts(cookie)
+        elif ctype == "albums":
+            out["items"] = _netease_fetch_albums(cookie)
+        elif ctype == "artists":
+            out["items"] = _netease_fetch_artists(cookie)
+        elif ctype == "recent":
+            items, warn = _netease_fetch_recent(cookie)
+            out["items"] = items
+            if warn:
+                out["warning"] = warn
+        elif ctype == "cloud":
+            items, warn = _netease_fetch_cloud(cookie)
+            out["items"] = items
+            if warn:
+                out["warning"] = warn
+        elif ctype == "all":
+            try:
+                sc = _netease_api_get("/api/subcount", cookie=cookie, timeout=8)
+                if sc.get("code") == 200:
+                    out["subcount"] = sc
+            except Exception:
+                pass
+            out["playlists"] = _netease_fetch_playlists(acc["uid"], cookie)
+            for key_name, fetcher in (
+                ("recommend_playlists", _netease_fetch_recommend_playlists),
+                ("podcasts", _netease_fetch_podcasts),
+                ("albums", _netease_fetch_albums),
+                ("artists", _netease_fetch_artists),
+            ):
+                try:
+                    out[key_name] = fetcher(cookie)
+                except Exception as e:
+                    out[key_name] = []
+                    warnings.append({"type": key_name, "message": str(e)})
+            if warnings:
+                out["warnings"] = warnings
+        _collections_cache_set(cache_key, out)
+        return 200, out
+    except Exception as e:
+        return 502, {"error": f"获取网易云收藏数据失败: {e}"}
+
+
+def _fetch_platform_collections(
+    platform: str,
+    ctype: str,
+    scope: str = "all",
+    q: str = "",
+    limit: int = 100,
+    offset: int = 0,
+    refresh: bool = False,
+) -> tuple[int, dict]:
+    if platform == "netease":
+        code, raw = _fetch_netease_collections_raw(ctype, refresh=refresh)
+    else:
+        fp = _cred_fingerprint_for_platform(platform)
+        cache_key = f"{platform}:{ctype}:{fp}"
+        raw = None if refresh else _collections_cache_get(cache_key)
+        if raw is not None:
+            code = 200
+        else:
+            helper_map = {
+                "qqmusic": QQM_HELPER,
+                "spotify": SPOTIFY_HELPER,
+                "bilibili": BILI_HELPER,
+            }
+            code, raw = _run_helper_json(helper_map[platform], ["collections", ctype], timeout=25)
+            if code == 200:
+                _collections_cache_set(cache_key, raw)
+
+    if code != 200:
+        return code, raw
+
+    if ctype == "all":
+        res = {
+            "ok": True,
+            "platform": platform,
+            "type": "all",
+            "logged_in": True,
+            "account": raw.get("account") or {},
+        }
+        if "subcount" in raw:
+            res["subcount"] = raw["subcount"]
+        if "warnings" in raw:
+            res["warnings"] = raw["warnings"]
+        for k, v in raw.items():
+            if k in ("ok", "platform", "logged_in", "account", "subcount", "warnings"):
+                continue
+            if isinstance(v, list):
+                list_scope = scope if k in ("playlists", "favs") else "all"
+                sliced, total_f, has_more, counts = _filter_and_paginate(v, scope=list_scope, q=q, limit=limit, offset=offset)
+                blk: dict = {"total": total_f, "has_more": has_more, "items": sliced}
+                if counts is not None:
+                    blk["counts"] = counts
+                res[k] = blk
+            else:
+                res[k] = v
+        return 200, res
+
+    if platform == "netease":
+        raw_items = raw.get("items") or []
+    else:
+        raw_items = raw.get(ctype) if isinstance(raw.get(ctype), list) else (
+            raw.get("playlists") or raw.get("favs") or raw.get("items") or []
+        )
+    apply_scope = scope if ctype in ("playlists", "favs", "collected") else "all"
+    sliced, total_f, has_more, counts = _filter_and_paginate(raw_items, scope=apply_scope, q=q, limit=limit, offset=offset)
+    res = {
+        "ok": True,
+        "platform": platform,
+        "type": ctype,
+        "scope": scope,
+        "logged_in": True,
+        "account": raw.get("account") or {},
+        "total": total_f,
+        "limit": limit,
+        "offset": offset,
+        "has_more": has_more,
+        "items": sliced,
+    }
+    if counts is not None:
+        res["counts"] = counts
+    for extra_k in ("scope_required", "warning", "warnings"):
+        if extra_k in raw:
+            res[extra_k] = raw[extra_k]
+    return 200, res
+
+
+def _fetch_platform_collection_items(
+    platform: str,
+    itype: str,
+    item_id: str,
+    mid: str = "",
+    q: str = "",
+    limit: int = 100,
+    offset: int = 0,
+) -> tuple[int, dict]:
+    if platform == "netease":
+        cookie = _netease_cookie_str()
+        try:
+            return _netease_fetch_items(itype, item_id, cookie=cookie, q=q, limit=limit, offset=offset)
+        except Exception as e:
+            return 502, {"error": f"获取网易云曲目明细失败: {e}"}
+
+    helper_map = {
+        "qqmusic": QQM_HELPER,
+        "spotify": SPOTIFY_HELPER,
+        "bilibili": BILI_HELPER,
+    }
+    args = ["collection-items", itype, item_id]
+    if platform == "bilibili" and mid:
+        args.append(mid)
+    code, raw = _run_helper_json(helper_map[platform], args, timeout=30)
+    if code != 200:
+        return code, raw
+    raw_items = raw.get("items") or []
+    sliced, total_f, has_more, _ = _filter_and_paginate(raw_items, q=q, limit=limit, offset=offset)
+    return 200, {
+        "ok": True,
+        "platform": platform,
+        "type": itype,
+        "id": raw.get("id") or item_id,
+        "meta": raw.get("meta") or {},
+        "total": total_f,
+        "limit": limit,
+        "offset": offset,
+        "has_more": has_more,
+        "items": sliced,
+    }
+
+
+def _collections_overview_data(verify: bool = False) -> dict:
+    ne_cfg = False
+    try:
+        ne_cfg = "MUSIC_U=" in NETEASE_COOKIE.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        ne_cfg = False
+    qq_cfg = False
+    try:
+        qq_c = json.loads(QQM_CRED_FILE.read_text(encoding="utf-8"))
+        qq_cfg = bool(isinstance(qq_c, dict) and qq_c.get("musickey"))
+    except Exception:
+        qq_cfg = False
+    sp_cfg = False
+    try:
+        sp_d = json.loads(SPOTIFY_AUTH_FILE.read_text(encoding="utf-8"))
+        sp_cfg = bool(isinstance(sp_d, dict) and sp_d.get("client_id") and sp_d.get("refresh_token"))
+    except Exception:
+        sp_cfg = False
+    bili_cfg = False
+    try:
+        bili_cfg = BILI_COOKIE_FILE.is_file() and ("SESSDATA=" in BILI_COOKIE_FILE.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        bili_cfg = False
+
+    platforms = {
+        "netease": {
+            "label": "网易云音乐",
+            "cookie_configured": ne_cfg,
+            "logged_in": ne_cfg,
+            "types": COLLECTION_PLATFORM_TYPES["netease"],
+            "endpoint": "/api/collections/netease",
+            "items_endpoint": "/api/collections/netease/items",
+        },
+        "qqmusic": {
+            "label": "QQ音乐",
+            "cookie_configured": qq_cfg,
+            "logged_in": qq_cfg,
+            "types": COLLECTION_PLATFORM_TYPES["qqmusic"],
+            "endpoint": "/api/collections/qqmusic",
+            "items_endpoint": "/api/collections/qqmusic/items",
+        },
+        "spotify": {
+            "label": "Spotify",
+            "cookie_configured": sp_cfg,
+            "logged_in": sp_cfg,
+            "types": COLLECTION_PLATFORM_TYPES["spotify"],
+            "endpoint": "/api/collections/spotify",
+            "items_endpoint": "/api/collections/spotify/items",
+        },
+        "bilibili": {
+            "label": "哔哩哔哩",
+            "cookie_configured": bili_cfg,
+            "logged_in": bili_cfg,
+            "types": COLLECTION_PLATFORM_TYPES["bilibili"],
+            "endpoint": "/api/collections/bilibili",
+            "items_endpoint": "/api/collections/bilibili/items",
+        },
+    }
+
+    if verify:
+        if ne_cfg:
+            try:
+                acc = _netease_account_info(_netease_cookie_str())
+                platforms["netease"]["logged_in"] = bool(acc)
+                if acc:
+                    platforms["netease"]["account"] = acc
+            except Exception:
+                platforms["netease"]["logged_in"] = False
+        if qq_cfg:
+            qs = qqmusic_status()
+            platforms["qqmusic"]["logged_in"] = bool(qs.get("logged_in"))
+            platforms["qqmusic"]["detail"] = qs.get("output") or ""
+        if sp_cfg:
+            sc, s_out = _fetch_platform_collections("spotify", "playlists", limit=1, refresh=True)
+            platforms["spotify"]["logged_in"] = (sc == 200)
+            if sc == 200 and isinstance(s_out.get("account"), dict) and s_out["account"]:
+                platforms["spotify"]["account"] = s_out["account"]
+        if bili_cfg:
+            bs = bilibili_status()
+            platforms["bilibili"]["logged_in"] = bool(bs.get("logged_in"))
+            platforms["bilibili"]["detail"] = bs.get("output") or ""
+
+    return {"ok": True, "verified": verify, "platforms": platforms}
 
 
 def soundcloud_status():

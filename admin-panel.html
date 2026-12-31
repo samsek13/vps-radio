@@ -1204,6 +1204,157 @@
   .sr-actions { display: inline-flex; gap: 4px; flex: none; }
   .sr-actions button { padding: 3px 8px; font-size: 11px; }
 
+  /* Personal Collections Browser */
+  .collections-box {
+    margin-top: 12px;
+    border: 1px solid var(--line-strong);
+    background: var(--chassis-well);
+    padding: 10px 12px;
+  }
+  .col-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .col-body { margin-top: 10px; }
+  .col-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    margin-bottom: 8px;
+  }
+  .col-tab {
+    padding: 4px 9px;
+    font-size: 11px;
+    font-family: var(--font-mono);
+    background: var(--chassis-2);
+    border: 1px solid var(--line-subtle);
+    color: var(--ink-2);
+    box-shadow: none;
+  }
+  .col-tab:hover { color: var(--bone); border-color: var(--line-strong); }
+  .col-tab.active {
+    background: color-mix(in srgb, var(--brand) 22%, var(--chassis-2));
+    border-color: var(--brand);
+    color: var(--bone);
+    font-weight: 700;
+  }
+  .col-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+    flex-wrap: wrap;
+  }
+  .col-toolbar input[type="text"] { flex: 1 1 150px; padding: 5px 9px; font-size: 12px; }
+  .col-list {
+    max-height: 300px;
+    overflow-y: auto;
+    border: 1px solid var(--line-subtle);
+    background: rgba(0, 0, 0, 0.22);
+  }
+  .col-item { border-bottom: 1px solid rgba(255, 255, 255, 0.05); }
+  .col-item:last-child { border-bottom: 0; }
+  .col-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 9px;
+    min-width: 0;
+  }
+  .col-row:hover { background: rgba(255, 255, 255, 0.035); }
+  .col-cover {
+    width: 34px; height: 34px;
+    object-fit: cover;
+    border: 1px solid var(--line-subtle);
+    background: var(--chassis-2);
+    flex: none;
+  }
+  .col-meta { flex: 1; min-width: 0; }
+  .col-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--bone);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .col-sub {
+    font-size: 11px;
+    color: var(--ink-3);
+    font-family: var(--font-mono);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    margin-top: 2px;
+  }
+  .col-tag {
+    display: inline-block;
+    padding: 0 5px;
+    font-size: 10px;
+    font-family: var(--font-mono);
+    border: 1px solid var(--line-strong);
+    color: var(--ink-2);
+    margin-right: 5px;
+  }
+  .col-tag.liked { border-color: rgba(255, 30, 60, 0.55); color: #ff8ca0; }
+  .col-tag.sub { border-color: rgba(0, 230, 118, 0.45); color: #86efac; }
+  .col-actions { display: inline-flex; gap: 4px; flex: none; }
+  .col-actions button, .col-actions a.col-link {
+    padding: 3px 8px;
+    font-size: 11px;
+  }
+  a.col-link {
+    display: inline-flex;
+    align-items: center;
+    border: 1px solid var(--line-strong);
+    background: var(--chassis-2);
+    color: var(--ink);
+    text-decoration: none;
+  }
+  a.col-link:hover { border-color: var(--bone); color: var(--bone); }
+  .col-drawer {
+    border-top: 1px dashed var(--line-subtle);
+    background: rgba(0, 0, 0, 0.35);
+    padding: 6px 10px 8px 16px;
+    max-height: 220px;
+    overflow-y: auto;
+  }
+  .col-track-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    font-size: 12px;
+    min-width: 0;
+  }
+  .col-track-row:last-child { border-bottom: 0; }
+  .col-track-idx {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--ink-3);
+    min-width: 24px;
+    text-align: right;
+    flex: none;
+  }
+  .col-track-name {
+    flex: 1; min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ink);
+  }
+  .col-track-dur {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--ink-3);
+    flex: none;
+  }
+
   pre.out {
     background: var(--chassis-well);
     border: 1px solid var(--line-strong);
@@ -2126,6 +2277,21 @@
             </div>
             <hr class="divider">
             <div class="dim">在手机或电脑端 Spotify 客户端中选择设备 <b style="color:var(--bone)">"VPS Radio"</b> 放歌，即可全站同步接收高码率音频总线直播。</div>
+
+            <div class="collections-box" id="spCollectionsBox">
+              <div class="col-head">
+                <div class="lab" style="margin:0;">MY PLAYLISTS // 我的 Spotify 歌单与收藏</div>
+                <button type="button" id="spColToggle">展开浏览</button>
+              </div>
+              <div class="col-body" id="spColBody" style="display:none">
+                <div class="col-tabs" id="spColTabs"></div>
+                <div class="col-toolbar">
+                  <input type="text" id="spColFilter" placeholder="筛选歌单 / 单曲 / 专辑…">
+                  <button type="button" id="spColRefresh" class="subtle">刷新</button>
+                </div>
+                <div class="col-list" id="spColList"><div class="dim" style="padding:10px;">点击刷新查看…</div></div>
+              </div>
+            </div>
           </div>
 
           <!-- CH 02: Media Library -->
@@ -2229,14 +2395,37 @@
             <div class="account-box">
               <div class="row" style="justify-content:space-between;">
                 <div>
-                  <div class="lab" style="margin-bottom:3px;">AUTH // 账号扫码 (~15天有效)</div>
+                  <div class="lab" style="margin-bottom:3px;">AUTH // 扫码或导入 Cookie (~15天有效)</div>
                   <div id="ntStatus" class="dim">检查中…</div>
                 </div>
-                <button type="button" id="ntLogin">生成扫码二维码</button>
+                <div class="row">
+                  <button type="button" id="ntLogin">生成扫码二维码</button>
+                  <button type="button" id="ntCookieToggle">导入 Cookie</button>
+                  <button type="button" id="ntLogout" class="subtle">退出登录</button>
+                </div>
               </div>
               <div class="qrbox" id="qrBox" style="display:none">
                 <div class="qr-frame"><img id="qrImg" alt="网易云登录二维码"></div>
                 <div class="dim mono" id="qrState" style="margin-top:8px">等待扫码…</div>
+              </div>
+              <div class="row" id="ntCookieBox" style="display:none; margin-top:8px;">
+                <input type="password" id="ntCookieInput" placeholder="粘贴 music.163.com Cookie (需含 MUSIC_U)" style="flex:1; min-width:200px">
+                <button type="button" class="primary" id="ntCookieSave">保存验证</button>
+              </div>
+            </div>
+
+            <div class="collections-box" id="ntCollectionsBox">
+              <div class="col-head">
+                <div class="lab" style="margin:0;">MY COLLECTIONS // 收藏歌单 · 创建歌单 · 播客 · 专辑</div>
+                <button type="button" id="ntColToggle">展开浏览</button>
+              </div>
+              <div class="col-body" id="ntColBody" style="display:none">
+                <div class="col-tabs" id="ntColTabs"></div>
+                <div class="col-toolbar">
+                  <input type="text" id="ntColFilter" placeholder="筛选歌单名 / 创建者…">
+                  <button type="button" id="ntColRefresh" class="subtle">刷新</button>
+                </div>
+                <div class="col-list" id="ntColList"><div class="dim" style="padding:10px;">点击刷新查看…</div></div>
               </div>
             </div>
           </div>
@@ -2331,6 +2520,39 @@
               <select id="biliPlayOrder"><option value="repeat">单曲</option><option value="loop">循环</option><option value="seq">顺序</option><option value="shuffle">随机</option></select>
               <button type="button" class="primary" id="biliPlay">播放该视频</button>
               <button type="button" id="biliAddPl">+ 加入列表</button>
+            </div>
+
+            <hr class="divider">
+            <div class="account-box">
+              <div class="row" style="justify-content:space-between;">
+                <div>
+                  <div class="lab" style="margin-bottom:3px;">COOKIE // 可选（查看个人/私密收藏夹与订阅合集需 SESSDATA）</div>
+                  <div id="biliStatus" class="dim">检查中…</div>
+                </div>
+                <div class="row">
+                  <button type="button" id="biliCookieToggle">导入 Cookie</button>
+                  <button type="button" id="biliCookieClear" class="subtle">清除 Cookie</button>
+                </div>
+              </div>
+              <div class="row" id="biliCookieBox" style="display:none; margin-top:8px;">
+                <input type="password" id="biliCookieInput" placeholder="粘贴 bilibili.com Cookie (需含 SESSDATA)" style="flex:1; min-width:200px">
+                <button type="button" class="primary" id="biliCookieSave">保存验证</button>
+              </div>
+            </div>
+
+            <div class="collections-box" id="biliCollectionsBox">
+              <div class="col-head">
+                <div class="lab" style="margin:0;">MY COLLECTIONS // 我的收藏夹 · 收藏与合集</div>
+                <button type="button" id="biliColToggle">展开浏览</button>
+              </div>
+              <div class="col-body" id="biliColBody" style="display:none">
+                <div class="col-tabs" id="biliColTabs"></div>
+                <div class="col-toolbar">
+                  <input type="text" id="biliColFilter" placeholder="筛选收藏夹 / UP主…">
+                  <button type="button" id="biliColRefresh" class="subtle">刷新</button>
+                </div>
+                <div class="col-list" id="biliColList"><div class="dim" style="padding:10px;">点击刷新查看…</div></div>
+              </div>
             </div>
           </div>
 
@@ -2499,6 +2721,21 @@
               <div class="row" id="qqmCookieBox" style="display:none">
                 <input type="password" id="qqmCookieInput" placeholder="粘贴 y.qq.com Cookie (需含 uin 与 qm_keyst)" style="flex:1; min-width:200px">
                 <button type="button" class="primary" id="qqmCookieSave">保存验证</button>
+              </div>
+            </div>
+
+            <div class="collections-box" id="qqmCollectionsBox">
+              <div class="col-head">
+                <div class="lab" style="margin:0;">MY COLLECTIONS // 收藏歌单 · 创建歌单 · 专辑</div>
+                <button type="button" id="qqmColToggle">展开浏览</button>
+              </div>
+              <div class="col-body" id="qqmColBody" style="display:none">
+                <div class="col-tabs" id="qqmColTabs"></div>
+                <div class="col-toolbar">
+                  <input type="text" id="qqmColFilter" placeholder="筛选歌单名 / 歌手…">
+                  <button type="button" id="qqmColRefresh" class="subtle">刷新</button>
+                </div>
+                <div class="col-list" id="qqmColList"><div class="dim" style="padding:10px;">点击刷新查看…</div></div>
               </div>
             </div>
           </div>
@@ -4074,7 +4311,7 @@ function pollQqmQr() {
         clearInterval(qqmQrTimer); qqmQrKey = null;
         $("#qqmQrState").textContent = j.message || "登录成功 ✓ 凭据已保存";
         toast(j.message || "QQ音乐登录成功 ✓");
-        refreshQqm(); refreshStatus();
+        refreshQqm(); refreshStatus(); refreshCollectionBrowser("qqmusic", true);
       } else if (j.status === "scanned") {
         $("#qqmQrState").textContent = j.message || "已扫码，请在手机上点确认";
       } else if (j.status === "expired" || j.status === "refused" || j.status === "error") {
@@ -4113,13 +4350,52 @@ $("#qqmCookieSave").addEventListener("click", async () => {
     const r = await api("/admin/api/qqmusic-login-cookie", { cookie });
     $("#qqmCookieInput").value = ""; $("#qqmCookieBox").style.display = "none";
     toast(r.message || "Cookie 验证并保存成功 ✓");
-    refreshQqm(); refreshStatus();
+    refreshQqm(); refreshStatus(); refreshCollectionBrowser("qqmusic", true);
   } catch (e) { toast("Cookie 无效: " + e.message, true); }
 });
 $("#qqmLogout").addEventListener("click", async () => {
   clearInterval(qqmQrTimer); qqmQrKey = null; $("#qqmQrBox").style.display = "none";
-  try { await api("/admin/api/qqmusic-logout", {}); toast("已退出 QQ音乐登录"); refreshQqm(); refreshStatus(); }
+  try { await api("/admin/api/qqmusic-logout", {}); toast("已退出 QQ音乐登录"); refreshQqm(); refreshStatus(); refreshCollectionBrowser("qqmusic", true); }
   catch (e) { toast("退出失败: " + e.message, true); }
+});
+
+// ---------- Bilibili Optional Cookie ----------
+async function refreshBili() {
+  try {
+    const s = await api("/admin/api/bilibili-status");
+    const stEl = $("#biliStatus");
+    if (!stEl) return;
+    stEl.textContent = (s.output || "") + " ";
+    const badge = document.createElement("span");
+    badge.className = "badge " + (s.logged_in ? "ok" : "cur");
+    badge.innerHTML = '<span class="led"></span>' + (s.logged_in ? "已登录" : "匿名模式");
+    stEl.appendChild(badge);
+  } catch (e) {
+    const stEl = $("#biliStatus");
+    if (stEl) stEl.textContent = "查询失败: " + e.message;
+  }
+}
+refreshBili();
+$("#biliCookieToggle").addEventListener("click", () => {
+  const box = $("#biliCookieBox");
+  box.style.display = box.style.display === "none" ? "flex" : "none";
+});
+$("#biliCookieSave").addEventListener("click", async () => {
+  const cookie = $("#biliCookieInput").value.trim();
+  if (!cookie) return toast("请输入 Bilibili Cookie (需含 SESSDATA)", true);
+  try {
+    const r = await api("/admin/api/bilibili-cookie", { cookie });
+    $("#biliCookieInput").value = ""; $("#biliCookieBox").style.display = "none";
+    toast(r.message || "Bilibili Cookie 已保存 ✓");
+    refreshBili(); refreshStatus(); refreshCollectionBrowser("bilibili", true);
+  } catch (e) { toast("保存失败: " + e.message, true); }
+});
+$("#biliCookieClear").addEventListener("click", async () => {
+  try {
+    const r = await api("/admin/api/bilibili-logout", {});
+    toast(r.message || "已清除 Bilibili Cookie");
+    refreshBili(); refreshStatus(); refreshCollectionBrowser("bilibili", true);
+  } catch (e) { toast("清除失败: " + e.message, true); }
 });
 
 // ---------- Xiaohongshu Optional Cookie ----------
@@ -4209,7 +4485,7 @@ function startPoll() {
         clearInterval(qrTimer); qrKey = null;
         $("#qrState").textContent = "登录成功 ✓ cookie 已更新";
         toast("网易云登录成功 ✓");
-        refreshNt(); refreshStatus();
+        refreshNt(); refreshStatus(); refreshCollectionBrowser("netease", true);
       } else if (j.code === 802) {
         $("#qrState").textContent = "已扫码, 请在手机上点确认";
       } else if (j.code === 800 || j.code === "EXPIRED") {
@@ -4221,6 +4497,382 @@ function startPoll() {
     } catch {}
   }, 2500);
 }
+
+$("#ntCookieToggle").addEventListener("click", () => {
+  const box = $("#ntCookieBox");
+  box.style.display = box.style.display === "none" ? "flex" : "none";
+});
+$("#ntCookieSave").addEventListener("click", async () => {
+  const cookie = $("#ntCookieInput").value.trim();
+  if (!cookie) return toast("请输入网易云 Cookie (需含 MUSIC_U)", true);
+  try {
+    const r = await api("/admin/api/netease-login-cookie", { cookie });
+    $("#ntCookieInput").value = ""; $("#ntCookieBox").style.display = "none";
+    toast(r.message || "网易云 Cookie 验证并保存成功 ✓");
+    refreshNt(); refreshStatus(); refreshCollectionBrowser("netease", true);
+  } catch (e) { toast("Cookie 无效: " + e.message, true); }
+});
+$("#ntLogout").addEventListener("click", async () => {
+  clearInterval(qrTimer); qrKey = null; $("#qrBox").style.display = "none";
+  try {
+    await api("/admin/api/netease-logout", {});
+    toast("已退出网易云登录");
+    refreshNt(); refreshStatus(); refreshCollectionBrowser("netease", true);
+  } catch (e) { toast("退出失败: " + e.message, true); }
+});
+
+// ---------- Platform Personal Collections Browser ----------
+const _collectionBrowsers = {};
+function refreshCollectionBrowser(platform, forceRefresh = false) {
+  const b = _collectionBrowsers[platform];
+  if (b && b.isOpen()) b.load(forceRefresh);
+}
+
+function wireCollectionsBrowser(cfg) {
+  const toggleBtn = $(cfg.toggleId);
+  const bodyEl = $(cfg.bodyId);
+  const tabsEl = $(cfg.tabsId);
+  const filterEl = $(cfg.filterId);
+  const refreshBtn = $(cfg.refreshId);
+  const listEl = $(cfg.listId);
+  if (!toggleBtn || !bodyEl || !tabsEl || !listEl) return;
+
+  let curTab = cfg.tabs[0];
+  let open = false;
+  let lastItems = [];
+  let lastCounts = null;
+  let filterTimer = null;
+
+  function renderTabs() {
+    tabsEl.innerHTML = "";
+    cfg.tabs.forEach((tab) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "col-tab" + (tab === curTab ? " active" : "");
+      let cntSuffix = "";
+      if (lastCounts && tab.countKey && typeof lastCounts[tab.countKey] === "number") {
+        cntSuffix = ` (${lastCounts[tab.countKey]})`;
+      }
+      btn.textContent = tab.label + cntSuffix;
+      btn.addEventListener("click", () => {
+        curTab = tab;
+        renderTabs();
+        load(false);
+      });
+      tabsEl.appendChild(btn);
+    });
+  }
+
+  function safeImgUrl(u) {
+    return /^https?:\/\//i.test(String(u || "")) ? String(u) : "";
+  }
+
+  async function toggleTracksDrawer(item, drawerEl, itemType) {
+    if (drawerEl.style.display !== "none") {
+      drawerEl.style.display = "none";
+      return;
+    }
+    drawerEl.style.display = "block";
+    if (drawerEl.dataset.loaded === "1") return;
+    drawerEl.innerHTML = '<div class="dim" style="padding:4px 0;">加载曲目中…</div>';
+    try {
+      const qs = new URLSearchParams({ type: itemType, id: String(item.id || ""), limit: "100", offset: "0" });
+      if (cfg.platform === "bilibili" && itemType === "season" && item.upper_mid) {
+        qs.set("mid", String(item.upper_mid));
+      }
+      const d = await api(`/admin/api/collections/${cfg.platform}/items?${qs.toString()}`);
+      const tracks = d.items || [];
+      drawerEl.dataset.loaded = "1";
+      drawerEl.innerHTML = "";
+      if (!tracks.length) {
+        drawerEl.innerHTML = '<div class="dim" style="padding:4px 0;">暂无可展示曲目</div>';
+        return;
+      }
+      tracks.forEach((tr, i) => {
+        const row = document.createElement("div");
+        row.className = "col-track-row";
+        const idxEl = document.createElement("span");
+        idxEl.className = "col-track-idx";
+        idxEl.textContent = String((typeof tr.index === "number" ? tr.index : i) + 1).padStart(2, "0");
+        const nameEl = document.createElement("span");
+        nameEl.className = "col-track-name";
+        const artistsTxt = Array.isArray(tr.artists) && tr.artists.length ? ` — ${tr.artists.join("/")}` : "";
+        nameEl.textContent = (tr.title || tr.id || "未知曲目") + artistsTxt;
+        nameEl.title = nameEl.textContent;
+        row.appendChild(idxEl);
+        row.appendChild(nameEl);
+        if (tr.duration_sec > 0) {
+          const durEl = document.createElement("span");
+          durEl.className = "col-track-dur";
+          durEl.textContent = fmtDur(tr.duration_sec);
+          row.appendChild(durEl);
+        }
+        if (tr.play_cmd && tr.play_cmd.cmd) {
+          const pBtn = document.createElement("button");
+          pBtn.type = "button";
+          pBtn.className = "primary";
+          pBtn.style.cssText = "padding:2px 7px; font-size:10.5px;";
+          pBtn.textContent = "▶";
+          pBtn.title = "立即播放该曲目";
+          pBtn.addEventListener("click", () => cmd(tr.play_cmd.cmd, tr.play_cmd.args || []));
+          row.appendChild(pBtn);
+          if (typeof window.addTrackToJamPlaylist === "function") {
+            const aBtn = document.createElement("button");
+            aBtn.type = "button";
+            aBtn.style.cssText = "padding:2px 7px; font-size:10.5px;";
+            aBtn.textContent = "+";
+            aBtn.title = "加入当前 JAM 播放列表";
+            aBtn.addEventListener("click", () => window.addTrackToJamPlaylist({
+              source: cfg.platform,
+              id: tr.id,
+              title: (tr.title || tr.id) + (Array.isArray(tr.artists) && tr.artists.length ? ` - ${tr.artists.join("/")}` : ""),
+              duration: tr.duration_sec || undefined,
+            }));
+            row.appendChild(aBtn);
+          }
+        } else if (/^https?:\/\//i.test(String(tr.external_url || ""))) {
+          const ext = document.createElement("a");
+          ext.className = "col-link";
+          ext.href = tr.external_url;
+          ext.target = "_blank";
+          ext.rel = "noopener";
+          ext.style.cssText = "padding:1px 6px; font-size:10.5px;";
+          ext.textContent = "↗";
+          row.appendChild(ext);
+        }
+        drawerEl.appendChild(row);
+      });
+      if (d.has_more) {
+        const moreEl = document.createElement("div");
+        moreEl.className = "dim mono";
+        moreEl.style.cssText = "padding:6px 0 2px; font-size:11px;";
+        moreEl.textContent = `仅预览前 ${tracks.length} / ${d.total} 首（完整翻页可通过 HTTP API offset 参数获取）`;
+        drawerEl.appendChild(moreEl);
+      }
+    } catch (e) {
+      drawerEl.innerHTML = `<div class="dim" style="padding:4px 0; color:#ff8ca0;">加载失败: ${escapeHtml(e.message)}</div>`;
+    }
+  }
+
+  function renderList(data) {
+    listEl.innerHTML = "";
+    if (data && data.warning) {
+      const warn = document.createElement("div");
+      warn.className = "dim";
+      warn.style.cssText = "padding:8px 10px; border-bottom:1px solid var(--line-subtle); color:var(--amber);";
+      warn.textContent = "⚠ " + data.warning;
+      listEl.appendChild(warn);
+    }
+    const items = (data && data.items) || [];
+    lastItems = items;
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "dim";
+      empty.style.padding = "12px";
+      empty.textContent = "该分类暂无可展示条目";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    items.forEach((item) => {
+      const wrap = document.createElement("div");
+      wrap.className = "col-item";
+      const row = document.createElement("div");
+      row.className = "col-row";
+
+      const imgSrc = safeImgUrl(item.cover);
+      if (imgSrc) {
+        const img = document.createElement("img");
+        img.className = "col-cover";
+        img.loading = "lazy";
+        img.alt = "";
+        img.src = imgSrc;
+        row.appendChild(img);
+      }
+
+      const meta = document.createElement("div");
+      meta.className = "col-meta";
+      const titleEl = document.createElement("div");
+      titleEl.className = "col-title";
+      const displayTitle = item.name || item.title || item.id || "未命名";
+      titleEl.textContent = displayTitle;
+      titleEl.title = displayTitle;
+
+      const subEl = document.createElement("div");
+      subEl.className = "col-sub";
+      if (item.is_liked) {
+        const tag = document.createElement("span");
+        tag.className = "col-tag liked";
+        tag.textContent = "我喜欢";
+        subEl.appendChild(tag);
+      } else if (item.subscribed) {
+        const tag = document.createElement("span");
+        tag.className = "col-tag sub";
+        tag.textContent = item.item_kind === "season" ? "订阅合集" : "收藏";
+        subEl.appendChild(tag);
+      } else if (item.kind === "created") {
+        const tag = document.createElement("span");
+        tag.className = "col-tag";
+        tag.textContent = item.is_private ? "私密" : "自建";
+        subEl.appendChild(tag);
+      }
+      const subParts = [];
+      if (typeof item.track_count === "number" && item.track_count > 0) subParts.push(`${item.track_count}首`);
+      else if (typeof item.program_count === "number" && item.program_count > 0) subParts.push(`${item.program_count}期`);
+      else if (item.duration_sec > 0) subParts.push(fmtDur(item.duration_sec));
+      if (item.creator && item.creator.nickname) subParts.push(`by ${item.creator.nickname}`);
+      else if (Array.isArray(item.artists) && item.artists.length) subParts.push(item.artists.join("/"));
+      if (item.category) subParts.push(item.category);
+      subEl.appendChild(document.createTextNode(subParts.join(" · ") || String(item.id || "")));
+
+      meta.appendChild(titleEl);
+      meta.appendChild(subEl);
+      row.appendChild(meta);
+
+      const acts = document.createElement("div");
+      acts.className = "col-actions";
+      const drawerEl = document.createElement("div");
+      drawerEl.className = "col-drawer";
+      drawerEl.style.display = "none";
+
+      const itemType = curTab.itemTypeFn ? curTab.itemTypeFn(item) : curTab.itemType;
+      if (itemType && item.id) {
+        const viewBtn = document.createElement("button");
+        viewBtn.type = "button";
+        viewBtn.textContent = "曲目";
+        viewBtn.title = "展开查看包含曲目";
+        viewBtn.addEventListener("click", () => toggleTracksDrawer(item, drawerEl, itemType));
+        acts.appendChild(viewBtn);
+      }
+
+      if (item.play_cmd && item.play_cmd.cmd) {
+        const playBtn = document.createElement("button");
+        playBtn.type = "button";
+        playBtn.className = "primary";
+        playBtn.textContent = "▶ 播放";
+        playBtn.addEventListener("click", () => cmd(item.play_cmd.cmd, item.play_cmd.args || []));
+        acts.appendChild(playBtn);
+      } else if (/^https?:\/\//i.test(String(item.external_url || ""))) {
+        const ext = document.createElement("a");
+        ext.className = "col-link";
+        ext.href = item.external_url;
+        ext.target = "_blank";
+        ext.rel = "noopener";
+        ext.textContent = "↗ 打开";
+        acts.appendChild(ext);
+      }
+
+      const importCtx = curTab.importCtxFn ? curTab.importCtxFn(item) : curTab.importCtx;
+      if (importCtx && typeof window.importCollectionToJamPlaylist === "function") {
+        const addBtn = document.createElement("button");
+        addBtn.type = "button";
+        addBtn.textContent = "+ 列表";
+        addBtn.title = "导入到当前 JAM 播放列表";
+        addBtn.addEventListener("click", () => {
+          const cid = (cfg.platform === "bilibili" && importCtx === "season" && item.upper_mid)
+            ? `https://space.bilibili.com/${item.upper_mid}/lists?sid=${item.id}`
+            : String(item.id || "");
+          window.importCollectionToJamPlaylist(cfg.platform, importCtx, cid);
+        });
+        acts.appendChild(addBtn);
+      }
+
+      row.appendChild(acts);
+      wrap.appendChild(row);
+      wrap.appendChild(drawerEl);
+      listEl.appendChild(wrap);
+    });
+  }
+
+  async function load(forceRefresh = false) {
+    listEl.innerHTML = '<div class="dim" style="padding:10px;">加载中…</div>';
+    try {
+      const qs = new URLSearchParams({ type: curTab.type, limit: "100", offset: "0" });
+      if (curTab.scope) qs.set("scope", curTab.scope);
+      const qVal = (filterEl && filterEl.value || "").trim();
+      if (qVal) qs.set("q", qVal);
+      if (forceRefresh) qs.set("refresh", "1");
+      const r = await fetch(`/admin/api/collections/${cfg.platform}?${qs.toString()}`);
+      const d = await r.json().catch(() => ({ error: "bad response" }));
+      if (!r.ok) {
+        if (r.status === 412 || d.code === "not_logged_in") {
+          listEl.innerHTML = `<div class="dim" style="padding:12px;">${escapeHtml(d.error || "请先配置对应平台 Cookie / 授权后查看个人收藏")}</div>`;
+          return;
+        }
+        throw new Error(d.error || r.status);
+      }
+      if (d.counts) {
+        lastCounts = d.counts;
+        renderTabs();
+      }
+      renderList(d);
+    } catch (e) {
+      listEl.innerHTML = `<div class="dim" style="padding:12px; color:#ff8ca0;">加载失败: ${escapeHtml(e.message)}</div>`;
+    }
+  }
+
+  renderTabs();
+  toggleBtn.addEventListener("click", () => {
+    open = !open;
+    bodyEl.style.display = open ? "block" : "none";
+    toggleBtn.textContent = open ? "收起" : "展开浏览";
+    if (open && !lastItems.length) load(false);
+  });
+  if (refreshBtn) refreshBtn.addEventListener("click", () => load(true));
+  if (filterEl) {
+    filterEl.addEventListener("input", () => {
+      clearTimeout(filterTimer);
+      filterTimer = setTimeout(() => { if (open) load(false); }, 250);
+    });
+  }
+  _collectionBrowsers[cfg.platform] = { load, isOpen: () => open };
+}
+
+wireCollectionsBrowser({
+  platform: "netease",
+  toggleId: "#ntColToggle", bodyId: "#ntColBody", tabsId: "#ntColTabs",
+  filterId: "#ntColFilter", refreshId: "#ntColRefresh", listId: "#ntColList",
+  tabs: [
+    { label: "收藏歌单", type: "playlists", scope: "subscribed", countKey: "subscribed", itemType: "playlist", importCtx: "playlist" },
+    { label: "创建歌单", type: "playlists", scope: "created", countKey: "created", itemType: "playlist", importCtx: "playlist" },
+    { label: "我喜欢", type: "playlists", scope: "liked", countKey: "liked", itemType: "playlist", importCtx: "playlist" },
+    { label: "推荐歌单", type: "recommend_playlists", itemType: "playlist", importCtx: "playlist" },
+    { label: "订阅播客", type: "podcasts", itemType: "podcast", importCtx: "podcast" },
+    { label: "收藏专辑", type: "albums", itemType: "album", importCtx: "album" },
+  ],
+});
+wireCollectionsBrowser({
+  platform: "qqmusic",
+  toggleId: "#qqmColToggle", bodyId: "#qqmColBody", tabsId: "#qqmColTabs",
+  filterId: "#qqmColFilter", refreshId: "#qqmColRefresh", listId: "#qqmColList",
+  tabs: [
+    { label: "收藏歌单", type: "playlists", scope: "subscribed", countKey: "subscribed", itemType: "playlist", importCtx: "playlist" },
+    { label: "创建歌单", type: "playlists", scope: "created", countKey: "created", itemType: "playlist", importCtx: "playlist" },
+    { label: "我喜欢", type: "playlists", scope: "liked", countKey: "liked", itemType: "playlist", importCtx: "playlist" },
+    { label: "收藏专辑", type: "albums", itemType: "album", importCtx: "album" },
+  ],
+});
+wireCollectionsBrowser({
+  platform: "bilibili",
+  toggleId: "#biliColToggle", bodyId: "#biliColBody", tabsId: "#biliColTabs",
+  filterId: "#biliColFilter", refreshId: "#biliColRefresh", listId: "#biliColList",
+  tabs: [
+    { label: "全部收藏", type: "favs", scope: "all", countKey: "total", itemTypeFn: (it) => (it.item_kind === "season" ? "season" : "fav"), importCtxFn: (it) => (it.item_kind === "season" ? "season" : "fav") },
+    { label: "创建收藏夹", type: "favs", scope: "created", countKey: "created", itemType: "fav", importCtx: "fav" },
+    { label: "收藏与合集", type: "favs", scope: "subscribed", countKey: "subscribed", itemTypeFn: (it) => (it.item_kind === "season" ? "season" : "fav"), importCtxFn: (it) => (it.item_kind === "season" ? "season" : "fav") },
+  ],
+});
+wireCollectionsBrowser({
+  platform: "spotify",
+  toggleId: "#spColToggle", bodyId: "#spColBody", tabsId: "#spColTabs",
+  filterId: "#spColFilter", refreshId: "#spColRefresh", listId: "#spColList",
+  tabs: [
+    { label: "我的歌单", type: "playlists", scope: "all", countKey: "total", itemType: "playlist" },
+    { label: "收藏歌单", type: "playlists", scope: "subscribed", countKey: "subscribed", itemType: "playlist" },
+    { label: "收藏单曲", type: "liked_tracks" },
+    { label: "收藏专辑", type: "albums", itemType: "album" },
+  ],
+});
 
 // ---------- Spotify Web API Modal ----------
 function openSpotifyModal() {
@@ -4272,7 +4924,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const d = await r.json();
         if (d.ok) {
           spModalMsg.innerHTML = '<span style="color:#00f080">✓ 授权成功并已生效！现在可以在后台随时切歌了</span>';
-          setTimeout(() => { closeSpotifyModal(); refreshStatus(); }, 1500);
+          setTimeout(() => { closeSpotifyModal(); refreshStatus(); refreshCollectionBrowser("spotify", true); }, 1500);
         } else spModalMsg.innerHTML = `<span style="color:#ff6b81">绑定失败: ${escapeHtml(d.error || "未知错误")}</span>`;
       } catch (err) { spModalMsg.innerHTML = `<span style="color:#ff6b81">请求出错: ${escapeHtml(err.message)}</span>`; }
     };
@@ -4287,7 +4939,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const d = await r.json();
         if (d.ok) {
           spModalMsg.innerHTML = '<span style="color:#00f080">✓ 凭据验证有效并已生效！</span>';
-          setTimeout(() => { closeSpotifyModal(); refreshStatus(); }, 1200);
+          setTimeout(() => { closeSpotifyModal(); refreshStatus(); refreshCollectionBrowser("spotify", true); }, 1200);
         } else spModalMsg.innerHTML = `<span style="color:#ff6b81">保存失败: ${escapeHtml(d.error || "未知错误")}</span>`;
       } catch (e) { spModalMsg.innerHTML = `<span style="color:#ff6b81">请求错误: ${escapeHtml(e.message)}</span>`; }
     };
@@ -5147,6 +5799,31 @@ function calcVirtualRange(scrollTop, viewportHeight, totalCount, rowHeight = 50,
       loadPlaylistList(false);
       toast(`已加入列表「${curPlaylistName}」✓`);
     } catch (e) { toast("添加失败: " + e.message, true); }
+  };
+
+  window.importCollectionToJamPlaylist = async (src, ctx, cid) => {
+    try {
+      const res = await api("/admin/api/playlists/resolve", {
+        name: curPlaylistName,
+        source: src,
+        ctx,
+        cid: String(cid || ""),
+        commit_single: true,
+      });
+      if (res.status === "added") {
+        curTracks = (res.playlist && res.playlist.tracks) || [];
+        const addedIdx = typeof res.added_index === "number" ? res.added_index : Math.max(0, curTracks.length - 1);
+        markJustAdded(addedIdx, 1);
+        recomputeViewEntries();
+        scrollToTrackIndex(addedIdx);
+        loadPlaylistList(false);
+        toast(`已加入「${curPlaylistName}」✓`);
+      } else if (res.status === "confirm") {
+        await finalizePreviewAndMaybePlay(res, false);
+      }
+    } catch (e) {
+      toast("导入列表失败: " + e.message, true);
+    }
   };
 
   window._updatePlaylistNowPlaying = (src) => {
