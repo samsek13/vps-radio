@@ -75,6 +75,7 @@
 #   radioctl seek <时点>                 # 从指定时点播放当前曲目 (如 01:30 或 90)
 #   radioctl speed [倍率]                # 查看或设置播放倍速 (0.5 ~ 3.0, 如 1.25 或 1.5)
 #   radioctl volume [倍数]               # 查看或设置音量放大倍数 (如 1.5)
+#   radioctl eq [on|off|reset|preset <名>|bands <10值>|[band] <段> <dB>] # 查看或设置 10段音频均衡器
 #   radioctl bridge [子命令]             # 查看或设置曲目桥接 (smart|crossfade|dj_eq|echo|vinyl|off [秒数])
 #   radioctl ls                          # 列出媒体库 (/var/lib/radiod/media)
 #   radioctl upload-hint                 # 提示 scp 命令行
@@ -106,7 +107,7 @@ XHS_HELPER="/usr/local/bin/xiaohongshu-helper"
 PLAYLIST_HELPER="/usr/local/bin/jam-playlist-helper"
 SPOTIFY_HELPER="/usr/local/bin/spotify-helper"
 
-usage() { sed -n '2,81p' "$0"; exit "${1:-0}"; }
+usage() { sed -n '2,82p' "$0"; exit "${1:-0}"; }
 
 audit_log_cli() {
     local line="${1:-}"
@@ -164,6 +165,8 @@ elif cmd == "volume":
     action, category, target = "volume", "audio", f"{args[0]}x" if args else ""
 elif cmd == "bridge":
     action, category, target = "bridge", "audio", " ".join(args) if args else ""
+elif cmd == "eq":
+    action, category, target = "eq", "audio", " ".join(args) if args else ""
 elif cmd == "switch-to-spotify":
     action, category, target = "switch_source", "source", "spotify"
 elif cmd.startswith("switch-to-"):
@@ -348,6 +351,7 @@ case "${1:-status}" in
             esac
             _cur_sp="$(cat /var/lib/radiod/play_speed 2>/dev/null || cat /run/radiod/play_speed 2>/dev/null || echo '1.0')"
             _cur_vol="$(cat /var/lib/radiod/bus_volume 2>/dev/null || echo '1.0')"
+            _cur_eq="$(python3 -c 'import json; d=json.load(open("/var/lib/radiod/bus_eq.json")); print(("开" if d.get("enabled",True) else "旁路") + "/" + str(d.get("preset","flat")))' 2>/dev/null || echo '开/flat')"
             _cur_lst="$(cat /run/radiod/listeners 2>/dev/null || echo '0')"
             _cur_br="$(python3 -c '
 import json
@@ -371,9 +375,9 @@ except Exception:
 print(f"{m} {d:g}s{extra}")
 ' 2>/dev/null || echo "smart 5s")"
             if [ -f /run/radiod/idle.on ]; then
-                echo "状态更新于 ${ago}s 前  (在线听众: ${_cur_lst} 人 [⏸ 0听众待机暂停] | 播放倍速: ${_cur_sp}x | 音量增益: ${_cur_vol}x | 桥接: ${_cur_br})"
+                echo "状态更新于 ${ago}s 前  (在线听众: ${_cur_lst} 人 [⏸ 0听众待机暂停] | 播放倍速: ${_cur_sp}x | 音量增益: ${_cur_vol}x | EQ: ${_cur_eq} | 桥接: ${_cur_br})"
             else
-                echo "状态更新于 ${ago}s 前  (在线听众: ${_cur_lst} 人 | 播放倍速: ${_cur_sp}x | 音量增益: ${_cur_vol}x | 桥接: ${_cur_br})"
+                echo "状态更新于 ${ago}s 前  (在线听众: ${_cur_lst} 人 | 播放倍速: ${_cur_sp}x | 音量增益: ${_cur_vol}x | EQ: ${_cur_eq} | 桥接: ${_cur_br})"
             fi
             # 最近一次控制命令的处理结果 (radiod 写 /run/radiod/cmd.result: ts|OK/FAIL|文本)
             if [ -r "$CMD_RESULT" ]; then
@@ -1604,6 +1608,35 @@ print(f"播放倍速已调整为 {sp}x (从 {hms} 无缝续播)")
         else
             cur="$(cat /var/lib/radiod/bus_volume 2>/dev/null || echo '1.0')"
             echo "当前音量倍数: ${cur}x (设置请运行: radioctl volume <倍数>)"
+        fi
+        ;;
+    eq)
+        if [ $# -ge 2 ]; then
+            shift
+            send "eq $*"
+            echo "已发送均衡器调节命令: eq $*"
+        else
+            python3 -c '
+import json
+labels = ["31Hz","62Hz","125Hz","250Hz","500Hz","1kHz","2kHz","4kHz","8kHz","16kHz"]
+st = {"enabled": True, "preset": "flat", "bands": [0.0]*10}
+try:
+    with open("/var/lib/radiod/bus_eq.json", "r", encoding="utf-8") as f:
+        d = json.load(f)
+    if isinstance(d, dict):
+        st["enabled"] = bool(d.get("enabled", True))
+        st["preset"] = d.get("preset", "flat")
+        if isinstance(d.get("bands"), list) and len(d["bands"]) == 10:
+            st["bands"] = d["bands"]
+except Exception:
+    pass
+state_str = "开启" if st["enabled"] else "旁路"
+preset_str = st["preset"]
+print(f"当前均衡器: {state_str}  预设: {preset_str}")
+print("  " + "  ".join(f"{l}:{g:+.1f}" for l, g in zip(labels, st["bands"])))
+print("用法: radioctl eq on|off|reset | preset <flat|bass|vocal|electronic|rock|jazz|classical|pop|late_night>")
+print("      radioctl eq bands <g0,g1,...,g9> | [band] <0-9或频率> <dB>")
+'
         fi
         ;;
     bridge)

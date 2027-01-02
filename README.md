@@ -13,7 +13,7 @@
 ┌────────────────────────────────────────────────────────┐
 │ 常驻总线 (永不动)                                      │
 │   音频 FIFO ──▶ ffmpeg (-re)                           │
-│                   ├─ azmq 动态音量调节 (0.1~10.0x)     │
+│                   ├─ azmq 动态音量 (0.1~10.0x) + 10段EQ │
 │                   └─ 编码为 Opus 128k                  │
 │                        │ RTSP (:8554/live)             │
 │                        ▼                               │
@@ -50,8 +50,8 @@
   - 内置纯 Python + NumPy 实时双卡座音频桥接引擎（`DeckSpool` 磁带卷轴 + 异步 `radio-dj` MIR 分析 + SQLite 缓存 + 独立 Spotify 前瞻缓冲），覆盖全部音源（含 Spotify Connect `librespot`）。
   - 支持 `dj`（真人感 AI DJ：RubberBand 不变调对拍变速 + 3 段 Isolator EQ 低频交换 + 共振滤波 + 无鼓前奏智能跳/叠决策 + 跑道 Loop & 曲中杀手级鼓点自循环 + 可选 BPM/Camelot 智能排歌）、`smart`、`crossfade`、`dj_eq`、`echo`、`vinyl`、`off` 7 种过渡模式（1~16s），配合 BPM 同步乒乓回声与安全响度匹配。
   - 若 `radio-bridge` 缺失则自动优雅回落至 `radio-silence-fill` 常驻总线静音垫架构，听众不断开重连。
-- **动态音量平滑控制**: 
-  - 依托 ffmpeg `azmq` 滤镜，无需重启动进程即可实时按倍率无级调节音量（0.1x ~ 10.0x），并支持增益持久化。
+- **动态音量与 10 段音频均衡器控制**: 
+  - 依托 ffmpeg `azmq` 滤镜，无需重启进程即可实时按倍率无级调节音量（0.1x ~ 10.0x），并通过 10 段 ISO 倍频程图形均衡器（`31Hz ~ 16kHz`，`-12 ~ +12 dB`，内置 9 组预设及旁路模式）微调音色，同时支持持久化（`/var/lib/radiod/bus_volume`、`/var/lib/radiod/bus_eq.json`）。
 - **灵活的播放模式控制**: 
   - 支持 `repeat`（单曲循环）、`loop`（列表循环）、`seq`（列表顺序单次）、`shuffle`（乱序洗牌）热切换。
 - **双端控制体验与操作审计**:
@@ -155,6 +155,10 @@ radioctl forward 30      # 当前曲目快进指定秒数 (默认 30 秒)
 radioctl seek 01:30      # 当前曲目快进/跳转至指定时点 (支持 mm:ss、hh:mm:ss 或纯秒数)
 radioctl speed 1.25      # 动态调整播放倍速 (0.5 ~ 3.0，不变调变速，当前进度无缝接力)
 radioctl volume 1.2      # 动态调整音量倍率 (0.1 ~ 10.0)
+radioctl eq              # 查看当前 10 段均衡器状态与各频段增益
+radioctl eq preset vocal # 切换 EQ 预设 (flat|bass|vocal|electronic|rock|jazz|classical|pop|late_night)
+radioctl eq band 1k 3.5  # 调节单个频段增益 (-12.0 ~ +12.0 dB)
+radioctl eq off          # 旁路均衡器 (保留曲线) / radioctl eq on 恢复 / reset 归零
 radioctl bridge          # 查看曲目桥接与 AI DJ 状态 (模式/BPM/调性/规划过渡/循环动态)
 radioctl bridge dj 8     # 热切换真人感 AI DJ 模式与时长 (dj|smart|crossfade|dj_eq|echo|vinyl|off, 1~16s)
 radioctl bridge intro_skip auto   # 无鼓前奏策略 (auto|always|off)

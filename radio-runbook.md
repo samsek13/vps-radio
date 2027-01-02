@@ -111,6 +111,7 @@ radio-admin.service # 管理面板后端 (python3, 127.0.0.1:8811): /admin 的 A
 | `/etc/systemd/system/radio-admin.service` | 面板后端单元 (User=radiod) |
 | `/var/lib/radiod/admin_token`| 面板内层 Bearer token (600; Caddy 注入, 改后同步改 Caddyfile) |
 | `/var/lib/radiod/volume`     | 音量缩放倍数持久化文件 (0.1~10.0, 默认 1.0, 666) |
+| `/var/lib/radiod/bus_eq.json`| 10段音频均衡器持久化配置 (enabled/preset/bands, 644) |
 | `/var/lib/radiod/media/`    | **媒体库**, 音频文件放这里 (755, radiod:radiod) |
 | `/var/lib/radiod/`          | librespot Spotify 凭据缓存 + `last_source` (重启恢复用) |
 | `/var/lib/radiod/netease_cookie` | 网易云登录 cookie (单行 `MUSIC_U=...; __csrf=...`, 666, ~15 天过期) |
@@ -253,6 +254,10 @@ radioctl skip                                    # 跳当前 Bandcamp 曲目 (�
 radioctl mode repeat|loop|seq|shuffle       # 切换播放模式 (单曲循环|列表循环|列表顺序|随机播放)
 radioctl volume                             # 查看当前音量倍数 (默认 1.0)
 radioctl volume 1.5                         # 调节音量为 1.5 倍 (支持 0.1 ~ 10.0，实时 ZMQ 生效并存盘)
+radioctl eq                                 # 查看当前 10 段均衡器状态与频段曲线
+radioctl eq preset vocal                    # 切换 EQ 预设 (flat|bass|vocal|electronic|rock|jazz|classical|pop|late_night)
+radioctl eq band 1k 3.5                     # 调节单频段增益 (-12.0 ~ +12.0 dB)
+radioctl eq off|on|reset                    # 旁路(保留曲线) / 开启 / 归零
 ```
 
 - **模式定义**:
@@ -260,7 +265,7 @@ radioctl volume 1.5                         # 调节音量为 1.5 倍 (支持 0.
   - `loop` (列表循环): 列表顺序播放，到底后重新回到第 1 首 (合集/收藏夹/播客默认)
   - `seq` (列表顺序): 列表顺播，整轮播完后回落 spotify
   - `shuffle` (随机播放): 列表洗牌乱序播放，一轮播完重新洗牌继续
-- **实时音量调节**: 总线 ffmpeg 内置 `azmq` 滤镜，音量调整直接经 Unix Domain Socket `/run/radiod/ffmpeg-azmq.sock` 毫秒级调节，无需重启进程，且即刻写入 `/var/lib/radiod/volume` 持久化保存。
+- **实时音量与 10 段均衡器调节**: 总线 ffmpeg 内置 `azmq` 滤镜与 10 段 `equalizer@eq0..eq9`，音量与均衡器调整直接通过 ZMQ（`tcp://127.0.0.1:5555`）毫秒级生效，无需重启进程，并分别写入 `/var/lib/radiod/bus_volume` 与 `/var/lib/radiod/bus_eq.json` 持久化保存；管理后台 Bay 05 提供实时频响曲线图与 10 段推子。
 
 ### 网页管理 (不用 SSH 的方式)
 
@@ -552,6 +557,7 @@ pid=$(pgrep -f 'python3 /usr/local/bin/radio-admin'); sudo nsenter -t $pid -m mo
 - `switch-to-youtube <ctx> <cid> [repeat|loop|seq|shuffle]` (ctx=video 时 cid=视频ID或URL; playlist 时 cid=歌单ID或URL; search 时 cid=起始下标)
 - `mode <repeat|loop|seq|shuffle>`
 - `volume <倍数>` (0.1 ~ 10.0)
+- `eq <on|off|reset|preset <名>|bands <10值>|[band] <段> <dB>>`
 - `skip`
 
 路径含空格 OK, 参数从行尾解析; **不支持换行**。每条命令处理后 radiod 把 `<ts>|OK|文本` 或 `<ts>|FAIL|原因` 写 `/run/radiod/cmd.result` (面板/radioctl status 显示)。

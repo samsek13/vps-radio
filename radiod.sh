@@ -114,11 +114,36 @@ case "$VOL_VAL" in
     *) VOL_VAL="1.0" ;;
 esac
 
+EQ_FILE="$CACHE_DIR/bus_eq.json"
+EQ_FILTER="$(python3 -c '
+import json, math, sys
+freqs = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+gains = [0.0] * 10
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        d = json.load(f)
+    if isinstance(d, dict) and d.get("enabled", True):
+        b = d.get("bands")
+        if isinstance(b, list) and len(b) == 10:
+            parsed = []
+            for x in b:
+                if isinstance(x, bool):
+                    raise ValueError("bool")
+                v = float(x)
+                if not math.isfinite(v):
+                    raise ValueError("non-finite")
+                parsed.append(round(max(-12.0, min(12.0, v)), 1))
+            gains = parsed
+except Exception:
+    pass
+print(",".join(f"equalizer@eq{i}=f={freqs[i]}:t=o:w=1.0:g={gains[i]}" for i in range(10)))
+' "$EQ_FILE" 2>/dev/null || echo "equalizer@eq0=f=31:t=o:w=1.0:g=0,equalizer@eq1=f=62:t=o:w=1.0:g=0,equalizer@eq2=f=125:t=o:w=1.0:g=0,equalizer@eq3=f=250:t=o:w=1.0:g=0,equalizer@eq4=f=500:t=o:w=1.0:g=0,equalizer@eq5=f=1000:t=o:w=1.0:g=0,equalizer@eq6=f=2000:t=o:w=1.0:g=0,equalizer@eq7=f=4000:t=o:w=1.0:g=0,equalizer@eq8=f=8000:t=o:w=1.0:g=0,equalizer@eq9=f=16000:t=o:w=1.0:g=0")"
+
 ffmpeg \
     -hide_banner -loglevel warning \
     -re \
     -f s16le -ar 44100 -ch_layout stereo -i "$AUDIO_FIFO" \
-    -filter_complex "[0:a]azmq,volume@vol=volume=${VOL_VAL}:eval=frame,alimiter=limit=0.98,asplit=2[a_opus][a_aac]" \
+    -filter_complex "[0:a]azmq,${EQ_FILTER},volume@vol=volume=${VOL_VAL}:eval=frame,alimiter=limit=0.98,asplit=2[a_opus][a_aac]" \
     -map "[a_opus]" -c:a libopus -b:a "$OPUS_BITRATE" -f rtsp -rtsp_transport tcp "$RTSP_IN" \
     -map "[a_aac]" -c:a aac -profile:a aac_low -ar 44100 -ac 2 -b:a "$AAC_BITRATE" -f rtsp -rtsp_transport tcp "$RTSP_HLS_IN" &
 BUS_PID=$!
@@ -371,6 +396,74 @@ else
         FILL_PID=$!
     fi
 fi
+
+EQ_RESYNC_PID=""
+resync_bus_eq_async() {
+    [ -r "$EQ_FILE" ] || return 0
+    if [ -n "${EQ_RESYNC_PID:-}" ] && kill -0 "$EQ_RESYNC_PID" 2>/dev/null; then
+        kill "$EQ_RESYNC_PID" 2>/dev/null || true
+    fi
+    (
+        python3 -c '
+import json, math, os, sys, time
+eq_file = sys.argv[1]
+try:
+    import zmq
+except Exception:
+    sys.exit(0)
+ctx = zmq.Context.instance()
+for delay in (0.3, 0.5, 1.0, 1.5, 2.0, 2.5):
+    time.sleep(delay)
+    if not os.path.exists(eq_file):
+        sys.exit(0)
+    try:
+        with open(eq_file, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        continue
+    enabled = bool(d.get("enabled", True)) if isinstance(d, dict) else True
+    b = d.get("bands") if isinstance(d, dict) else None
+    bands = [0.0] * 10
+    if isinstance(b, list) and len(b) == 10:
+        parsed = []
+        ok_b = True
+        for x in b:
+            try:
+                if isinstance(x, bool):
+                    raise ValueError("bool")
+                v = float(x)
+                if not math.isfinite(v):
+                    raise ValueError("non-finite")
+                parsed.append(round(max(-12.0, min(12.0, v)), 1))
+            except Exception:
+                ok_b = False
+                break
+        if ok_b:
+            bands = parsed
+    eff = bands if enabled else [0.0] * 10
+    sock = ctx.socket(zmq.REQ)
+    sock.setsockopt(zmq.RCVTIMEO, 1500)
+    sock.setsockopt(zmq.SNDTIMEO, 1500)
+    sock.setsockopt(zmq.LINGER, 0)
+    try:
+        sock.connect("tcp://127.0.0.1:5555")
+        ok = True
+        for i, g in enumerate(eff):
+            sock.send_string(f"equalizer@eq{i} g {g}")
+            r = sock.recv_string()
+            if "Success" not in r and not r.startswith("0"):
+                ok = False
+                break
+        if ok:
+            sys.exit(0)
+    except Exception:
+        pass
+    finally:
+        sock.close()
+' "$EQ_FILE" >/dev/null 2>&1
+    ) 3>&- 4>&- &
+    EQ_RESYNC_PID=$!
+}
 
 SPOTIFY_ROUTER_PID=""
 start_spotify_router() {
@@ -3434,6 +3527,188 @@ print(f"{bm}|{bd}")
                 return 1
             fi
             ;;
+        eq)
+            # eq <apply|reset|on|off|preset <name>|bands <g0,g1,...,g9>|[band] <idx|freq> <gain>>
+            local eq_out
+            if eq_out=$(python3 -c '
+import json, math, os, sys
+eq_file, raw = sys.argv[1], sys.argv[2].strip()
+idle_flag = sys.argv[4] if len(sys.argv) > 4 else "/run/radiod/idle.on"
+is_idle = (len(sys.argv) > 3 and sys.argv[3] == "1") or os.path.exists(idle_flag)
+FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+FREQ_ALIASES = {
+    "31": 0, "31hz": 0, "62": 1, "62hz": 1, "125": 2, "125hz": 2,
+    "250": 3, "250hz": 3, "500": 4, "500hz": 4,
+    "1000": 5, "1k": 5, "1khz": 5, "2000": 6, "2k": 6, "2khz": 6,
+    "4000": 7, "4k": 7, "4khz": 7, "8000": 8, "8k": 8, "8khz": 8,
+    "16000": 9, "16k": 9, "16khz": 9,
+}
+PRESETS = {
+    "flat":       [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "bass":       [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    "vocal":      [-2.0, -1.0, 0.0, 2.0, 4.0, 4.0, 3.0, 1.0, 0.0, -1.0],
+    "electronic": [5.0, 4.0, 1.0, -1.0, -2.0, 0.0, 2.0, 3.0, 4.0, 4.0],
+    "rock":       [4.0, 3.0, 1.0, -1.0, -2.0, 0.0, 2.0, 4.0, 4.0, 3.0],
+    "jazz":       [3.0, 2.0, 1.0, 2.0, -1.0, -1.0, 0.0, 1.0, 2.0, 3.0],
+    "classical":  [4.0, 3.0, 2.0, 1.0, -1.0, -1.0, 0.0, 2.0, 3.0, 4.0],
+    "pop":        [-1.0, 1.0, 3.0, 4.0, 2.0, 0.0, -1.0, 1.0, 2.0, 2.0],
+    "late_night": [-4.0, -2.0, 0.0, 2.0, 3.0, 2.0, 1.0, -1.0, -2.0, -4.0],
+}
+def detect_preset(bands):
+    for k, v in PRESETS.items():
+        if all(abs(a - b) < 0.05 for a, b in zip(bands, v)):
+            return k
+    return "custom"
+def load_state():
+    st = {"enabled": True, "preset": "flat", "freqs": FREQS, "bands": [0.0]*10}
+    try:
+        with open(eq_file, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            st["enabled"] = bool(d.get("enabled", True))
+            b = d.get("bands")
+            if isinstance(b, list) and len(b) == 10:
+                parsed = []
+                for x in b:
+                    if isinstance(x, bool):
+                        raise ValueError("bool")
+                    v = float(x)
+                    if not math.isfinite(v):
+                        raise ValueError("non-finite")
+                    parsed.append(round(max(-12.0, min(12.0, v)), 1))
+                st["bands"] = parsed
+            st["preset"] = detect_preset(st["bands"])
+    except Exception:
+        pass
+    return st
+def save_state(st):
+    tmp = eq_file + ".tmp." + str(os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False)
+    try: os.chmod(tmp, 0o644)
+    except OSError: pass
+    os.replace(tmp, eq_file)
+
+st = load_state()
+toks = raw.split()
+if not toks:
+    sys.stderr.write("eq: 缺少参数 (支持 on|off|reset|preset <名>|bands <10值>|[band] <段> <dB>)\n")
+    sys.exit(1)
+action = toks[0].lower()
+need_save = True
+if action == "apply" and len(toks) == 1:
+    need_save = False
+elif action == "reset" and len(toks) == 1:
+    st["enabled"] = True
+    st["bands"] = [0.0] * 10
+    st["preset"] = "flat"
+elif action in ("on", "enable", "true", "1") and len(toks) == 1:
+    st["enabled"] = True
+elif action in ("off", "disable", "false", "0") and len(toks) == 1:
+    st["enabled"] = False
+elif action == "preset":
+    if len(toks) != 2 or toks[1].lower() not in PRESETS:
+        sys.stderr.write("eq: 未知预设 (可选: " + "/".join(PRESETS.keys()) + ")\n")
+        sys.exit(1)
+    pname = toks[1].lower()
+    st["enabled"] = True
+    st["bands"] = list(PRESETS[pname])
+    st["preset"] = pname
+elif action in PRESETS and len(toks) == 1:
+    st["enabled"] = True
+    st["bands"] = list(PRESETS[action])
+    st["preset"] = action
+elif action == "bands" or ("," in action and len(toks) == 1):
+    b_raw = " ".join(toks[1:]) if action == "bands" else action
+    vals = [x for x in b_raw.replace(",", " ").split() if x]
+    if len(vals) != 10:
+        sys.stderr.write(f"eq: bands 需要 10 个增益值 (-12 ~ +12 dB), 收到 {len(vals)} 个\n")
+        sys.exit(1)
+    try:
+        parsed = [round(float(x), 1) for x in vals]
+    except ValueError:
+        sys.stderr.write("eq: bands 增益值需为数字\n")
+        sys.exit(1)
+    if any((not math.isfinite(v)) or not (-12.0 <= v <= 12.0) for v in parsed):
+        sys.stderr.write("eq: 增益需在 -12.0 ~ +12.0 dB 之间\n")
+        sys.exit(1)
+    st["enabled"] = True
+    st["bands"] = parsed
+    st["preset"] = detect_preset(parsed)
+elif action == "band" or len(toks) == 2:
+    if action == "band":
+        if len(toks) != 3:
+            sys.stderr.write("eq: 用法 eq [band] <0-9或频率> <增益dB>\n")
+            sys.exit(1)
+        band_tok, gain_tok = toks[1], toks[2]
+    else:
+        band_tok, gain_tok = toks[0], toks[1]
+    k = band_tok.lower()
+    idx = None
+    if k.isdigit() and 0 <= int(k) < 10:
+        idx = int(k)
+    elif k in FREQ_ALIASES:
+        idx = FREQ_ALIASES[k]
+    if idx is None:
+        sys.stderr.write(f"eq: 无效频段 {band_tok} (支持 0~9 或 31/62/125/250/500/1k/2k/4k/8k/16k)\n")
+        sys.exit(1)
+    try:
+        g = round(float(gain_tok), 1)
+    except ValueError:
+        sys.stderr.write("eq: 增益需为数字 (-12.0 ~ +12.0)\n")
+        sys.exit(1)
+    if (not math.isfinite(g)) or not (-12.0 <= g <= 12.0):
+        sys.stderr.write("eq: 增益需在 -12.0 ~ +12.0 dB 之间\n")
+        sys.exit(1)
+    st["enabled"] = True
+    st["bands"][idx] = g
+    st["preset"] = detect_preset(st["bands"])
+else:
+    sys.stderr.write(f"eq: 未知子命令 {action}\n")
+    sys.exit(1)
+
+if need_save:
+    save_state(st)
+
+eff = st["bands"] if st["enabled"] else [0.0] * 10
+zmq_ok = True
+if not is_idle:
+    try:
+        import zmq
+        ctx = zmq.Context.instance()
+        s = ctx.socket(zmq.REQ)
+        s.setsockopt(zmq.RCVTIMEO, 2000)
+        s.setsockopt(zmq.SNDTIMEO, 2000)
+        s.setsockopt(zmq.LINGER, 0)
+        s.connect("tcp://127.0.0.1:5555")
+        try:
+            for i, g in enumerate(eff):
+                s.send_string(f"equalizer@eq{i} g {g}")
+                r = s.recv_string()
+                if "Success" not in r and not r.startswith("0"):
+                    zmq_ok = False
+                    break
+        finally:
+            s.close()
+    except Exception:
+        zmq_ok = False
+
+state_str = "开启" if st["enabled"] else "旁路"
+preset_str = st["preset"]
+status_txt = f"均衡器={state_str} ({preset_str})"
+if is_idle:
+    status_txt += " [待机中, 恢复播放自动生效]"
+elif not zmq_ok:
+    status_txt += " [总线未响应, 重启生效]"
+print(status_txt)
+' "$EQ_FILE" "$rest" "${PAUSED_BY_IDLE:-0}" "$IDLE_FLAG" 2>&1); then
+                log "$eq_out"
+                note "$eq_out"
+            else
+                fail "${eq_out:-eq 参数错误}"
+                return 1
+            fi
+            ;;
         idle-pause)
             # 在线听众 0 人 → 停止播放并记录当前进度, 待 >0 人时立即恢复
             INTERNAL_CMD=1
@@ -3524,6 +3799,7 @@ print(f"{bm}|{bd}")
                     SPOTIFY_IDLE_PAUSED=0
                 fi
                 write_state
+                resync_bus_eq_async
                 log "在线听众 >0 人, Spotify 立即恢复播放"
                 return 0
             fi
@@ -3561,6 +3837,7 @@ print(f"{bm}|{bd}")
                     rm -f "$RESUME_STATE_FILE" "$RESUME_CHECKPOINT_FILE" 2>/dev/null || true
                     log "在线听众 >0 人, 立即从 $(format_hms "${resume_sec:-0}") 恢复播放 ($SRC_NAME: ${SRC_FILE:-无})"
                 fi
+                resync_bus_eq_async
             fi
             ;;
         *)
@@ -3583,6 +3860,7 @@ cleanup() {
     # 先杀静音垫 / 桥接守护与常驻 Spotify 路由守护 (它们持有或打开了音频 FIFO, 不杀会挡住下面"关 fd 3 → 总线读 EOF"的退出路径)
     [ -n "$FILL_PID" ] && term_kill "$FILL_PID"
     [ -n "${BRIDGE_PID:-}" ] && term_kill "$BRIDGE_PID"
+    [ -n "${EQ_RESYNC_PID:-}" ] && kill "$EQ_RESYNC_PID" 2>/dev/null || true
     [ -n "${SPOTIFY_ROUTER_PID:-}" ] && term_kill "$SPOTIFY_ROUTER_PID"
     rm -f "$GAP_FLAG" "$IDLE_FLAG" "$SPOTIFY_ACTIVE_FLAG" "$SPOTIFY_RESTART_FLAG" "$SPOTIFY_STREAMING_FLAG"
     # 先关音频 FIFO fd: 这是唯一写者时, 总线 ffmpeg 立即读到 EOF 退出 (不关闭 fd 4 以免 SIGTERM 打断 read -u 4 时触发 Bash 5.2 释放 buffered_fds 崩溃)

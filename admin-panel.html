@@ -886,6 +886,209 @@
     font-weight: 800;
   }
 
+  /* ================= BAY 05: 10-BAND GRAPHIC EQUALIZER RACK ================= */
+  .eq-rack {
+    background: var(--chassis-1);
+    padding: 10px 14px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    min-width: 0;
+  }
+  .eq-rack.is-collapsed .eq-body { display: none; }
+  .eq-rack.is-collapsed { padding-bottom: 10px; }
+  .eq-rack.is-collapsed .bay-head { padding-bottom: 0; border-bottom: 0; }
+  .eq-head-left, .eq-head-right {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  .eq-head-right button { padding: 4px 9px; font-size: 11px; }
+  .eq-toggle-btn.is-on {
+    background: rgba(0, 240, 128, 0.14);
+    border-color: rgba(0, 240, 128, 0.55);
+    color: var(--phosphor);
+  }
+  .eq-toggle-btn.is-off {
+    background: rgba(255, 184, 0, 0.12);
+    border-color: rgba(255, 184, 0, 0.45);
+    color: var(--amber);
+  }
+  .eq-body {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    transition: opacity var(--t);
+  }
+  .eq-rack.is-bypassed .eq-stage { opacity: 0.45; }
+
+  .eq-presets {
+    display: flex;
+    gap: 4px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .eq-preset-btn {
+    padding: 4px 9px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    background: var(--chassis-2);
+    color: var(--ink-2);
+    border: 1px solid var(--line-strong);
+  }
+  .eq-preset-btn.active {
+    background: var(--bone);
+    border-color: #ffffff;
+    color: #050507;
+    font-weight: 800;
+  }
+
+  .eq-stage {
+    display: grid;
+    grid-template-columns: 280px minmax(0, 1fr);
+    gap: 10px;
+    align-items: stretch;
+  }
+  .eq-curve-box {
+    position: relative;
+    background: var(--chassis-well);
+    border: 1px solid var(--line-strong);
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 152px;
+  }
+  .eq-curve-meta {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    color: var(--ink-3);
+    letter-spacing: 0.08em;
+  }
+  .eq-curve-svg {
+    width: 100%;
+    height: 116px;
+    display: block;
+    overflow: visible;
+  }
+
+  .eq-faders {
+    display: grid;
+    grid-template-columns: repeat(10, minmax(0, 1fr));
+    gap: 4px;
+    background: var(--chassis-well);
+    border: 1px solid var(--line-strong);
+    padding: 8px 6px;
+  }
+  .eq-ch {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 2px;
+    border-right: 1px solid rgba(255, 255, 255, 0.045);
+    user-select: none;
+  }
+  .eq-ch:last-child { border-right: 0; }
+  .eq-val {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--ink-2);
+    line-height: 1.2;
+    cursor: pointer;
+  }
+  .eq-val.pos { color: var(--phosphor); }
+  .eq-val.neg { color: var(--amber); }
+
+  .eq-slider-slot {
+    position: relative;
+    width: 100%;
+    height: 108px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: none;
+  }
+  .eq-slider-slot::before {
+    content: "";
+    position: absolute;
+    left: 16%;
+    right: 16%;
+    top: 50%;
+    height: 1px;
+    background: rgba(255, 255, 255, 0.22);
+    pointer-events: none;
+  }
+  input[type="range"].eq-range {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 102px;
+    height: 24px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    transform: rotate(-90deg);
+    cursor: ns-resize;
+    touch-action: none;
+    box-shadow: none;
+  }
+  input[type="range"].eq-range:focus {
+    outline: none;
+    box-shadow: none;
+  }
+  input[type="range"].eq-range::-webkit-slider-runnable-track {
+    height: 4px;
+    background: #1b1f2c;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 1px;
+  }
+  input[type="range"].eq-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 12px;
+    height: 20px;
+    margin-top: -9px;
+    background: var(--bone);
+    border: 1px solid #ffffff;
+    border-radius: 1px;
+    box-shadow: 0 0 8px rgba(0, 240, 128, 0.35), inset 0 0 0 2px #0a0b0e;
+    cursor: ns-resize;
+  }
+  input[type="range"].eq-range:hover::-webkit-slider-thumb {
+    background: var(--signal-hi);
+    border-color: #ff9470;
+    box-shadow: 0 0 10px rgba(255, 61, 0, 0.6);
+  }
+  input[type="range"].eq-range::-moz-range-track {
+    height: 4px;
+    background: #1b1f2c;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 1px;
+  }
+  input[type="range"].eq-range::-moz-range-thumb {
+    width: 12px;
+    height: 20px;
+    background: var(--bone);
+    border: 1px solid #ffffff;
+    border-radius: 1px;
+    box-shadow: 0 0 8px rgba(0, 240, 128, 0.35);
+    cursor: ns-resize;
+  }
+  .eq-freq {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--ink-3);
+    letter-spacing: 0.02em;
+  }
+
   /* ================= 3-COLUMN MONOLITH WORKSPACE ================= */
   .monolith-workspace {
     display: grid;
@@ -1954,6 +2157,12 @@
     #playlistCard { position: static; }
   }
 
+  @media (max-width: 960px) {
+    .eq-stage { grid-template-columns: 1fr; }
+    .eq-curve-box { min-height: 116px; }
+    .eq-curve-svg { height: 84px; }
+  }
+
   @media (max-width: 720px) {
     .telemetry-bar { position: static; }
     .telemetry-inner { padding: 8px 12px; }
@@ -1968,6 +2177,12 @@
     }
     .hardware-strip { grid-template-columns: 1fr; }
     .hw-bay { padding: 11px 12px; }
+    .eq-rack { padding: 10px 12px; }
+    .eq-stage { grid-template-columns: 1fr; }
+    .eq-curve-box { min-height: 116px; }
+    .eq-curve-svg { height: 84px; }
+    .eq-faders { grid-template-columns: repeat(5, minmax(0, 1fr)); row-gap: 8px; }
+    .eq-ch:nth-child(5) { border-right: 0; }
     .amp-presets-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
     .speed-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .src-rail,
@@ -2176,6 +2391,70 @@
             <button type="button" class="bridge-toggle-btn" id="bridgeDjOrderBtn" title="shuffle 模式下优先从缓存按 BPM+Camelot 挑最搭下一首">智能排歌</button>
           </div>
           <span class="muted mono" id="bridgeDjTelemetry" style="font-size:10px;">BPM/Key: —</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- BAY 05: 10-BAND GRAPHIC EQUALIZER RACK -->
+    <section class="eq-rack" id="eqRack" aria-label="10段音频均衡器">
+      <div class="bay-head">
+        <div class="eq-head-left">
+          <span class="bay-code">05 // 音频均衡器 · 10-BAND GRAPHIC EQ</span>
+          <span class="badge ok" id="eqStateBadge"><span class="led"></span>ACTIVE</span>
+          <span class="badge dim" id="eqPresetBadge">FLAT</span>
+          <span class="muted mono">ZMQ LIVE · -12 ~ +12 dB · 双击滑块归零</span>
+        </div>
+        <div class="eq-head-right">
+          <button type="button" id="eqToggleBtn" class="eq-toggle-btn is-on" title="开启或旁路均衡器 (不丢失当前曲线)">EQ 开启</button>
+          <button type="button" id="eqResetBtn" title="将 10 段增益全部归零 (平直)">归零 0dB</button>
+          <button type="button" id="eqCollapseBtn" class="subtle" title="展开或收起均衡器面板">收起</button>
+        </div>
+      </div>
+
+      <div class="eq-body" id="eqBody">
+        <div class="eq-presets" id="eqPresets" role="group" aria-label="均衡器预设">
+          <button type="button" class="eq-preset-btn active" data-eq-preset="flat">平直</button>
+          <button type="button" class="eq-preset-btn" data-eq-preset="bass">低音增强</button>
+          <button type="button" class="eq-preset-btn" data-eq-preset="vocal">人声清晰</button>
+          <button type="button" class="eq-preset-btn" data-eq-preset="electronic">电子舞曲</button>
+          <button type="button" class="eq-preset-btn" data-eq-preset="rock">摇滚现场</button>
+          <button type="button" class="eq-preset-btn" data-eq-preset="jazz">爵士温暖</button>
+          <button type="button" class="eq-preset-btn" data-eq-preset="classical">古典厅堂</button>
+          <button type="button" class="eq-preset-btn" data-eq-preset="pop">流行均衡</button>
+          <button type="button" class="eq-preset-btn" data-eq-preset="late_night">深夜护耳</button>
+        </div>
+
+        <div class="eq-stage">
+          <div class="eq-curve-box" title="实时频率响应曲线 (+12dB ~ -12dB)">
+            <div class="eq-curve-meta">
+              <span>RESPONSE // +12 dB</span>
+              <span id="eqCurveSummary">0.0 dB FLAT</span>
+            </div>
+            <svg class="eq-curve-svg" id="eqCurveSvg" viewBox="0 0 300 110" preserveAspectRatio="none" aria-hidden="true">
+              <defs>
+                <linearGradient id="eqFillGrad" x1="0" y1="0" x2="0" y2="1">
+                  <stop offset="0%" stop-color="#00f080" stop-opacity="0.32"/>
+                  <stop offset="50%" stop-color="#00f080" stop-opacity="0.06"/>
+                  <stop offset="100%" stop-color="#ffb800" stop-opacity="0.28"/>
+                </linearGradient>
+              </defs>
+              <line x1="0" y1="10" x2="300" y2="10" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+              <line x1="0" y1="32.5" x2="300" y2="32.5" stroke="rgba(255,255,255,0.05)" stroke-dasharray="3 3" stroke-width="1"/>
+              <line x1="0" y1="55" x2="300" y2="55" stroke="rgba(255,255,255,0.22)" stroke-width="1"/>
+              <line x1="0" y1="77.5" x2="300" y2="77.5" stroke="rgba(255,255,255,0.05)" stroke-dasharray="3 3" stroke-width="1"/>
+              <line x1="0" y1="100" x2="300" y2="100" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+              <path id="eqCurveArea" d="" fill="url(#eqFillGrad)"/>
+              <path id="eqCurveLine" d="" fill="none" stroke="#00f080" stroke-width="2" stroke-linejoin="round"/>
+              <g id="eqCurveDots"></g>
+            </svg>
+            <div class="eq-curve-meta">
+              <span>31Hz</span>
+              <span>500Hz · 0 dB</span>
+              <span>16kHz // -12 dB</span>
+            </div>
+          </div>
+
+          <div class="eq-faders" id="eqFaders" role="group" aria-label="10段频段增益滑块"></div>
         </div>
       </div>
     </section>
@@ -3077,6 +3356,16 @@ document.addEventListener("keydown", (e) => {
 // ---------- Global Playback State & Telemetry Variables ----------
 let currentSpeed = 1.0;
 let currentVolume = 1.0;
+let eqState = {
+  enabled: true,
+  preset: "flat",
+  freqs: [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
+  bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+};
+let eqDragging = false;
+let eqIgnorePollUntil = 0;
+let eqReqSeq = 0;
+let eqLocalVersion = 0;
 let progState = {
   posSec: null,
   durationSec: null,
@@ -3630,6 +3919,7 @@ async function refreshStatus() {
     if (typeof s.volume === "number") updateAmpUI(s.volume);
     if (typeof s.speed === "number") updateSpeedUI(s.speed);
     if (s.bridge && typeof updateBridgeUI === "function") updateBridgeUI(s.bridge);
+    if (s.eq && typeof updateEqUI === "function") updateEqUI(s.eq);
     $("#stListenersVal").textContent = typeof s.listeners === "number"
       ? (s.paused ? `${s.listeners} (待机)` : `${s.listeners} 人`)
       : "—";
@@ -3880,6 +4170,297 @@ $("#applyAmpBtn").addEventListener("click", () => {
   setAmplifier(val);
 });
 $("#customAmpInput").addEventListener("keydown", (e) => { if (e.key === "Enter") $("#applyAmpBtn").click(); });
+
+// ---------- 10-Band Graphic Equalizer (Live ZMQ) ----------
+const EQ_LABELS = ["31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz"];
+const EQ_PRESET_NAMES = {
+  flat: "平直",
+  bass: "低音增强",
+  vocal: "人声清晰",
+  electronic: "电子舞曲",
+  rock: "摇滚现场",
+  jazz: "爵士温暖",
+  classical: "古典厅堂",
+  pop: "流行均衡",
+  late_night: "深夜护耳",
+  custom: "自定义",
+};
+const EQ_PRESETS_MAP = {
+  flat:       [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  bass:       [6, 5, 4, 2, 0, 0, 0, 0, 0, 0],
+  vocal:      [-2, -1, 0, 2, 4, 4, 3, 1, 0, -1],
+  electronic: [5, 4, 1, -1, -2, 0, 2, 3, 4, 4],
+  rock:       [4, 3, 1, -1, -2, 0, 2, 4, 4, 3],
+  jazz:       [3, 2, 1, 2, -1, -1, 0, 1, 2, 3],
+  classical:  [4, 3, 2, 1, -1, -1, 0, 2, 3, 4],
+  pop:        [-1, 1, 3, 4, 2, 0, -1, 1, 2, 2],
+  late_night: [-4, -2, 0, 2, 3, 2, 1, -1, -2, -4],
+};
+let eqSendTimer = null;
+const eqSliders = [];
+const eqValEls = [];
+
+function detectEqPresetLocal(bands) {
+  for (const [k, arr] of Object.entries(EQ_PRESETS_MAP)) {
+    if (arr.every((v, i) => Math.abs(v - (bands[i] || 0)) < 0.05)) return k;
+  }
+  return "custom";
+}
+
+function fmtEqDb(v) {
+  const n = Math.round(Number(v || 0) * 10) / 10;
+  if (Math.abs(n) < 0.05) return "0.0";
+  return (n > 0 ? "+" : "") + n.toFixed(1);
+}
+
+function renderEqCurve() {
+  const lineEl = $("#eqCurveLine");
+  const areaEl = $("#eqCurveArea");
+  const dotsEl = $("#eqCurveDots");
+  const sumEl = $("#eqCurveSummary");
+  if (!lineEl || !areaEl || !dotsEl) return;
+
+  const bands = eqState.enabled ? eqState.bands : [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  const W = 300, topY = 10, botY = 100, midY = 55;
+  const pts = bands.map((db, i) => {
+    const x = 10 + (i / 9) * (W - 20);
+    const clamped = Math.max(-12, Math.min(12, Number(db || 0)));
+    const y = midY - (clamped / 12) * ((botY - topY) / 2);
+    return { x, y, db: clamped };
+  });
+
+  // Smooth Catmull-Rom to cubic Bezier path
+  let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const cp1x = p1.x + (p2.x - p0.x) / 6;
+    const cp1y = Math.max(topY, Math.min(botY, p1.y + (p2.y - p0.y) / 6));
+    const cp2x = p2.x - (p3.x - p1.x) / 6;
+    const cp2y = Math.max(topY, Math.min(botY, p2.y - (p3.y - p1.y) / 6));
+    d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+  }
+
+  const strokeColor = eqState.enabled ? "#00f080" : "#ffb800";
+  lineEl.setAttribute("d", d);
+  lineEl.setAttribute("stroke", strokeColor);
+  areaEl.setAttribute("d", `${d} L ${pts[pts.length - 1].x.toFixed(1)} ${midY} L ${pts[0].x.toFixed(1)} ${midY} Z`);
+
+  dotsEl.innerHTML = pts.map((p) => {
+    const c = !eqState.enabled ? "#ffb800" : (p.db > 0.05 ? "#00f080" : (p.db < -0.05 ? "#ffb800" : "#f4f0e8"));
+    return `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="2.8" fill="${c}" stroke="#050608" stroke-width="1"/>`;
+  }).join("");
+
+  if (sumEl) {
+    if (!eqState.enabled) {
+      sumEl.textContent = "BYPASS (0.0 dB)";
+    } else {
+      const maxG = Math.max(...eqState.bands);
+      const minG = Math.min(...eqState.bands);
+      sumEl.textContent = (Math.abs(maxG) < 0.05 && Math.abs(minG) < 0.05)
+        ? "0.0 dB FLAT"
+        : `RANGE ${fmtEqDb(minG)} ~ ${fmtEqDb(maxG)} dB`;
+    }
+  }
+}
+
+function renderEqControls() {
+  const rack = $("#eqRack");
+  const stateBadge = $("#eqStateBadge");
+  const presetBadge = $("#eqPresetBadge");
+  const toggleBtn = $("#eqToggleBtn");
+  if (!rack) return;
+
+  rack.classList.toggle("is-bypassed", !eqState.enabled);
+  if (stateBadge) {
+    stateBadge.className = "badge " + (eqState.enabled ? "ok" : "dim");
+    stateBadge.innerHTML = `<span class="led"></span>${eqState.enabled ? "ACTIVE" : "BYPASS"}`;
+  }
+  if (presetBadge) {
+    const pName = EQ_PRESET_NAMES[eqState.preset] || eqState.preset;
+    presetBadge.textContent = `${String(eqState.preset || "custom").toUpperCase()} · ${pName}`;
+  }
+  if (toggleBtn) {
+    toggleBtn.className = "eq-toggle-btn " + (eqState.enabled ? "is-on" : "is-off");
+    toggleBtn.textContent = eqState.enabled ? "EQ 开启" : "EQ 旁路";
+  }
+
+  document.querySelectorAll("#eqPresets .eq-preset-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.eqPreset === eqState.preset);
+  });
+
+  for (let i = 0; i < 10; i++) {
+    const g = Math.round(Number(eqState.bands[i] || 0) * 10) / 10;
+    if (eqSliders[i]) eqSliders[i].value = String(g);
+    if (eqValEls[i]) {
+      eqValEls[i].textContent = fmtEqDb(g);
+      eqValEls[i].className = "eq-val" + (g > 0.05 ? " pos" : (g < -0.05 ? " neg" : ""));
+    }
+  }
+  renderEqCurve();
+}
+
+function updateEqUI(eq, force = false) {
+  if (!eq || typeof eq !== "object") return;
+  if (!force && (eqDragging || Date.now() < eqIgnorePollUntil)) return;
+  if (Array.isArray(eq.bands) && eq.bands.length === 10) {
+    eqState.bands = eq.bands.map((x) => Math.round(Math.max(-12, Math.min(12, Number(x) || 0)) * 10) / 10);
+  }
+  if (typeof eq.enabled === "boolean") eqState.enabled = eq.enabled;
+  eqState.preset = eq.preset || detectEqPresetLocal(eqState.bands);
+  renderEqControls();
+}
+
+async function pushEqUpdate(payload, silent = false) {
+  const seq = ++eqReqSeq;
+  const verAtSend = eqLocalVersion;
+  eqIgnorePollUntil = Date.now() + 2500;
+  try {
+    triggerSignalPulse();
+    const r = await api("/admin/api/eq", payload);
+    eqIgnorePollUntil = Date.now() + 2500;
+    if (r.eq && seq === eqReqSeq && verAtSend === eqLocalVersion && !eqDragging) {
+      updateEqUI(r.eq, true);
+    }
+    if (seq !== eqReqSeq) return;
+    if (r.warning) toast(r.warning, true);
+    else if (!silent) {
+      const pName = EQ_PRESET_NAMES[eqState.preset] || eqState.preset;
+      toast(`均衡器已更新: ${eqState.enabled ? pName : "已旁路"}${r.deferred ? " (待机恢复后生效)" : ""} ✓`);
+    }
+  } catch (e) {
+    if (seq === eqReqSeq) toast("均衡器设置失败: " + e.message, true);
+  }
+}
+
+function scheduleEqBandsSend(immediate = false) {
+  clearTimeout(eqSendTimer);
+  const sendNow = () => {
+    pushEqUpdate({ enabled: true, bands: [...eqState.bands] }, !immediate);
+  };
+  if (immediate) sendNow();
+  else eqSendTimer = setTimeout(sendNow, 120);
+}
+
+(() => {
+  const fadersBox = $("#eqFaders");
+  if (!fadersBox) return;
+
+  const endEqDrag = () => { eqDragging = false; };
+  window.addEventListener("pointerup", endEqDrag);
+  window.addEventListener("pointercancel", endEqDrag);
+  window.addEventListener("blur", endEqDrag);
+
+  for (let i = 0; i < 10; i++) {
+    const ch = document.createElement("div");
+    ch.className = "eq-ch";
+    ch.title = `${EQ_LABELS[i]} — 拖动调节，双击归零`;
+
+    const valEl = document.createElement("span");
+    valEl.className = "eq-val";
+    valEl.textContent = "0.0";
+
+    const slot = document.createElement("div");
+    slot.className = "eq-slider-slot";
+
+    const input = document.createElement("input");
+    input.type = "range";
+    input.className = "eq-range";
+    input.min = "-12";
+    input.max = "12";
+    input.step = "0.5";
+    input.value = "0";
+    input.setAttribute("aria-label", `${EQ_LABELS[i]} 增益 (dB)`);
+
+    const freqEl = document.createElement("span");
+    freqEl.className = "eq-freq";
+    freqEl.textContent = EQ_LABELS[i];
+
+    const onBandReset = () => {
+      eqLocalVersion++;
+      eqState.enabled = true;
+      eqState.bands[i] = 0.0;
+      eqState.preset = detectEqPresetLocal(eqState.bands);
+      renderEqControls();
+      scheduleEqBandsSend(true);
+    };
+
+    input.addEventListener("pointerdown", () => { eqDragging = true; });
+    input.addEventListener("blur", endEqDrag);
+    input.addEventListener("input", () => {
+      eqLocalVersion++;
+      eqIgnorePollUntil = Date.now() + 2500;
+      eqState.enabled = true;
+      eqState.bands[i] = Math.round(parseFloat(input.value) * 10) / 10;
+      eqState.preset = detectEqPresetLocal(eqState.bands);
+      renderEqControls();
+      scheduleEqBandsSend(false);
+    });
+    input.addEventListener("change", () => {
+      eqDragging = false;
+      eqLocalVersion++;
+      eqState.enabled = true;
+      eqState.bands[i] = Math.round(parseFloat(input.value) * 10) / 10;
+      eqState.preset = detectEqPresetLocal(eqState.bands);
+      renderEqControls();
+      scheduleEqBandsSend(true);
+    });
+    input.addEventListener("dblclick", onBandReset);
+    valEl.addEventListener("dblclick", onBandReset);
+
+    slot.appendChild(input);
+    ch.appendChild(valEl);
+    ch.appendChild(slot);
+    ch.appendChild(freqEl);
+    fadersBox.appendChild(ch);
+    eqSliders.push(input);
+    eqValEls.push(valEl);
+  }
+
+  document.querySelectorAll("#eqPresets .eq-preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const pname = btn.dataset.eqPreset;
+      if (!EQ_PRESETS_MAP[pname]) return;
+      eqLocalVersion++;
+      eqState.enabled = true;
+      eqState.preset = pname;
+      eqState.bands = [...EQ_PRESETS_MAP[pname]];
+      renderEqControls();
+      pushEqUpdate({ preset: pname, enabled: true }, false);
+    });
+  });
+
+  $("#eqToggleBtn").addEventListener("click", () => {
+    const nextEnabled = !eqState.enabled;
+    eqLocalVersion++;
+    eqState.enabled = nextEnabled;
+    renderEqControls();
+    pushEqUpdate({ enabled: nextEnabled }, false);
+  });
+
+  $("#eqResetBtn").addEventListener("click", () => {
+    eqLocalVersion++;
+    eqState.enabled = true;
+    eqState.preset = "flat";
+    eqState.bands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    renderEqControls();
+    pushEqUpdate({ reset: true }, false);
+  });
+
+  const collapseBtn = $("#eqCollapseBtn");
+  const rack = $("#eqRack");
+  const setEqCollapsed = (collapsed) => {
+    rack.classList.toggle("is-collapsed", collapsed);
+    collapseBtn.textContent = collapsed ? "展开" : "收起";
+    localStorage.setItem("jam_eq_collapsed", collapsed ? "1" : "0");
+  };
+  setEqCollapsed(localStorage.getItem("jam_eq_collapsed") === "1");
+  collapseBtn.addEventListener("click", () => setEqCollapsed(!rack.classList.contains("is-collapsed")));
+
+  renderEqControls();
+})();
 
 // ---------- Command Buttons ----------
 document.querySelectorAll("button[data-cmd]").forEach((b) => {

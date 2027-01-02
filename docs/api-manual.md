@@ -74,7 +74,7 @@
 |------------|---------------|--------------|
 | `playback` | `skip`, `prev`, `forward`, `seek`, `mode` | 切下一首、上一首、快进、指定时点跳转、切换播放循环模式 |
 | `source` | `switch_source`, `switch_preset` | 切换音源（Spotify / 媒体库 / 网易云 / SoundCloud / B站 / YouTube / Bandcamp / 小宇宙 / QQ音乐 / JAM 播放列表）或点击听众预设频道 |
-| `audio` | `volume`, `speed`, `bridge` | 总线实时音量倍率调整、播放倍速调整、曲目桥接模式与参数调整 |
+| `audio` | `volume`, `speed`, `eq`, `bridge` | 总线实时音量倍率调整、10 段音频均衡器调节、播放倍速调整、曲目桥接模式与参数调整 |
 | `library` | `library_upload`, `library_delete` | 上传本地音频至媒体库、删除媒体库文件 |
 | `playlist` | `playlist_create`, `playlist_delete`, `playlist_rename`, `playlist_add`, `playlist_remove`, `playlist_move`, `playlist_reorder`, `playlist_clear`, `playlist_import` | JAM 跨源播放列表增删改排序 |
 | `auth` | `netease_login`, `netease_logout`, `qqmusic_login`, `qqmusic_logout`, `bilibili_login`, `bilibili_logout`, `xiaohongshu_cookie`, `xiaohongshu_logout`, `spotify_auth` | 平台扫码/Cookie/OAuth 登录与登出（不含凭据原文） |
@@ -244,14 +244,14 @@ curl -s -u admin:<密码> \
 ### 4.1 `GET /api/status`
 返回电台完整运行态：
 - 服务活性：`radiod`, `mediamtx`, `caddy`, `ncm-api`（布尔）
-- 音频状态：`volume`, `speed`, `bridge`（配置与实时双卡座状态）, `paused`, `paused_sec`, `listeners`, `_now`
+- 音频状态：`volume`, `speed`, `eq`（10 段均衡器开关/预设/频段增益）, `bridge`（配置与实时双卡座状态）, `paused`, `paused_sec`, `listeners`, `_now`
 - 当前音源与进度：`source`（`{name, dir, file, idx, total, order, ts}`）, `progress`
 - 登录与授权状态：`netease_logged_in`, `qqmusic_logged_in`, `xiaohongshu_cookie_configured`, `bilibili_cookie_configured`, `spotify_auth_ready`
 - 最近一次 `radiod` 回执：`last_cmd`（`{ts, status, text}`）
 
 ### 4.2 `POST /api/command`
 
-请求体 JSON：`{"cmd": "<命令>", "args": ["..."], "actor"?: "..."}`（`args` 为长度不超过 2 的字符串数组）。
+请求体 JSON：`{"cmd": "<命令>", "args": ["..."], "actor"?: "..."}`（`args` 通常为长度不超过 2 的字符串数组；`eq` 命令最多支持 11 个参数，如 `["bands", "6", "5", ..., "0"]` 或 `["band", "1k", "3.0"]`）。
 
 | `cmd` | `args` 说明 | 效果 |
 |-------|-------------|------|
@@ -263,6 +263,7 @@ curl -s -u admin:<密码> \
 | `speed` | `[倍率]`（`0.5` ~ `3.0`） | 调整播放倍速并从当前位置无缝续播 |
 | `volume` | `[倍数]`（`0.1` ~ `10.0`） | 实时调整总线音量倍率 |
 | `bridge` | `[mode, duration?]` 或 `[duration\|intro_skip\|self_loop\|beatmatch\|dj_order\|spotify\|trim\|loudness, val]` | 热更新曲目桥接与 AI DJ 配置（`dj\|smart\|crossfade\|dj_eq\|echo\|vinyl\|off`） |
+| `eq` | `["on"\|"off"\|"reset"]`、`["preset", "<预设名>"]`、`["bands", "6,5,..."]` 或 `["band", "<0-9或频率>", "<dB>"]` | 热更新 10 段图形均衡器（无需写 `cmd.fifo`，直连 ZMQ 生效并写审计日志） |
 | `spotify` | `[]` | 切换至 Spotify Connect 音源 |
 | `file` | `[绝对路径, 起始时点?]` | 循环播放 `/var/lib/radiod/media` 下单个文件 |
 | `folder` | `[目录路径, 模式?]` | 循环/随机播放媒体库目录 |
@@ -278,10 +279,73 @@ curl -s -u admin:<密码> \
 | `playlist` | `[列表名, 模式?]` | 从头播放指定 JAM 跨源播放列表 |
 | `playlist-play` | `[列表名, 0基起始下标]` | 从指定下标循环播放 JAM 列表 |
 
-### 4.3 `POST /api/volume`, `POST /api/speed` & `POST /api/bridge`
+### 4.3 `POST /api/volume`, `POST /api/speed`, `POST /api/bridge`, `GET /api/eq` & `POST /api/eq`
 - `POST /api/volume`：请求体 `{"volume": 1.25}`（`0.1 ~ 10.0`），通过 ZMQ 即时调节并持久化。
 - `POST /api/speed`：请求体 `{"speed": 1.25}`（`0.5 ~ 3.0`），持久化倍速并无缝 `seek` 续播。
 - `POST /api/bridge`：请求体支持任意子集 `{"mode": "dj|smart|crossfade|dj_eq|echo|vinyl|off", "duration": 8.0, "intro_skip": "auto|always|off", "self_loop": "auto|runway|off", "beatmatch": true, "dj_order": false, "spotify_bridge": true, "trim_silence": true, "loudness_match": true}`（`duration` 范围 `1.0 ~ 16.0`），持久化至 `/var/lib/radiod/bridge_config.json` 并经 `/run/radiod/bridge.sock` 与 `cmd.fifo` 实时热生效。完整的 AI DJ 返回字段定义与适配说明见 [第 8 章](#8-ai-dj-智能接歌引擎与-api-适配指南)。
+
+#### `GET /api/eq` — 获取 10 段音频均衡器状态与预设列表
+返回总线 10 段图形均衡器（ISO 倍频程：`31Hz`、`62Hz`、`125Hz`、`250Hz`、`500Hz`、`1kHz`、`2kHz`、`4kHz`、`8kHz`、`16kHz`）的当前配置及全部内置预设。
+
+- **响应 `200 OK`**:
+```json
+{
+  "enabled": true,
+  "preset": "bass",
+  "freqs": [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000],
+  "labels": ["31Hz", "62Hz", "125Hz", "250Hz", "500Hz", "1kHz", "2kHz", "4kHz", "8kHz", "16kHz"],
+  "bands": [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+  "min_db": -12.0,
+  "max_db": 12.0,
+  "presets": {
+    "flat":       {"label": "平直",     "bands": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+    "bass":       {"label": "低音增强", "bands": [6.0, 5.0, 4.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]},
+    "vocal":      {"label": "人声清晰", "bands": [-2.0, -1.0, 0.0, 2.0, 4.0, 4.0, 3.0, 1.0, 0.0, -1.0]},
+    "electronic": {"label": "电子舞曲", "bands": [5.0, 4.0, 1.0, -1.0, -2.0, 0.0, 2.0, 3.0, 4.0, 4.0]},
+    "rock":       {"label": "摇滚现场", "bands": [4.0, 3.0, 1.0, -1.0, -2.0, 0.0, 2.0, 4.0, 4.0, 3.0]},
+    "jazz":       {"label": "爵士温暖", "bands": [3.0, 2.0, 1.0, 2.0, -1.0, -1.0, 0.0, 1.0, 2.0, 3.0]},
+    "classical":  {"label": "古典厅堂", "bands": [4.0, 3.0, 2.0, 1.0, -1.0, -1.0, 0.0, 2.0, 3.0, 4.0]},
+    "pop":        {"label": "流行均衡", "bands": [-1.0, 1.0, 3.0, 4.0, 2.0, 0.0, -1.0, 1.0, 2.0, 2.0]},
+    "late_night": {"label": "深夜护耳", "bands": [-4.0, -2.0, 0.0, 2.0, 3.0, 2.0, 1.0, -1.0, -2.0, -4.0]}
+  }
+}
+```
+
+#### `POST /api/eq` — 实时调节 10 段音频均衡器
+通过 FFmpeg `azmq` 滤镜（`equalizer@eq0..eq9`）对全音源（含 Spotify、媒体库与全部网络平台）及全输出流（WebRTC Opus + HLS AAC）实时生效，并持久化至 `/var/lib/radiod/bus_eq.json`（同时写审计日志与 `cmd.result`），调音期间听众不断流。
+
+- **请求体**（支持以下任意一种或组合字段，至少需传一个有效字段）：
+  - `preset` (`string`): 切换内置预设，枚举值：`flat` | `bass` | `vocal` | `electronic` | `rock` | `jazz` | `classical` | `pop` | `late_night`（未显式传 `enabled` 时自动开启 EQ）
+  - `bands` (`number[10]`): 一次设置全部 10 段增益（顺序对应 `31Hz ~ 16kHz`，每项范围 `-12.0 ~ +12.0` dB，四舍五入至 1 位小数；与预设一致时自动匹配预设名，否则记为 `"custom"`）
+  - `band` (`int | string`) + `gain` (`number`): 调节单个频段；`band` 支持 `0 ~ 9` 下标或频率别名（如 `"31"`、`"1k"`、`"1000"`、`"16kHz"`），`gain` 范围 `-12.0 ~ +12.0` dB
+  - `freq` (`int | string`) + `gain` (`number`): 按中心频率调节单个频段（如 `{"freq": 1000, "gain": 3.5}`）
+  - `enabled` (`bool`): 开启（`true`）或旁路（`false`）；旁路时总线下发全 `0.0 dB` 平直响应，但持久化保留已设定的 `bands` 曲线，再次开启立即恢复
+  - `reset` (`bool`): 传 `true` 时将 10 段全部归零为 `flat` 并开启 EQ
+- **响应 `200 OK`**:
+  - 正常：`{"ok": true, "eq": {"enabled": true, "preset": "vocal", "freqs": [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000], "bands": [-2.0, -1.0, 0.0, 2.0, 4.0, 4.0, 3.0, 1.0, 0.0, -1.0]}}`
+  - 0 听众待机期间：`{"ok": true, "eq": {...}, "deferred": true}`（配置已持久化，待听众进入触发 `idle-resume` 时自动同步至音频总线）
+  - ZMQ 未立即响应：额外包含 `"warning": "已存盘，但总线未立即响应: ..."`
+- **错误**:
+  - `400`：缺少有效参数、未知预设、`bands` 长度不为 10、频段无效、`enabled`/`reset` 非布尔值或增益超出 `-12.0 ~ +12.0` dB
+  - `401`：未携带有效 `Authorization: Bearer <admin_token>`
+  - `500`：均衡器配置文件写盘失败
+
+```bash
+# 查看当前均衡器与预设（公网 Caddy 访问请使用 /admin/api/eq）
+curl -s -u admin:<密码> "https://jam.yashixiang.top/admin/api/eq" | jq '{enabled, preset, bands}'
+
+# 切换预设 / 自定义 10 段曲线 / 微调单频段 / 旁路 / 归零
+curl -s -X POST -u admin:<密码> -H "Content-Type: application/json" \
+  -d '{"preset":"vocal"}' "https://jam.yashixiang.top/admin/api/eq" | jq
+curl -s -X POST -u admin:<密码> -H "Content-Type: application/json" \
+  -d '{"bands":[4.0,3.0,1.5,0.0,0.0,1.0,2.0,2.5,3.0,2.0]}' "https://jam.yashixiang.top/admin/api/eq" | jq
+curl -s -X POST -u admin:<密码> -H "Content-Type: application/json" \
+  -d '{"freq":1000,"gain":3.5}' "https://jam.yashixiang.top/admin/api/eq" | jq
+curl -s -X POST -u admin:<密码> -H "Content-Type: application/json" \
+  -d '{"enabled":false}' "https://jam.yashixiang.top/admin/api/eq" | jq
+curl -s -X POST -u admin:<密码> -H "Content-Type: application/json" \
+  -d '{"reset":true}' "https://jam.yashixiang.top/admin/api/eq" | jq
+```
 
 ---
 
